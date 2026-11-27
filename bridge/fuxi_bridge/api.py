@@ -33,10 +33,14 @@ import json
 import logging
 import os
 import re
+import shutil
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
+
+MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+               ".mp4": "video/mp4", ".mov": "video/quicktime"}
 
 from . import handlers
 
@@ -160,17 +164,17 @@ def serve(bridge: "Bridge") -> None:
                 it = bridge.feedback.get(int(m_med.group(1)))
                 fname = m_med.group(2)
                 if not it or fname not in (it.get("images") or []):
-                    return self._json(404, {"ok": False, "error": "找不到该截图"})
+                    return self._json(404, {"ok": False, "error": "找不到该附件"})
                 fp = bridge.feedback.media_path(fname)
                 if not fp:
-                    return self._json(404, {"ok": False, "error": "截图文件不存在"})
-                with open(fp, "rb") as f:
-                    raw_img = f.read()
+                    return self._json(404, {"ok": False, "error": "附件文件不存在"})
+                ctype = MEDIA_TYPES.get(os.path.splitext(fname)[1].lower(), "application/octet-stream")
                 self.send_response(200)
-                self.send_header("Content-Type", "image/jpeg")
-                self.send_header("Content-Length", str(len(raw_img)))
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(os.path.getsize(fp)))
                 self.end_headers()
-                self.wfile.write(raw_img)
+                with open(fp, "rb") as f:   # 视频可能几十 MB，分块发
+                    shutil.copyfileobj(f, self.wfile, 1 << 20)
                 return
             if u.path == "/chats":
                 q = (parse_qs(u.query).get("q") or [""])[0].strip()

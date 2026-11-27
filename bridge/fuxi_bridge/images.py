@@ -13,6 +13,9 @@ V2 格式（头 07 08 'V2' 08 07）：
   能把两个不同文件的首块都解成完整图片头的才算（3 字节魔数会撞假阳性）。结果缓存进 state。
 V1（头 'V1'）用固定密钥 cfcd208495d565ef；更老的无头格式整文件异或一个字节。
 
+视频在 <账号目录>/msg/video/<年-月>/<名>.mp4，封面 <名>_thumb.jpg（明文 JPEG）。<名> 同样在
+packed_info_data 里。Linux 微信只自动下封面，mp4 要有人在微信里点开视频才会下载。
+
 wxgf 是微信自己的 HEVC 封装：从第一个 00 00 00 01 起就是裸 HEVC 码流，OpenCV 自带的
 FFmpeg 能解出第一帧。
 """
@@ -40,6 +43,7 @@ V2_HEAD = b"\x07\x08V2\x08\x07"
 V1_KEY = b"cfcd208495d565ef"
 _NAME = re.compile(rb"[0-9a-f]{32}")
 MAX_SIDE = 1600
+MAX_VIDEO = 200 << 20   # 再大的视频不拷，只留封面
 
 
 def image_name(packed_info: bytes | None) -> str:
@@ -150,6 +154,7 @@ def find_uin(wxid: str, xor: int, blocks: list[bytes], procs: int | None = None)
 class Images:
     def __init__(self, account_dir: str, wxid: str, state_path: str):
         self.attach = os.path.join(account_dir, "msg", "attach")
+        self.video = os.path.join(account_dir, "msg", "video")
         self.wxid = wxid
         self.path = state_path
         self.uin: int | None = None
@@ -250,3 +255,35 @@ class Images:
             except (OSError, ValueError) as e:
                 log.info("图片 %s（%s）解不开：%s", name[:8], tag, e)
         raise ValueError("没找到可用的图片文件")
+
+    # ---- 视频 ----
+    def _video_hit(self, name: str, suffix: str) -> str | None:
+        hits = glob.glob(os.path.join(self.video, "*", f"{name}{suffix}"))
+        return max(hits, key=os.path.getmtime) if hits else None
+
+    def video_file(self, name: str) -> str | None:
+        """已下载好的视频 mp4 路径；没下载、不像 mp4 或太大返回 None。"""
+        p = self._video_hit(name, ".mp4") if name else None
+        if not p:
+            return None
+        try:
+            size = os.path.getsize(p)
+            with open(p, "rb") as f:
+                head = f.read(12)
+        except OSError:
+            return None
+        if head[4:8] != b"ftyp" or not 0 < size <= MAX_VIDEO:
+            log.info("视频 %s 不是完整的 mp4（或太大），先不拷", name[:8])
+            return None
+        return p
+
+    def video_cover(self, name: str) -> bytes:
+        """视频封面 JPEG（微信收到视频消息就会下封面）；没有抛 ValueError。"""
+        p = self._video_hit(name, "_thumb.jpg") if name else None
+        if not p:
+            raise ValueError("没找到视频封面")
+        with open(p, "rb") as f:
+            raw = f.read()
+        if raw[:3] == b"\xff\xd8\xff":
+            return raw
+        return to_jpeg(decrypt(raw, self.key, self.xor))   # 万一哪天封面也加密了

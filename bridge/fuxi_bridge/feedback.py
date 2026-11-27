@@ -15,8 +15,15 @@
 存在 /state/feedback/：
   inbox.jsonl  原始消息 {mid, ts, chat, sender, name, text, role}，以及识别补写 {mid, update}
   items.json   条目 [{id, category, title, detail, platform, status, first_seen, last_seen, count,
-                       reporters[{wxid, name}], quotes[], issue, issue_score, chats[]}]
-  meta.json    classified_until、next_id、digest_day、group_day、last_error
+                       reporters[{wxid, name}], quotes[], refs[{mid, ts, chat, sender}], images[], issue,
+                       issue_score, chats[]}]
+               images 是附件文件名（名字沿用旧版）：.jpg 截图、.mp4 视频、_vcover.jpg 只拿到封面的视频
+  media/       附件文件；<名>.jpg 先存的是缩略图时记进 meta.media_pending，过 1、5、30 分钟等再试原图
+  meta.json    classified_until、next_id、digest_day、group_day、last_error、media_pending
+
+附件挂到条目上：模型列出的消息里带的图片 / 视频直接挂；另外每次整理完再按「同一群、同一人、和条目引用的
+消息相差不超过 5 分钟」把还没挂的图片 / 视频补挂上（模型常漏掉单独一条图片，切批时图文也会分开）；
+原话里明说「上面发的视频 / 截图」的，先把这个人此前 40 分钟内发的同类附件挂上。
 状态：new（新）| known（GitHub 上已有 issue）| answered（群里已解答的提问）| fixed（已随某个正式版发布，fixed_in）
      | ignored（主人 /忽略）
 """
@@ -27,6 +34,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 
@@ -42,6 +50,32 @@ CANDIDATES = 8         # 每条反馈交给模型判断的候选 issue 数
 BATCH = 150            # 每次交给模型的消息条数
 CLASSIFY_EVERY = 3600
 LATE_LIMIT = 2 * 3600  # 定时任务最多晚多久还补发
+MAX_MEDIA = 6          # 每条反馈最多挂几个附件
+NEAR_MEDIA = 300       # 同一人前后这么多秒内发的图片 / 视频算同一条反馈的附件
+MAX_REFS = 40          # 条目记住的引用消息条数（补挂附件用）
+BACKREF_MEDIA = 40 * 60   # 原话说「上面发的视频 / 截图」时，往前找这个人这么久以内发的
+_BACKREF = re.compile(r"(上面|上边|前面|刚才|刚刚|之前|以上)[^，。,.!?！？\n]{0,6}?(视频|录屏|截图|图片|图(?![标层表]))")
+UPGRADE_AFTER = (60, 300, 1800, 7200, 86400)   # 缩略图 / 视频封面隔多久再看一次有没有原图 / mp4
+VIDEO_EXT = (".mp4", ".mov")
+COVER_SUFFIX = "_vcover.jpg"
+
+
+def media_kind(fname: str) -> str:
+    """附件类别：image（截图）| video（视频文件）| cover（只拿到封面的视频）。"""
+    f = (fname or "").lower()
+    if f.endswith(VIDEO_EXT):
+        return "video"
+    if f.endswith(COVER_SUFFIX):
+        return "cover"
+    return "image"
+
+
+def media_summary(fnames: list[str]) -> str:
+    """「图×2 视频×1」；没有附件返回空串。"""
+    kinds = [media_kind(f) for f in fnames or []]
+    img, vid = kinds.count("image"), kinds.count("video") + kinds.count("cover")
+    parts = ([f"图×{img}"] if img else []) + ([f"视频×{vid}"] if vid else [])
+    return " ".join(parts)
 
 SYSTEM = """你在帮「浮屿」（一款桌面灵动岛软件，支持 Windows 和 macOS）的作者整理用户群聊天。
 从聊天里找出用户对浮屿的反馈，分三类：
@@ -140,15 +174,31 @@ class Feedback:
         os.makedirs(d, mode=0o700, exist_ok=True)
         return d
 
-    def save_media(self, key: str, data: bytes) -> str:
-        """把解密后的反馈图片存到 /state/feedback/media/<safe>.jpg，返回文件名。"""
+    @staticmethod
+    def media_name(key: str, suffix: str = ".jpg") -> str:
         safe = re.sub(r"[^a-zA-Z0-9_-]", "", str(key or ""))[:48] or f"img_{int(time.time() * 1000)}"
-        fname = f"{safe}.jpg"
+        return f"{safe}{suffix}"
+
+    def save_media(self, key: str, data: bytes, suffix: str = ".jpg", overwrite: bool = False) -> str:
+        """把解密后的反馈图片存到 /state/feedback/media/<safe><suffix>，返回文件名。
+        overwrite：拿到了原图，覆盖之前存的缩略图。"""
+        fname = self.media_name(key, suffix)
         p = os.path.join(self._media_dir(), fname)
-        if not os.path.exists(p):
+        if overwrite or not os.path.exists(p):
             tmp = p + ".tmp"
             with open(tmp, "wb") as f:
                 f.write(data)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, p)
+        return fname
+
+    def save_media_file(self, key: str, src: str, suffix: str = ".mp4") -> str:
+        """把微信目录里的视频文件拷进 media/，返回文件名。"""
+        fname = self.media_name(key, suffix)
+        p = os.path.join(self._media_dir(), fname)
+        if not os.path.exists(p) or os.path.getsize(p) != os.path.getsize(src):
+            tmp = p + ".tmp"
+            shutil.copyfile(src, tmp)
             os.chmod(tmp, 0o600)
             os.replace(tmp, p)
         return fname
@@ -159,14 +209,64 @@ class Feedback:
         p = os.path.join(self.root, "media", fname)
         return p if os.path.isfile(p) else None
 
-    def image_paths(self, it: dict) -> list[tuple[str, str]]:
-        """返回条目已保存的本地图片 [(filename, abs_path), ...]。"""
-        out: list[tuple[str, str]] = []
+    def media_files(self, it: dict) -> list[tuple[str, str, str]]:
+        """条目已保存的本地附件 [(filename, abs_path, kind), ...]，kind 见 media_kind。"""
+        out: list[tuple[str, str, str]] = []
         for fname in it.get("images") or []:
             p = self.media_path(fname)
             if p:
-                out.append((fname, p))
+                out.append((fname, p, media_kind(fname)))
         return out
+
+    def image_paths(self, it: dict) -> list[tuple[str, str]]:
+        """条目已保存的截图 [(filename, abs_path), ...]（不含视频和视频封面，开 issue 时只传截图）。"""
+        return [(f, p) for f, p, k in self.media_files(it) if k == "image"]
+
+    # ---- 缩略图 / 视频封面以后再换原图 ----
+    def pend_media(self, fname: str, mid: str, chat: str, name: str, kind: str, now: float | None = None) -> None:
+        """记下「这个附件现在只是缩略图 / 封面」，按 UPGRADE_AFTER 的间隔再去看原图 / mp4 下好没有。"""
+        now = now or time.time()
+        with self._lock:
+            pend = self.meta.setdefault("media_pending", {})
+            if fname in pend:
+                return
+            pend[fname] = {"mid": mid, "chat": chat, "name": name, "kind": kind, "since": now, "tries": 0,
+                           "next_at": now + UPGRADE_AFTER[0]}
+            self._write("meta.json", self.meta)
+
+    def media_due(self, now: float | None = None) -> list[tuple[str, dict]]:
+        now = now or time.time()
+        with self._lock:
+            return [(f, dict(p)) for f, p in (self.meta.get("media_pending") or {}).items() if p["next_at"] <= now]
+
+    def media_retry(self, fname: str, now: float | None = None) -> None:
+        """这次还没有原图：排下一次，排完了就放弃（留着缩略图 / 封面）。"""
+        now = now or time.time()
+        with self._lock:
+            pend = self.meta.get("media_pending") or {}
+            p = pend.get(fname)
+            if not p:
+                return
+            p["tries"] += 1
+            if p["tries"] >= len(UPGRADE_AFTER):
+                del pend[fname]
+                log.info("反馈附件 %s 一直没等到原图，保留缩略图", fname)
+            else:
+                p["next_at"] = p["since"] + UPGRADE_AFTER[p["tries"]]
+            self._write("meta.json", self.meta)
+
+    def media_upgraded(self, old: str, new: str) -> None:
+        """拿到原图 / mp4 了：不再等；文件名变了（封面 → mp4）就把条目和收件箱里的名字一起换掉。"""
+        with self._lock:
+            p = (self.meta.get("media_pending") or {}).pop(old, None)
+            if new != old:
+                for it in self.items:
+                    imgs = it.get("images") or []
+                    if old in imgs:
+                        it["images"] = [new if f == old else f for f in imgs]
+                if p:
+                    self.annotate_media(p["mid"], new)
+            self._save()
 
     def add(self, mid: str, ts: float, chat: str, sender: str, name: str, text: str, role: str = "",
             media: str = "") -> None:
@@ -220,13 +320,15 @@ class Feedback:
         return sorted(recs.values(), key=lambda r: r["ts"])
 
     def _trim_inbox(self, keep_after: float) -> None:
-        """整理过的消息只留 7 天（给 /反馈 编号 看原话），防止文件一直长。"""
+        """整理过的消息只留 7 天（给 /反馈 编号 看原话），防止文件一直长。识别补写、附件补挂跟着原消息走。"""
         p = self._path("inbox.jsonl")
         try:
             if os.path.getsize(p) < 4 << 20:
                 return
             with open(p, encoding="utf-8") as f:
-                lines = [ln for ln in f if '"update"' in ln or json.loads(ln).get("ts", 0) > keep_after]
+                rows = [(ln, json.loads(ln)) for ln in f if ln.strip()]
+            keep = {r.get("mid") for _, r in rows if r.get("ts", 0) > keep_after}
+            lines = [ln for ln, r in rows if r.get("mid") in keep]
             with open(p + ".tmp", "w", encoding="utf-8") as f:
                 f.writelines(lines)
             os.replace(p + ".tmp", p)
@@ -243,6 +345,7 @@ class Feedback:
             since = float(self.meta.get("classified_until") or 0)
             msgs = [m for m in self._inbox(since) if m["ts"] <= now - 30]   # 最近 30 秒的可能还在补识别
             if not msgs:
+                self.attach_nearby(now)   # 附件可能是上次整理后才解密落盘的
                 return "没有新消息"
             made = touched = 0
             fresh: list[dict] = []
@@ -266,8 +369,10 @@ class Feedback:
             self._match(fresh)
             self.meta["classified_at"] = now
             self._save()
+            extra = self.attach_nearby(now)
             self._trim_inbox(now - 7 * 86400)
-            return f"整理了 {len(msgs)} 条消息：新反馈 {made} 条，更新已有 {touched} 条"
+            tail = f"，补挂附件 {extra} 个" if extra else ""
+            return f"整理了 {len(msgs)} 条消息：新反馈 {made} 条，更新已有 {touched} 条{tail}"
 
     def _classify_batch(self, part: list[dict]) -> list[dict]:
         recent = [i for i in self.items if i["status"] != "ignored" and i["last_seen"] > time.time() - 14 * 86400]
@@ -318,18 +423,89 @@ class Feedback:
             if q not in cur["quotes"]:
                 cur["quotes"].append(q)
         cur["quotes"] = cur["quotes"][-8:]
+        refs = cur.setdefault("refs", [])
+        seen = {r["mid"] for r in refs}
         for m in msgs:
             if m["chat"] not in cur["chats"]:
                 cur["chats"].append(m["chat"])
+            if not m.get("role") and m["mid"] not in seen:
+                refs.append({"mid": m["mid"], "ts": m["ts"], "chat": m["chat"], "sender": m["sender"]})
+                seen.add(m["mid"])
             med = m.get("media")
             if med:
                 imgs = cur.setdefault("images", [])
                 if med not in imgs:
                     imgs.append(med)
-                cur["images"] = imgs[-6:]
+                cur["images"] = imgs[-MAX_MEDIA:]
+        cur["refs"] = refs[-MAX_REFS:]
         if cur["category"] == "question" and it.get("answered") and cur["status"] == "new":
             cur["status"] = "answered"
         return new, cur
+
+    @staticmethod
+    def _refs_from_quotes(it: dict, recs: list[dict]) -> list[dict]:
+        """旧条目没记 refs：用原话（「HH:MM 名字：前 200 字」）在收件箱里反查是哪几条消息。"""
+        quotes = set(it.get("quotes") or [])
+        if not quotes:
+            return []
+        return [{"mid": r["mid"], "ts": r["ts"], "chat": r["chat"], "sender": r["sender"]} for r in recs
+                if not r.get("role") and f"{_hm(r['ts'])} {r.get('name') or ''}：{r['text'][:200]}" in quotes]
+
+    def attach_nearby(self, now: float | None = None) -> int:
+        """把还没挂到任何条目上的图片 / 视频，挂到同一群、同一人、前后 NEAR_MEDIA 秒内引用过的那条反馈上
+        （同时离好几条都近就挂最近的）；引用的原话说了「上面发的视频 / 截图」的，先挂此前 BACKREF_MEDIA 秒内
+        这个人发的同类附件。每条最多 MAX_MEDIA 个，不挤掉已有的。返回补挂了几个。"""
+        now = now or time.time()
+        with self._lock:
+            recs = self._inbox(now - 7 * 86400)
+            taken = {f for i in self.items for f in i.get("images") or []}
+            media = [r for r in recs if r.get("media") and r["media"] not in taken]
+            if not media:
+                return 0
+            cands = []
+            for it in self.items:
+                if it["status"] == "ignored" or it["last_seen"] < now - 7 * 86400:
+                    continue
+                refs = it.get("refs") or self._refs_from_quotes(it, recs)
+                if refs:
+                    cands.append((it, refs))
+            n = 0
+            text_of = {r["mid"]: r.get("text") or "" for r in recs}
+            for it, refs in cands:   # 先认「上面发的视频」这类明说的
+                for ref in refs:
+                    hit = _BACKREF.search(text_of.get(ref["mid"], ""))
+                    if not hit:
+                        continue
+                    want = ("video", "cover") if hit.group(2) in ("视频", "录屏") else ("image",)
+                    for r in media:
+                        if (r["media"] not in taken and media_kind(r["media"]) in want
+                                and r["chat"] == ref["chat"] and r["sender"] == ref["sender"]
+                                and 0 <= float(ref["ts"]) - float(r["ts"]) <= BACKREF_MEDIA
+                                and len(it.get("images") or []) < MAX_MEDIA):
+                            it.setdefault("images", []).append(r["media"])
+                            taken.add(r["media"])
+                            n += 1
+            for r in media:
+                if r["media"] in taken:
+                    continue
+                best = None
+                for it, refs in cands:
+                    if len(it.get("images") or []) >= MAX_MEDIA:
+                        continue
+                    for ref in refs:
+                        if ref["chat"] != r["chat"] or ref["sender"] != r["sender"]:
+                            continue
+                        d = abs(float(ref["ts"]) - float(r["ts"]))
+                        if d <= NEAR_MEDIA and (best is None or d < best[0]):
+                            best = (d, it)
+                if best:
+                    best[1].setdefault("images", []).append(r["media"])
+                    taken.add(r["media"])
+                    n += 1
+            if n:
+                self._save()
+                log.info("群反馈：按发送人和时间补挂了 %d 个附件", n)
+            return n
 
     def _candidates(self, cur: dict) -> list[tuple[float, dict]]:
         quotes = " ".join(q.split("：", 1)[-1] for q in cur.get("quotes") or [])

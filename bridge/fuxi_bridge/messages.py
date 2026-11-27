@@ -53,7 +53,7 @@ class Message:
     # type 49 解析结果（见 parse_appmsg）：引用的原消息、拍一拍对象等；普通文本为空
     quote: dict = field(default_factory=dict)
     patted: str = ""
-    media: str = ""    # 图片：.dat 文件名（packed_info_data 里的 32 位十六进制，见 images.py）；语音：server_id（见 voice.py）
+    media: str = ""    # 图片 / 视频：文件名（packed_info_data 里的 32 位十六进制，见 images.py）；语音：server_id（见 voice.py）
 
     @property
     def is_group(self) -> bool:
@@ -188,7 +188,7 @@ class MessageReader:
                         extra = {"quote": app.get("quote") or {}, "patted": app.get("patted", "")}
                 elif mtype in MEDIA_KINDS:
                     text = parse_media(mtype, text)
-                    if mtype == "image":
+                    if mtype in ("image", "video"):
                         extra = {"media": image_name(r["packed_info_data"])}
                     elif mtype == "voice" and r["server_id"]:
                         extra = {"media": str(r["server_id"])}

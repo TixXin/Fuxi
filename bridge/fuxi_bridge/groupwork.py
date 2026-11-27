@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 
@@ -50,26 +51,120 @@ class GroupWorkMixin:
                 self.feedback.add(m.msg_id, float(m.create_time), m.chat, m.sender, name, self._render(m), role)
             except OSError as e:
                 log.warning("反馈收集写入失败：%s", e)
-            if m.type == "image" and m.media and not m.is_self and hasattr(self, "images"):
-                threading.Thread(target=self._capture_feedback_image, args=(m,), name="fb-img", daemon=True).start()
+            if m.type in ("image", "video") and m.media and not m.is_self and hasattr(self, "images"):
+                threading.Thread(target=self._capture_feedback_media, args=(m,), name="fb-media", daemon=True).start()
 
-    def _capture_feedback_image(self, m: Message) -> None:
-        """后台把群友反馈的图片解密缓存到 /state/feedback/media/，供后续开 issue 时上传嵌入。"""
-        for attempt in range(2):
+    def _capture_feedback_media(self, m: Message, wait: float = 3.5, tries: int = 2) -> str:
+        """后台把群友反馈的图片 / 视频存到 /state/feedback/media/（fuxi-fb 下载、开 issue 时上传截图用），
+        返回文件名。图片等不到原图就先存缩略图，视频没下载就先存封面，之后由 _upgrade_feedback_media 换掉。"""
+        fb = self.feedback
+        for attempt in range(tries):
             try:
-                jpg, _ = self.images.load(m.chat, m.media, wait=3.5)
-                fname = self.feedback.save_media(m.media, jpg)
-                self.feedback.annotate_media(m.msg_id, fname)
-                return
+                if m.type == "video":
+                    src = self.images.video_file(m.media)
+                    if src:
+                        fname = fb.save_media_file(m.media, src)
+                    else:
+                        fname = fb.save_media(m.media, self.images.video_cover(m.media), suffix=feedback.COVER_SUFFIX)
+                        fb.pend_media(fname, m.msg_id, m.chat, m.media, "video")
+                else:
+                    jpg, tag = self.images.load(m.chat, m.media, wait=wait)
+                    fname = fb.save_media(m.media, jpg, overwrite=tag != "t")
+                    if tag == "t":
+                        fb.pend_media(fname, m.msg_id, m.chat, m.media, "image")
+                fb.annotate_media(m.msg_id, fname)
+                return fname
             except Exception as e:
-                if attempt == 0:
+                if attempt + 1 < tries:
                     time.sleep(3)
                 else:
-                    log.debug("反馈图片 %s 缓存失败：%s", str(m.media)[:8], e)
+                    log.debug("反馈%s %s 缓存失败：%s", "视频" if m.type == "video" else "图片", str(m.media)[:8], e)
+        return ""
+
+    def _upgrade_feedback_media(self, now: float) -> None:
+        """之前只存了缩略图 / 视频封面的，到点再看一次：原图（或高清）/ mp4 下好了就换上。"""
+        if not hasattr(self, "images"):
+            return
+        fb = self.feedback
+        for fname, p in fb.media_due(now):
+            new = ""
+            try:
+                if p["kind"] == "video":
+                    src = self.images.video_file(p["name"])
+                    if src:
+                        new = fb.save_media_file(p["name"], src)
+                else:
+                    found = self.images.locate(p["chat"], p["name"])
+                    if "full" in found or "h" in found:
+                        jpg, tag = self.images.load(p["chat"], p["name"], wait=0)
+                        if tag != "t":
+                            new = fb.save_media(p["name"], jpg, overwrite=True)
+            except Exception as e:
+                log.info("反馈附件 %s 换原图失败：%s", fname, e)
+            if new:
+                fb.media_upgraded(fname, new)
+                log.info("反馈附件 %s 已换成%s", fname, "视频文件" if p["kind"] == "video" else "原图")
+            else:
+                fb.media_retry(fname, now)
+
+    def _backfill_feedback_media(self, days: int = 7) -> None:
+        """启动时补一遍：反馈群最近几天群友发的图片 / 视频，收件箱里还没存附件的（旧版不收视频、
+        或桥接重启时漏了）现在存上，再按发送人和时间补挂到条目上。"""
+        try:
+            self._backfill_media(days)
+        except Exception:
+            log.exception("补存反馈附件出错")
+
+    def _backfill_media(self, days: int) -> None:
+        if not hasattr(self, "images") or not hasattr(self, "reader") or not self.images.ensure_key():
+            return
+        fb, since = self.feedback, time.time() - days * 86400
+        recs = fb._inbox(since)
+        have = {r["mid"]: r.get("media") for r in recs}
+        n = up = 0
+        for chat in sorted({r["chat"] for r in recs if self.is_feedback_group(r["chat"])}):
+            try:
+                hist = self.reader.history(chat, int(since))
+            except Exception as e:
+                log.warning("补存反馈附件：读 %s 历史失败：%s", chat, e)
+                continue
+            for m in hist:
+                if m.type not in ("image", "video") or not m.media or m.is_self or m.msg_id not in have:
+                    continue
+                if not have[m.msg_id]:
+                    n += bool(self._capture_feedback_media(m, wait=0, tries=1))
+                elif m.type == "image":
+                    up += self._refresh_saved_image(m, have[m.msg_id])
+        if n or up:
+            log.info("补存了 %d 个反馈附件，%d 张缩略图换成了原图", n, up)
+        fb.attach_nearby()
+
+    def _refresh_saved_image(self, m: Message, fname: str) -> bool:
+        """旧版存下的可能只是缩略图：原图 / 高清已经下好且明显更大就换上，还没有就排进重试。"""
+        fb = self.feedback
+        p = fb.media_path(fname)
+        if not p or feedback.media_kind(fname) != "image":
+            return False
+        found = self.images.locate(m.chat, m.media)
+        if "full" not in found and "h" not in found:
+            if "t" in found:
+                fb.pend_media(fname, m.msg_id, m.chat, m.media, "image")
+            return False
+        try:
+            jpg, tag = self.images.load(m.chat, m.media, wait=0)
+        except Exception as e:
+            log.debug("反馈图片 %s 重新解密失败：%s", m.media[:8], e)
+            return False
+        if tag == "t" or len(jpg) <= os.path.getsize(p) * 1.2:
+            return False
+        fb.save_media(m.media, jpg, overwrite=True)
+        return True
 
     def _feedback_loop(self) -> None:
         """每分钟看一次：整点前后整理（每小时）、到点发摘要和群小结。"""
         time.sleep(60)
+        if self.cfg.get("feedback_groups"):
+            threading.Thread(target=self._backfill_feedback_media, name="fb-backfill", daemon=True).start()
         while True:
             try:
                 self._feedback_tick()
@@ -87,6 +182,10 @@ class GroupWorkMixin:
         if not self.cfg.get("feedback_groups"):
             return
         fb, now = self.feedback, now or time.time()
+        try:
+            self._upgrade_feedback_media(now)
+        except Exception:
+            log.exception("反馈附件换原图出错")
         try:
             self.outreach.tick(now)
         except Exception:

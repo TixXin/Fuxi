@@ -385,12 +385,14 @@ def announce_act(b: "Bridge", code: str, action: str, confirm: bool = False) -> 
 
 
 def _feedback_row(fb, it: dict, quote_limit: int = 5) -> dict:
-    from .feedback import CATEGORIES, fb_code
+    from .feedback import CATEGORIES, fb_code, media_summary
     try:
         progress = fb.progress(it)
     except Exception:
         progress = ""
-    imgs = [fn for fn, _ in fb.image_paths(it)]
+    files = fb.media_files(it)
+    imgs = [fn for fn, _, k in files if k == "image"]
+    vids = [fn for fn, _, k in files if k != "image"]
     return ({k: it.get(k) for k in ("id", "category", "title", "detail", "platform", "status", "first_seen",
                                     "last_seen", "count", "issue", "fixed_in", "claimed_by", "claimed_at",
                                     "claimed_branch", "claimed_note", "done_at", "done_note", "agent_pr")}
@@ -400,6 +402,10 @@ def _feedback_row(fb, it: dict, quote_limit: int = 5) -> dict:
                "quotes": it.get("quotes", [])[-quote_limit:],
                "images": imgs,
                "image_count": len(imgs),
+               "videos": vids,            # .mp4，或只拿到封面的 _vcover.jpg
+               "video_count": len(vids),
+               "media": [{"name": fn, "kind": k} for fn, _, k in files],
+               "media_summary": media_summary([fn for fn, _, _ in files]),
                "progress": progress,
                "agent": fb._agent_line(it)})
 

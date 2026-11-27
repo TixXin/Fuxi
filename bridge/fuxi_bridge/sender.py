@@ -700,7 +700,7 @@ class Sender:
 CHAT_LEFT = 610   # 聊天区左边界（2 倍缩放实测，同 _focus_input）
 CHAT_TOP = 165    # 标题栏下沿
 INPUT_H = 285     # 输入区 + 工具栏高度
-SCROLL_CLICKS = 15   # 往上翻一次滚几格（实测 5 格只走小半屏）
+SCROLL_CLICKS = 8    # 往上翻一次滚几格：15 格一步超过半屏，370 像素高的视频气泡会在两张截图之间被跳过
 
 
 def _verify_thumb(shot, thumb, x: int, y: int, w: int, h: int, max_mae: float) -> float | None:

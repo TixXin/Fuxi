@@ -67,6 +67,8 @@ class GroupWorkMixin:
                     else:
                         fname = fb.save_media(m.media, self.images.video_cover(m.media), suffix=feedback.COVER_SUFFIX)
                         fb.pend_media(fname, m.msg_id, m.chat, m.media, "video")
+                        if wait and self.cfg.get("feedback_fetch_video"):   # 刚收到（不是启动补扫）：去点开
+                            self.fetch_feedback_video(m.chat, m.media)
                 else:
                     jpg, tag = self.images.load(m.chat, m.media, wait=wait)
                     fname = fb.save_media(m.media, jpg, overwrite=tag != "t")
@@ -80,6 +82,64 @@ class GroupWorkMixin:
                 else:
                     log.debug("反馈%s %s 缓存失败：%s", "视频" if m.type == "video" else "图片", str(m.media)[:8], e)
         return ""
+
+    def fetch_feedback_video(self, chat: str, name: str, manual: bool = False):
+        """排一个界面任务：在微信里点开这个视频（让微信下载 mp4），下好就把封面换成视频。
+        刚收到的视频就在聊天区底部；manual（/feedback/<id>/fetch-videos）时会往上多翻几屏去找。
+        返回 SendJob（已入队，不等结果）；没有封面或已经有 mp4 返回 None。"""
+        import cv2
+        import numpy as np
+
+        if self.images.video_file(name):
+            return None
+        try:
+            thumb = cv2.imdecode(np.frombuffer(self.images.video_cover(name), np.uint8), cv2.IMREAD_COLOR)
+        except Exception as e:
+            log.info("视频 %s 没有封面，没法定位：%s", name[:8], e)
+            return None
+        fb = self.feedback
+        cover = fb.media_name(name, feedback.COVER_SUFFIX)
+
+        def action() -> str:
+            if self.images.video_file(name):
+                res = "ok"
+            else:
+                res = self.sender.open_media(self.name_of(chat), thumb, lambda: bool(self.images.video_file(name)),
+                                             max_scroll=15 if manual else 3,
+                                             debug_dir=os.path.join(fb.root, "gui-debug"))
+            src = self.images.video_file(name) if res == "ok" else None
+            if src:
+                fb.media_upgraded(cover, fb.save_media_file(name, src))
+                log.info("反馈视频 %s 已点开下载并存好", name[:8])
+            else:
+                log.info("反馈视频 %s 点开下载没成：%s", name[:8], res)
+            return res
+
+        return self.enqueue(SendJob(chat=chat, source="gui", verify=False, action=action))
+
+    def fetch_item_videos(self, iid: int) -> int:
+        """条目里还只有封面的视频，逐个排界面任务去点开；返回排了几个。"""
+        it = self.feedback.get(iid)
+        if not it:
+            raise ValueError(f"没有反馈 {iid}")
+        pend = self.feedback.meta.get("media_pending") or {}
+        recs = None
+        n = 0
+        for fname in it.get("images") or []:
+            if feedback.media_kind(fname) != "cover":
+                continue
+            p = pend.get(fname)
+            if p:
+                chat, name = p["chat"], p["name"]
+            else:
+                if recs is None:
+                    recs = self.feedback._inbox(0)
+                rec = next((r for r in recs if r.get("media") == fname), None)
+                if not rec:
+                    continue
+                chat, name = rec["chat"], fname[:-len(feedback.COVER_SUFFIX)]
+            n += self.fetch_feedback_video(chat, name, manual=True) is not None
+        return n
 
     def _upgrade_feedback_media(self, now: float) -> None:
         """之前只存了缩略图 / 视频封面的，到点再看一次：原图（或高清）/ mp4 下好了就换上。"""

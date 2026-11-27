@@ -574,6 +574,102 @@ class Sender:
         since_bot = time.monotonic() - self.last_input if self.last_input else float("inf")
         return idle if idle < since_bot - 1.0 else None
 
+    # ---- 点开消息里的视频 / 图片（让微信下载原文件） ----
+    def _capture_root(self) -> np.ndarray:
+        r = subprocess.run(["xwd", "-root", "-silent"], env=self.env, capture_output=True, timeout=15)
+        if r.returncode != 0 or not r.stdout:
+            raise SendError("xwd 截全屏失败")
+        return _Shot(r.stdout).bgr
+
+    def _debug_shot(self, debug_dir: str | None, tag: str, img=None) -> None:
+        if not debug_dir:
+            return
+        try:
+            import cv2
+            os.makedirs(debug_dir, mode=0o700, exist_ok=True)
+            img = self._capture_root() if img is None else img
+            cv2.imwrite(os.path.join(debug_dir, f"{time.strftime('%m%d-%H%M%S')}-{tag}.png"), img)
+            old = sorted(f for f in os.listdir(debug_dir) if f.endswith(".png"))
+            for f in old[:-30]:
+                os.unlink(os.path.join(debug_dir, f))
+        except Exception as e:
+            log.debug("调试截图失败：%s", e)
+
+    def open_media(self, chat: str, thumb, done, timeout: float = 90, max_scroll: int = 3,
+                   debug_dir: str | None = None) -> str:
+        """在会话 chat 里找到缩略图 thumb（BGR）对应的消息气泡，点开让微信下载原文件，等 done() 为真
+        （或超时）后关掉查看窗口。返回 ok | notfound | timeout。
+
+        只点击和滚动，不粘贴、不回车，不会发出任何东西。会话先按标题核对（同发消息）；气泡用缩略图做
+        模板匹配定位，匹配不上就往上翻几屏再找，找不到就放弃，不按位置猜。"""
+        with self._lock:
+            scrolled = 0
+            w = ""
+            try:
+                self._open_or_abort(chat)
+                w = self.window()
+                ww, hh = self._geometry(w)
+                cx, cy = (CHAT_LEFT + ww) // 2, hh // 2
+                before = {x[0] for x in self._windows()}
+                while True:
+                    shot = self._capture(w).bgr
+                    hit = find_thumb(shot, thumb, CHAT_LEFT, CHAT_TOP, hh - INPUT_H)
+                    if hit or scrolled >= max_scroll:
+                        break
+                    self._run("xdotool", "mousemove", "--window", w, str(cx), str(cy), "click", "--repeat", "5", "4")
+                    scrolled += 1
+                    time.sleep(0.6)
+                if not hit:
+                    self._debug_shot(debug_dir, "notfound", shot)
+                    return "notfound"
+                x, y, score = hit
+                log.info("在「%s」找到要点开的气泡（匹配度 %.2f，上翻 %d 屏）", chat, score, scrolled)
+                self._run("xdotool", "mousemove", "--window", w, str(x), str(y), "click", "1")
+                deadline = time.monotonic() + timeout
+                time.sleep(2)
+                self._debug_shot(debug_dir, "opened")
+                while not done() and time.monotonic() < deadline:
+                    time.sleep(1)
+                ok = done()
+                self._close_viewers(before, debug_dir)
+                return "ok" if ok else "timeout"
+            finally:
+                self._current_chat = None   # 界面动过了：下次发消息重新搜索、核对标题
+                if scrolled and w:
+                    try:   # 翻回底部，免得人打开微信看到的是半截历史
+                        w = self.window()
+                        ww, hh = self._geometry(w)
+                        self._run("xdotool", "mousemove", "--window", w, str((CHAT_LEFT + ww) // 2), str(hh // 2),
+                                  "click", "--repeat", str(5 * scrolled + 5), "5")
+                    except SendError:
+                        pass
+
+    def _geometry(self, w: str) -> tuple[int, int]:
+        geo = self._run("xdotool", "getwindowgeometry", w)
+        try:
+            ww, hh = (int(v) for v in geo.rsplit("Geometry:", 1)[1].strip().split("x"))
+        except (IndexError, ValueError) as e:
+            raise SendError(f"读不到窗口大小：{geo!r}") from e
+        return ww, hh
+
+    def _close_viewers(self, before: set[str], debug_dir: str | None) -> None:
+        """关掉点开后新出现的查看窗口（播放器 / 看图）：激活它再按 Escape。不碰主窗口，
+        不用 windowkill（会把整个微信杀掉）。最后确保主窗口还在（被藏到托盘就恢复）。"""
+        new = [x[0] for x in self._windows() if x[0] not in before]
+        for wid in new:
+            try:
+                self._run("xdotool", "windowactivate", "--sync", wid)
+                time.sleep(0.2)
+                self._run("xdotool", "key", "--clearmodifiers", "Escape")
+                time.sleep(0.6)
+            except SendError as e:
+                log.info("关查看窗口 %s 失败：%s", wid, e)
+        left = [x[0] for x in self._windows() if x[0] not in before]
+        if left:
+            log.warning("查看窗口没关掉：%s", left)
+        self._debug_shot(debug_dir, "closed")
+        self.window()
+
     def forget_chat(self) -> None:
         """界面可能被人动过（或发送结果存疑）时调用：下次发送必须重新搜索。"""
         self._current_chat = None
@@ -593,6 +689,42 @@ class Sender:
             r = subprocess.run(["xwd", "-id", w, "-silent"], env=self.env, stdout=f, timeout=15)
         if r.returncode != 0:
             raise SendError("xwd 截图失败")
+
+
+CHAT_LEFT = 610   # 聊天区左边界（2 倍缩放实测，同 _focus_input）
+CHAT_TOP = 165    # 标题栏下沿
+INPUT_H = 285     # 输入区 + 工具栏高度
+
+
+def find_thumb(shot, thumb, left: int, top: int, bottom: int, floor: float = 0.72):
+    """在截图的聊天区里找缩略图（多尺度模板匹配，灰度、半分辨率），返回 (中心 x, 中心 y, 匹配度) 或 None。
+    气泡里的缩略图会被缩放、切圆角、叠播放按钮和时长，所以阈值不能太高；多处都像时取最高分。"""
+    import cv2
+
+    area = shot[top:bottom, left:]
+    if area.size == 0 or thumb is None or thumb.size == 0:
+        return None
+    g = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
+    g = cv2.resize(g, (g.shape[1] // 2, g.shape[0] // 2), interpolation=cv2.INTER_AREA)
+    t = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
+    th, tw = t.shape[:2]
+    best = None
+    for target_h in range(40, g.shape[0], 6):   # 气泡里缩略图的高度（半分辨率像素）
+        s = target_h / th
+        nw = int(tw * s)
+        if nw < 24 or nw >= g.shape[1] or target_h >= g.shape[0]:
+            continue
+        tt = cv2.resize(t, (nw, target_h), interpolation=cv2.INTER_AREA)
+        if float(tt.std()) < 4:   # 纯色缩略图没法匹配
+            return None
+        r = cv2.matchTemplate(g, tt, cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(r)
+        if best is None or mx > best[0]:
+            best = (mx, loc, nw, target_h)
+    if not best or best[0] < floor:
+        return None
+    mx, (x, y), nw, nh = best
+    return left + (x + nw // 2) * 2, top + (y + nh // 2) * 2, float(mx)
 
 
 INPUT_CMDS = {"key", "keydown", "keyup", "type", "mousemove", "click", "mousedown", "mouseup"}

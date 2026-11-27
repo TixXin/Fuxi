@@ -11,6 +11,7 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Callable
 
 from .sender import SendError
 
@@ -35,6 +36,10 @@ class SendJob:
     sticker: str | None = None  # 表情包文件（按文件粘贴，GIF 保持动图）
     at: str = ""                # 群里真 @ 的对象（成员在群里的显示名）；用不上真 @ 时退回文字「@名字」
     verify: bool = True
+    # 不发消息、只在微信界面里做点事（如点开视频让微信下载）：在发送线程里串行执行，返回结果说明；
+    # 出错只记 error，不熔断（不粘贴、不回车，不会发出任何东西）
+    action: Callable[[], str] | None = None
+    result: str = ""
     done: threading.Event = field(default_factory=threading.Event)
     ok: bool = False
     verified: bool | None = None
@@ -131,8 +136,26 @@ class SendingMixin:
                 log.info("有人在用微信（%.0f 秒前操作过），等停手 %d 秒再发往 %s", idle, quiet, self.name_of(job.chat))
             time.sleep(max(0.5, min(3.0, quiet - idle)))
 
+    def enqueue(self, job: SendJob) -> SendJob:
+        """放进发送队列就返回，不等结果（job.done 会在做完后置位）。"""
+        job.t_queued = time.monotonic()
+        self.sendq.put(job)
+        return job
+
     def _attempt(self, job: SendJob) -> None:
         """发送一次。放弃（未发出）只记 job.error；粘贴之后出错或核对失败才熔断。"""
+        if job.action is not None:
+            if not self._wait_for_human(job):
+                return
+            try:
+                job.t_start = time.monotonic()
+                job.result = job.action()
+                job.ok = job.result == "ok"
+            except Exception as e:   # 界面操作出错：不熔断，下次发消息会重新搜索、核对标题
+                job.error = str(e)
+                self.sender.forget_chat()
+                log.warning("界面操作（%s）出错：%s", self.name_of(job.chat), e)
+            return
         if not self._wait_for_human(job):
             self.last_send_ok = False
             return

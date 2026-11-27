@@ -332,6 +332,13 @@ def serve(bridge: "Bridge") -> None:
                 except Exception as e:
                     return self._json(502, {"ok": False, "error": str(e)})
                 return self._json(200, {"ok": True, "result": res})
+            m_fv = re.fullmatch(r"/feedback/(\d+)/fetch-videos", path)
+            if m_fv:
+                try:
+                    n = bridge.fetch_item_videos(int(m_fv.group(1)))
+                except ValueError as e:
+                    return self._json(404, {"ok": False, "error": str(e)})
+                return self._json(200, {"ok": True, "queued": n})
             m_fb_act = re.fullmatch(r"/feedback/(\d+)/(claim|done|ignore|unignore)", path)
             if m_fb_act:
                 iid = int(m_fb_act.group(1))

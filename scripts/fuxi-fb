@@ -8,6 +8,7 @@
   fuxi-fb show <FB-ID> [--download-images] [--out-dir /tmp/fuxi-fb] [--json]
   fuxi-fb claim <FB-ID> [--by <who>] [--branch <branch>] [--note <note>] [--download-images]
   fuxi-fb done <FB-ID> [--pr <num-or-url>] [--issue <num-or-url>] [--note <note>]
+  fuxi-fb fetch-videos <FB-ID>   让服务器上的微信点开条目里还只有封面的视频，下载原视频
   fuxi-fb ignore <FB-ID>
   fuxi-fb unignore <FB-ID>
   fuxi-fb sync
@@ -209,6 +210,9 @@ def main() -> None:
     p_done.add_argument("--note", default="", help="结单说明")
     p_done.add_argument("--json", action="store_true", help="输出原始 JSON")
 
+    p_fv = sub.add_parser("fetch-videos", help="让服务器上的微信点开条目里只有封面的视频，下载原视频")
+    p_fv.add_argument("id", help="反馈编号")
+
     p_ign = sub.add_parser("ignore", help="忽略某条反馈")
     p_ign.add_argument("id", help="反馈编号")
 
@@ -295,6 +299,14 @@ def main() -> None:
             return
         it = res["item"]
         print(f"✓ 已结单 {it.get('code') or 'FB-' + str(iid)}：{it.get('title')}（PR #{it.get('agent_pr') or '-'} / Issue #{it.get('issue') or '-'}）")
+        return
+
+    if args.cmd == "fetch-videos":
+        iid = parse_id(args.id)
+        res = req_json(url, token, "POST", f"/feedback/{iid}/fetch-videos", {})
+        n = res.get("queued", 0)
+        print(f"已排 {n} 个视频去点开下载；一两分钟后再 fuxi-fb show {iid} --download-images 看是不是 .mp4 了"
+              if n else "没有需要下载的视频（都已经是 .mp4，或封面不在了）")
         return
 
     if args.cmd in ("ignore", "unignore"):

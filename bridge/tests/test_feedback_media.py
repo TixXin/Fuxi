@@ -153,7 +153,7 @@ class Bridgeish:
         self.b.images.uin = UIN
 
 
-class CaptureTest(unittest.TestCase):
+class _MediaBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.acct = self.tmp.name
@@ -177,6 +177,8 @@ class CaptureTest(unittest.TestCase):
         return Message(chat=self.chat, local_id=n, sort_seq=n, type=typ, sender="wxid_l", is_self=False,
                        create_time=int(T0 + n), text=text, source="", shard="s", media=media)
 
+
+class CaptureTest(_MediaBase):
     def test_video_cover_then_mp4(self):
         name = "f" * 32
         self.put(self.vid_dir, f"{name}_thumb.jpg", jpeg(20, 30))
@@ -331,3 +333,126 @@ class MediaApiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _cover(seed=3, h=398, w=224):
+    rng = np.random.default_rng(seed)
+    img = cv2.resize(rng.integers(0, 255, (h // 16, w // 16, 3), dtype=np.uint8), (w, h), interpolation=cv2.INTER_CUBIC)
+    return cv2.GaussianBlur(img, (5, 5), 0)
+
+
+class FindThumbTest(unittest.TestCase):
+    def test_finds_scaled_bubble_with_play_button(self):
+        from fuxi_bridge.sender import find_thumb
+        shot = np.full((1280, 1616, 3), 245, np.uint8)
+        cover = _cover()
+        bub = cv2.resize(cover, (300, 533))
+        cv2.circle(bub, (150, 266), 40, (255, 255, 255), -1)        # 播放按钮
+        cv2.putText(bub, "0:14", (220, 520), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+        shot[300:833, 900:1200] = bub
+        hit = find_thumb(shot, cover, 610, 165, 1280 - 285)
+        self.assertIsNotNone(hit)
+        x, y, score = hit
+        self.assertLess(abs(x - 1050), 20)
+        self.assertLess(abs(y - 566), 20)
+
+    def test_other_video_not_matched(self):
+        from fuxi_bridge.sender import find_thumb
+        shot = np.full((1280, 1616, 3), 245, np.uint8)
+        shot[300:833, 900:1200] = cv2.resize(_cover(seed=9), (300, 533))
+        self.assertIsNone(find_thumb(shot, _cover(seed=3), 610, 165, 1280 - 285))
+
+
+class GuiJobTest(unittest.TestCase):
+    def setUp(self):
+        import queue
+        from fuxi_bridge import settings
+        from fuxi_bridge.app import Bridge
+        b = object.__new__(Bridge)
+        d = tempfile.mkdtemp()
+        b.cfg = settings.Settings(os.path.join(d, "s.json"), {})
+        b.cfg.set("human_quiet_s", 0)
+        b.sendq = queue.Queue()
+        b.halted = ""
+        b.names_cache = {"g@chatroom": "浮屿用户交流群"}
+        b.sender = mock.Mock()
+        self.b = b
+
+    def test_action_error_never_halts(self):
+        from fuxi_bridge.sending import SendJob
+        job = SendJob(chat="g@chatroom", source="gui", verify=False, action=mock.Mock(side_effect=RuntimeError("点歪了")))
+        self.b._attempt(job)
+        self.assertEqual((job.ok, job.error, self.b.halted), (False, "点歪了", ""))
+        self.b.sender.forget_chat.assert_called_once()
+        job = SendJob(chat="g@chatroom", source="gui", verify=False, action=lambda: "ok")
+        self.b._attempt(job)
+        self.assertEqual((job.ok, job.result), (True, "ok"))
+        self.b.sender.send_text.assert_not_called()
+
+
+class FetchVideoTest(_MediaBase):
+    def test_new_video_gets_clicked_and_replaced(self):
+        import queue
+        from fuxi_bridge import settings
+        b, f = self.b, self.f
+        b.cfg = settings.Settings(os.path.join(self.acct, "s.json"), {})
+        b.cfg.set("human_quiet_s", 0)
+        b.sendq, b.halted, b.names_cache = queue.Queue(), "", {self.chat: "浮屿用户交流群"}
+        name = "7" * 32
+        self.put(self.vid_dir, f"{name}_thumb.jpg", cv2.imencode(".jpg", _cover())[1].tobytes())
+        mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x02" * 300
+
+        def open_media(chat, thumb, done, **kw):
+            self.assertEqual(chat, "浮屿用户交流群")
+            self.assertEqual(thumb.shape[:2], (398, 224))
+            self.assertFalse(done())
+            self.put(self.vid_dir, f"{name}.mp4", mp4)               # 微信下好了
+            self.assertTrue(done())
+            return "ok"
+        b.sender = mock.Mock()
+        b.sender.open_media.side_effect = open_media
+        m = self.msg(9, "video", name, "[视频 5秒]")
+        f.add(m.msg_id, T0 + 9, self.chat, "wxid_l", "Lucifer", m.text)
+        cover = b._capture_feedback_media(m, wait=3.5, tries=1)
+        f.items.append({"id": 1, "images": [cover], "status": "new", "last_seen": T0})
+        job = b.sendq.get_nowait()
+        b._attempt(job)
+        self.assertEqual(job.result, "ok")
+        self.assertEqual(f.items[0]["images"], [f"{name}.mp4"])
+        self.assertNotIn(cover, f.meta["media_pending"])
+        self.assertEqual(b.sender.open_media.call_args.kwargs["max_scroll"], 3)
+        # 手动触发：已经是 mp4 了，不再排
+        self.assertEqual(b.fetch_item_videos(1), 0)
+
+    def test_backfill_does_not_click_and_setting_off(self):
+        import queue
+        from fuxi_bridge import settings
+        b = self.b
+        b.cfg = settings.Settings(os.path.join(self.acct, "s.json"), {})
+        b.sendq = queue.Queue()
+        name = "6" * 32
+        self.put(self.vid_dir, f"{name}_thumb.jpg", jpeg())
+        b._capture_feedback_media(self.msg(10, "video", name, "[视频]"), wait=0, tries=1)
+        self.assertTrue(b.sendq.empty(), "启动补扫不去点")
+        b.cfg.set("feedback_fetch_video", False)
+        b._capture_feedback_media(self.msg(11, "video", "5" * 32, "[视频]"), wait=3.5, tries=1)
+        self.assertTrue(b.sendq.empty(), "设置关了不去点")
+
+    def test_manual_fetch_for_old_item(self):
+        import queue
+        b, f = self.b, self.f
+        b.sendq = queue.Queue()
+        name = "4" * 32
+        self.put(self.vid_dir, f"{name}_thumb.jpg", cv2.imencode(".jpg", _cover())[1].tobytes())
+        cover = f.save_media(name, b"x", suffix=fb.COVER_SUFFIX)
+        f.add("g:1", T0, self.chat, "wxid_l", "Lucifer", "[视频]")
+        f.annotate_media("g:1", cover)
+        f.items.append({"id": 30, "images": [cover, "p.jpg"], "status": "new", "last_seen": T0})
+        b.sender = mock.Mock()
+        b.sender.open_media.return_value = "notfound"
+        b.names_cache = {self.chat: "浮屿用户交流群"}
+        self.assertEqual(b.fetch_item_videos(30), 1)
+        job = b.sendq.get_nowait()
+        job.action()
+        self.assertEqual(b.sender.open_media.call_args.kwargs["max_scroll"], 15)
+        self.assertEqual(f.items[0]["images"], [cover, "p.jpg"], "没找到就保持封面")

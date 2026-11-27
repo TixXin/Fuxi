@@ -85,6 +85,8 @@ ITEMS: list[Item] = [
     Item("knowledge_repo", "资料仓库", "text", "TixXin/Fuyu", "产品助手的资料来源：公开 GitHub 仓库（owner/name），每 6 小时同步一次"),
     Item("feedback_groups", "反馈群", "list", [], "收集这些群里对浮屿的反馈（bug / 建议 / 提问），整理后发摘要和群小结"
          "（群名或 chat_id，多个用逗号；空 = 不收集）"),
+    Item("feedback_fetch_video", "反馈视频下载", "bool", True,
+         "反馈群有人发视频时，在微信里点开它让微信下载原视频，存给 fuxi-fb（只点开再关掉，不发任何东西）"),
     Item("digest_time", "反馈摘要时间", "text", "12:00", "每天几点私聊主人发反馈摘要（过去 24 小时）；空 = 不发"),
     Item("group_summary_time", "群小结时间", "text", "20:00", "每天几点在反馈群发当天的反馈小结（不带人名，没有反馈不发）；空 = 不发"),
     Item("outreach", "群营业", "bool", True, "在反馈群里：新人进群欢迎、冷场时每天说一句、修好后 @ 反馈人"),

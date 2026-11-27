@@ -611,6 +611,7 @@ class Sender:
                 ww, hh = self._geometry(w)
                 cx, cy = (CHAT_LEFT + ww) // 2, hh // 2
                 before = {x[0] for x in self._windows()}
+                self._scroll_to_bottom(w, cx, cy, hh)   # 微信记得每个会话翻到哪了，先回到底部再往上找
                 prev = None
                 while True:
                     shot = self._capture(w).bgr
@@ -642,13 +643,23 @@ class Sender:
             finally:
                 self._current_chat = None   # 界面动过了：下次发消息重新搜索、核对标题
                 if scrolled and w:
-                    try:   # 翻回底部，免得人打开微信看到的是半截历史
+                    try:   # 翻回底部，免得人打开微信看到的是半截历史，下次也从底部找起
                         w = self.window()
                         ww, hh = self._geometry(w)
-                        self._run("xdotool", "mousemove", "--window", w, str((CHAT_LEFT + ww) // 2), str(hh // 2),
-                                  "click", "--repeat", str(SCROLL_CLICKS * scrolled + 10), "--delay", "5", "5")
+                        self._scroll_to_bottom(w, (CHAT_LEFT + ww) // 2, hh // 2, hh)
                     except SendError:
                         pass
+
+    def _scroll_to_bottom(self, w: str, cx: int, cy: int, hh: int, max_steps: int = 40) -> None:
+        """聊天区一直往下滚，直到画面不再变化（到底了）。"""
+        prev = None
+        for _ in range(max_steps):
+            area = self._capture(w).bgr[CHAT_TOP:hh - INPUT_H, CHAT_LEFT:]
+            if prev is not None and prev.shape == area.shape and np.abs(prev.astype(np.int16) - area).mean() < 1:
+                return
+            prev = area
+            self._run("xdotool", "mousemove", "--window", w, str(cx), str(cy), "click", "--repeat", "60", "--delay", "3", "5")
+            time.sleep(0.5)
 
     def _geometry(self, w: str) -> tuple[int, int]:
         geo = self._run("xdotool", "getwindowgeometry", w)

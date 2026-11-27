@@ -611,14 +611,20 @@ class Sender:
                 ww, hh = self._geometry(w)
                 cx, cy = (CHAT_LEFT + ww) // 2, hh // 2
                 before = {x[0] for x in self._windows()}
+                prev = None
                 while True:
                     shot = self._capture(w).bgr
                     hit = find_thumb(shot, thumb, CHAT_LEFT, CHAT_TOP, hh - INPUT_H)
                     if hit or scrolled >= max_scroll:
                         break
-                    self._run("xdotool", "mousemove", "--window", w, str(cx), str(cy), "click", "--repeat", "5", "4")
+                    area = shot[CHAT_TOP:hh - INPUT_H, CHAT_LEFT:]
+                    if prev is not None and prev.shape == area.shape and np.abs(prev.astype(np.int16) - area).mean() < 1:
+                        break   # 翻到顶了（或翻不动）
+                    prev = area
+                    self._run("xdotool", "mousemove", "--window", w, str(cx), str(cy),
+                              "click", "--repeat", str(SCROLL_CLICKS), "--delay", "15", "4")
                     scrolled += 1
-                    time.sleep(0.6)
+                    time.sleep(0.8)
                 if not hit:
                     self._debug_shot(debug_dir, "notfound", shot)
                     return "notfound"
@@ -640,7 +646,7 @@ class Sender:
                         w = self.window()
                         ww, hh = self._geometry(w)
                         self._run("xdotool", "mousemove", "--window", w, str((CHAT_LEFT + ww) // 2), str(hh // 2),
-                                  "click", "--repeat", str(5 * scrolled + 5), "5")
+                                  "click", "--repeat", str(SCROLL_CLICKS * scrolled + 10), "--delay", "5", "5")
                     except SendError:
                         pass
 
@@ -694,11 +700,32 @@ class Sender:
 CHAT_LEFT = 610   # 聊天区左边界（2 倍缩放实测，同 _focus_input）
 CHAT_TOP = 165    # 标题栏下沿
 INPUT_H = 285     # 输入区 + 工具栏高度
+SCROLL_CLICKS = 15   # 往上翻一次滚几格（实测 5 格只走小半屏）
 
 
-def find_thumb(shot, thumb, left: int, top: int, bottom: int, floor: float = 0.72):
-    """在截图的聊天区里找缩略图（多尺度模板匹配，灰度、半分辨率），返回 (中心 x, 中心 y, 匹配度) 或 None。
-    气泡里的缩略图会被缩放、切圆角、叠播放按钮和时长，所以阈值不能太高；多处都像时取最高分。"""
+def _verify_thumb(shot, thumb, x: int, y: int, w: int, h: int, max_mae: float) -> float | None:
+    """候选区域按颜色复核：裁出来缩到缩略图大小，遮掉中间的播放按钮和右下角时长，比平均色差。
+    灰度匹配会把大段文字气泡认成缩略图（实测 0.85），颜色一比就露馅。返回色差，不像返回 None。"""
+    import cv2
+
+    crop = shot[y:y + h, x:x + w]
+    if crop.shape[0] != h or crop.shape[1] != w:
+        return None
+    th, tw = thumb.shape[:2]
+    crop = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA).astype(np.int16)
+    diff = np.abs(crop - thumb.astype(np.int16)).mean(axis=2)
+    mask = np.ones((th, tw), bool)
+    mask[th * 3 // 10:th * 7 // 10, tw * 3 // 10:tw * 7 // 10] = False   # 播放按钮
+    mask[th * 85 // 100:, tw * 6 // 10:] = False                         # 时长
+    mae = float(diff[mask].mean())
+    return mae if mae <= max_mae else None
+
+
+def find_thumb(shot, thumb, left: int, top: int, bottom: int, floor: float = 0.6, max_mae: float = 30.0):
+    """在截图的聊天区里找缩略图，返回 (中心 x, 中心 y, 匹配度) 或 None。
+
+    先在灰度、半分辨率上做多尺度模板匹配挑候选（气泡里的缩略图会被缩放、切圆角、叠播放按钮和时长，
+    所以阈值不能高），再按颜色逐个复核（_verify_thumb），通过的里面取灰度匹配度最高的。"""
     import cv2
 
     area = shot[top:bottom, left:]
@@ -707,24 +734,23 @@ def find_thumb(shot, thumb, left: int, top: int, bottom: int, floor: float = 0.7
     g = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY)
     g = cv2.resize(g, (g.shape[1] // 2, g.shape[0] // 2), interpolation=cv2.INTER_AREA)
     t = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
-    th, tw = t.shape[:2]
-    best = None
-    for target_h in range(40, g.shape[0], 6):   # 气泡里缩略图的高度（半分辨率像素）
-        s = target_h / th
-        nw = int(tw * s)
-        if nw < 24 or nw >= g.shape[1] or target_h >= g.shape[0]:
-            continue
-        tt = cv2.resize(t, (nw, target_h), interpolation=cv2.INTER_AREA)
-        if float(tt.std()) < 4:   # 纯色缩略图没法匹配
-            return None
-        r = cv2.matchTemplate(g, tt, cv2.TM_CCOEFF_NORMED)
-        _, mx, _, loc = cv2.minMaxLoc(r)
-        if best is None or mx > best[0]:
-            best = (mx, loc, nw, target_h)
-    if not best or best[0] < floor:
+    if float(t.std()) < 4:   # 纯色缩略图没法匹配
         return None
-    mx, (x, y), nw, nh = best
-    return left + (x + nw // 2) * 2, top + (y + nh // 2) * 2, float(mx)
+    th, tw = t.shape[:2]
+    cands = []
+    for target_h in range(60, g.shape[0], 6):   # 气泡里缩略图的高度（半分辨率像素），太小的不会是视频 / 图片气泡
+        nw = int(tw * target_h / th)
+        if nw < 30 or nw >= g.shape[1]:
+            continue
+        r = cv2.matchTemplate(g, cv2.resize(t, (nw, target_h), interpolation=cv2.INTER_AREA), cv2.TM_CCOEFF_NORMED)
+        _, mx, _, loc = cv2.minMaxLoc(r)
+        if mx >= floor:
+            cands.append((float(mx), loc, nw, target_h))
+    for mx, (x, y), nw, nh in sorted(cands, reverse=True):   # 小尺度常在别处撞出高分，所以全部复核
+        X, Y = left + x * 2, top + y * 2
+        if _verify_thumb(shot, thumb, X, Y, nw * 2, nh * 2, max_mae) is not None:
+            return X + nw, Y + nh, mx
+    return None
 
 
 INPUT_CMDS = {"key", "keydown", "keyup", "type", "mousemove", "click", "mousedown", "mouseup"}

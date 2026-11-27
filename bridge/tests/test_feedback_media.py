@@ -454,5 +454,5 @@ class FetchVideoTest(_MediaBase):
         self.assertEqual(b.fetch_item_videos(30), 1)
         job = b.sendq.get_nowait()
         job.action()
-        self.assertEqual(b.sender.open_media.call_args.kwargs["max_scroll"], 15)
+        self.assertEqual(b.sender.open_media.call_args.kwargs["max_scroll"], 40)
         self.assertEqual(f.items[0]["images"], [cover, "p.jpg"], "没找到就保持封面")

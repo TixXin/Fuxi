@@ -105,7 +105,7 @@ class GroupWorkMixin:
                 res = "ok"
             else:
                 res = self.sender.open_media(self.name_of(chat), thumb, lambda: bool(self.images.video_file(name)),
-                                             max_scroll=15 if manual else 3,
+                                             max_scroll=40 if manual else 3,
                                              debug_dir=os.path.join(fb.root, "gui-debug"))
             src = self.images.video_file(name) if res == "ok" else None
             if src:

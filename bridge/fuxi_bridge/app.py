@@ -516,12 +516,16 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             gone = self._revoked(hist)
             is_group = chat.endswith("@chatroom")
             last_reply_seq = 0
+            names = self.self_names()
             for m in hist:
                 if m.msg_id in gone:
                     continue
-                if m.is_self or (is_group and m.sender in masters):
+                # 主人在群里说话算「已经有人回了」，但主人 @ 她（比如「@浮汐 你怎么不回」）是在叫她回
+                owner_reply = (is_group and m.sender in masters
+                               and self.self_wxid not in messages.at_users(m.source)
+                               and not any(f"@{n}" in m.text for n in names))
+                if m.is_self or owner_reply:
                     last_reply_seq = max(last_reply_seq, m.sort_seq)
-            names = self.self_names()
             trailing = [
                 m for m in hist
                 if m.sort_seq > last_reply_seq

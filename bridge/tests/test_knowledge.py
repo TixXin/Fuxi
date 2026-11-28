@@ -681,6 +681,19 @@ class BootCatchupTest(unittest.TestCase):
         b.boot_catchup_min = 0
         self.assertEqual(b._boot_catchup(), 0)
 
+    def test_owner_at_bot_is_not_a_reply(self):
+        # 掉线期间：群友报 bug @主人，主人随后 @她「你怎么不回」→ 两段都要补回
+        tmp = tempfile.mkdtemp()
+        b = self._bridge(tmp)
+        now = int(time.time())
+        b.reader.sessions.return_value = [{"username": "g@chatroom", "last_timestamp": now - 100}]
+        b.reader.history.return_value = [
+            self._msg("g@chatroom", 10, "钉钉日历又无法同步了，但是没报错提示", sender="wxid_u1", age=900),
+            self._msg("g@chatroom", 11, "@浮汐 你怎么不回", sender="wxid_owner", age=600),
+        ]
+        self.assertEqual(b._boot_catchup(), 2)
+        self.assertEqual([[m.sort_seq for m in c.args[2]] for c in b.pool.submit.call_args_list], [[10], [11]])
+
 
 if __name__ == "__main__":
     unittest.main()

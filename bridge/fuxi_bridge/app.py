@@ -27,7 +27,7 @@ import time
 
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, outreach, owner_agent, remote_agent, schedule, settings, timing, voice
-from . import allow
+from . import allow, relogin
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -108,6 +108,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         # 暂停（文件传输助手 /暂停）：停自动回复与提醒，落盘以便重启后保持
         self.paused_path = os.path.join(state, "paused")
         self.paused = os.path.exists(self.paused_path)
+        self.relogin_timer = relogin.ReloginCycle()   # 定时退出再登录（设置「定时重登」）
         self.care = care.Care(self, os.path.join(state, "care.json"))
         self.kernel_data = env.get("FUXI_KERNEL_DATA", "/kernel-data")  # 内核 data 卷（只读）挂在这里
         self.images = images.Images(os.path.dirname(os.path.normpath(self.db_root)), self.self_wxid,
@@ -709,6 +710,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             return "ok", ""
         if state != "login":
             return state, ""
+        if getattr(self, "relogin_timer", None) and self.relogin_timer.busy:
+            return "cycling", ""   # 定时重登正在退出/进入，别插手
         if not force:
             if self.paused or not self.cfg.get("auto_relogin"):
                 return "disabled", ""
@@ -841,6 +844,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         log.info("开始监听全部会话（self=%s）", self.self_wxid[:6] + "…")
         next_cfg = 0.0
         next_relogin = 0.0
+        cycle = self.relogin_timer
         while True:
             try:
                 now_m = time.monotonic()
@@ -851,6 +855,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 if now_m >= next_relogin:
                     next_relogin = now_m + 20
                     self._relogin_tick()
+                    cycle.tick(self)
                 if getattr(self, "_last_wx_state", "ok") == "login" and "session/session.db" not in self.keyring.keys:
                     time.sleep(2)
                     continue

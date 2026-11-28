@@ -4,6 +4,7 @@
 
   GET  /healthz                      {ok, healthy, problems[], wechat, halted, version}
   POST /resume                       解除熔断（发送后核对失败会停止一切发送）
+  POST /relogin/cycle                立刻在微信里退出登录、5 秒后进入微信（定时重登的手动触发）→ 202；结果看日志「定时重登」
   GET  /allow                        当前白名单 [{chat_id, name}]
   PUT  /allow  {"items": [...]}      整体替换；元素可以是 chat_id、唯一的显示名，或 "*"
   POST /allow  {"add": [...], "remove": [...]}  增删
@@ -300,6 +301,9 @@ def serve(bridge: "Bridge") -> None:
                 return self._json(200, {"ok": True, "created": created, "item": bridge.announcer.public(it)})
             if urlparse(self.path).path == "/resume":
                 return self._json(200, {"ok": True, "was": handlers.resume(bridge)})
+            if urlparse(self.path).path == "/relogin/cycle":
+                bridge.relogin_timer.start_now(bridge)
+                return self._json(202, {"ok": True, "queued": True})
             if urlparse(self.path).path == "/relogin":
                 status, detail = bridge._relogin_tick(force=True)
                 return self._json(200, {"ok": True, "status": status, "detail": detail})

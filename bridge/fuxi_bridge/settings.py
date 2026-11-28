@@ -143,6 +143,10 @@ ITEMS: list[Item] = [
          min=0, max=360),
     Item("auto_relogin", "自动重登", "bool", True,
          "微信掉线卡在「重新登录 / 我知道了」弹窗时，自动点击「我知道了」并点「登录」推送手机确认（每 3 分钟最多重试 1 次）"),
+    Item("relogin_cycle", "定时重登", "bool", False,
+         "每隔「定时重登间隔」小时（随机）在微信里退出登录，等 5 秒再点「进入微信」登回来；"
+         "微信设置里「登录方式」不是「自动」或没开「保留聊天记录」时不退出"),
+    Item("relogin_every", "定时重登间隔", "text", "3-5", "定时重登隔多少小时，写成「3-5」表示每次在 3～5 小时之间随机；最短 1 小时"),
 ]
 BY_KEY = {i.key: i for i in ITEMS}
 BY_LABEL = {i.label.replace(" ", "").lower(): i for i in ITEMS}

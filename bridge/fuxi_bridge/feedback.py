@@ -744,7 +744,8 @@ class Feedback:
             before = shipped or {"answered": "之前在群里解答过", "known": "对应的问题单之前已关闭"}.get(
                 it.get("reopened_from") or "", "之前已经处理过")
             now = (f"{before}；但对方说还有问题，所以已经重新标记为「待复核」交给开发者再看。现在还没有新的修复，"
-                   "不能说已经修好；如果对方还没更新到上面说的版本，可以提醒先更新试试")
+                   "不能说已经修好" + ("；如果对方还没更新到上面说的版本，可以提醒先更新试试"
+                                    if re.search(r"v\d", shipped) else ""))
         elif st == "in_progress":
             now = "开发者正在修，还没修好，也还没发版"
         elif shipped:

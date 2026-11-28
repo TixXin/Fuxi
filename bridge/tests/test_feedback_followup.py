@@ -146,6 +146,11 @@ class FactsTest(unittest.TestCase):
         self.assertIn("待复核", reopened)
         self.assertIn("v0.3.14", reopened)
         self.assertIn("不能说已经修好", reopened)
+        self.assertIn("先更新试试", reopened)
+        unreleased = self.facts("reopened", {1298: "PR #1298「x」已合并（2026-11-26），还没发版"},
+                                agent_pr=1298, reopened_from="fixed")
+        self.assertIn("还没发版", unreleased)
+        self.assertNotIn("先更新试试", unreleased, "没发版就别让人去更新")
 
 
 class ClassifyTest(unittest.TestCase):

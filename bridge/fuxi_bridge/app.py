@@ -27,7 +27,7 @@ import time
 
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, outreach, owner_agent, remote_agent, schedule, settings, timing, voice
-from . import allow, relogin
+from . import allow, outage, relogin
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -109,6 +109,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.paused_path = os.path.join(state, "paused")
         self.paused = os.path.exists(self.paused_path)
         self.relogin_timer = relogin.ReloginCycle()   # 定时退出再登录（设置「定时重登」）
+        self.outage = outage.OutageCatchup()          # 掉线恢复、解除熔断后补回没回的消息
         self.care = care.Care(self, os.path.join(state, "care.json"))
         self.kernel_data = env.get("FUXI_KERNEL_DATA", "/kernel-data")  # 内核 data 卷（只读）挂在这里
         self.images = images.Images(os.path.dirname(os.path.normpath(self.db_root)), self.self_wxid,
@@ -471,13 +472,13 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             return False
         return bool(knowledge.is_question(q) or assist.ISSUE_NUM_RE.search(q))
 
-    def _boot_catchup(self) -> int:
-        """重启后回看最近 boot_catchup_min 分钟内仍未回复的消息并补处理。
+    def _boot_catchup(self, minutes: int | None = None, label: str = "重启补回") -> int:
+        """重启后回看最近 boot_catchup_min 分钟（异常补回时是 minutes）内仍未回复的消息并补处理。
         - 私聊：bot 最后一条消息之后的对方发言；
         - 群聊：bot 与主人最后一条消息之后、且被 @ 或属于产品助手群提问/反馈的发言；
         - 按 (sort_seq, FUXI_BUILD) 去重，防止同版本反复重启对同一条已跳过消息重复打扰。
         """
-        mins = int(getattr(self, "boot_catchup_min", 0) or 0)
+        mins = int(minutes if minutes is not None else getattr(self, "boot_catchup_min", 0) or 0)
         if mins <= 0 or self.paused or self.in_quiet_hours():
             return 0
         now = time.time()
@@ -550,7 +551,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             cur_seq = self._chat_msg_seq[chat]
             for idx, batch in enumerate(batches):
                 seq_for_chunk = cur_seq - 1 if idx < len(batches) - 1 else cur_seq
-                log.info("重启补回 %s：补处理 %d 条未回复消息（距今 %d 分钟）",
+                log.info("%s %s：补处理 %d 条未回复消息（距今 %d 分钟）", label,
                          self.name_of(chat), len(batch), max(0, int((now - batch[-1].create_time) // 60)))
                 self.pool.submit(self._dispatch, chat, batch, now, seq_for_chunk, True)
                 dispatched += 1
@@ -702,6 +703,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         state = self.sender.window_state()
         prev = getattr(self, "_last_wx_state", "ok")
         self._last_wx_state = state
+        if getattr(self, "outage", None):
+            self.outage.note_state(state)
         if state == "ok":
             if prev == "login":
                 log.warning("检测到微信已重新登录恢复，重新扫描数据库密钥…")
@@ -860,6 +863,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     next_relogin = now_m + 20
                     self._relogin_tick()
                     cycle.tick(self)
+                    self.outage.tick(self)
                 if getattr(self, "_last_wx_state", "ok") == "login" and "session/session.db" not in self.keyring.keys:
                     time.sleep(2)
                     continue

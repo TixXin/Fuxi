@@ -74,6 +74,8 @@ def set_settings(b: "Bridge", body: dict, who: str = "API") -> list[dict]:
 def resume(b: "Bridge", who: str = "API") -> str:
     was, b.halted = b.halted, ""
     log.warning("人工解除熔断（%s；之前：%s）", who, was or "未熔断")
+    if was and getattr(b, "outage", None):
+        b.outage.request(getattr(b, "halted_at", 0) or time.time() - 3600, "解除熔断")
     return was
 
 

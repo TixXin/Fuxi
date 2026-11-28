@@ -167,6 +167,8 @@ class Control:
         b = self.b
         was = b.halted
         b.halted = ""
+        if was and getattr(b, "outage", None):
+            b.outage.request(getattr(b, "halted_at", 0) or time.time() - 3600, "解除熔断")
         b.set_paused(False)
         b.sender.forget_chat()
         return "已恢复。" + (f"（解除了熔断：{was}）" if was else "")

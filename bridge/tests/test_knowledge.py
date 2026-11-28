@@ -694,6 +694,19 @@ class BootCatchupTest(unittest.TestCase):
         self.assertEqual(b._boot_catchup(), 2)
         self.assertEqual([[m.sort_seq for m in c.args[2]] for c in b.pool.submit.call_args_list], [[10], [11]])
 
+    def test_outage_catchup_looks_back_given_minutes(self):
+        # 掉线 6 小时后恢复：回看 minutes 分钟，不受「重启补回分钟」限制
+        tmp = tempfile.mkdtemp()
+        b = self._bridge(tmp)
+        now = int(time.time())
+        b.reader.sessions.return_value = [{"username": "g@chatroom", "last_timestamp": now - 100}]
+        b.reader.history.return_value = [
+            self._msg("g@chatroom", 10, "@浮汐 日历同步不了怎么办", sender="wxid_u1",
+                      source="<atuserlist>wxid_bot</atuserlist>", age=5 * 3600)]
+        self.assertEqual(b._boot_catchup(minutes=400, label="异常补回"), 1)
+        since = b.reader.history.call_args.args[1]
+        self.assertAlmostEqual(since, now - 400 * 60, delta=5)
+
 
 if __name__ == "__main__":
     unittest.main()

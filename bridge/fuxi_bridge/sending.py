@@ -184,6 +184,7 @@ class SendingMixin:
                 if not job.verified:
                     self.sender.forget_chat()
                     self.halted = f"{time.strftime('%H:%M:%S')} 发往「{name}」后核对失败，可能发错会话"
+                    self.halted_at = time.time()
                     log.critical("已熔断，停止一切发送：%s。确认无误后 POST /resume 恢复", self.halted)
             self.last_send_ok = job.verified is not False
         except (SendError, OSError) as e:
@@ -191,6 +192,7 @@ class SendingMixin:
             # 回车之后出错时界面状态未知，保守起见熔断；回车之前的错误都带「放弃发送」
             if "放弃发送" not in str(e):
                 self.halted = f"{time.strftime('%H:%M:%S')} 发往「{job.chat}」时出错：{e}"
+                self.halted_at = time.time()
                 log.critical("已熔断：%s", self.halted)
             else:
                 self.last_abort = (time.time(), str(e))

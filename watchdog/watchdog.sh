@@ -18,8 +18,60 @@ backup_day=""
 backup_err=""
 down_count=0
 DOWN_AFTER="${WATCHDOG_DOWN_AFTER:-3}"   # 连续几次异常才报警（部署重启约 30 秒，避免误报）
+# 直接推 Bark：标题写清要做什么，时效性通知能穿透专注模式；没恢复就每 BARK_REPEAT 分钟再提醒一次
+BARK_REPEAT="${BARK_REPEAT_MINUTES:-120}"
+bark_title_sent=""   # 正在告警的标题；空 = 没在告警
+bark_at=0
+bark_since=0
 
 log() { echo "$(date '+%F %T') $*"; }
+
+# 把 healthz 的问题归成一句「要人做什么」，同一类问题不重复推
+bark_title() {
+  case "$1" in
+    *已熔断*) echo "浮汐已熔断，停止了一切发送" ;;
+    *扫码*) echo "微信掉线了，需要扫码登录" ;;
+    *待登录*|*手机上确认*) echo "微信掉线了，请在手机上确认登录" ;;
+    *找不到微信窗口*|*托盘*) echo "微信窗口不见了" ;;
+    *桥接无响应*) echo "浮汐桥接没有响应" ;;
+    *缺少密钥*) echo "浮汐读不了微信数据库" ;;
+    *内核不可达*) echo "浮汐内核不可达" ;;
+    *轮询停滞*) echo "浮汐收不到新消息" ;;
+    *备份*) echo "浮汐每日备份失败" ;;
+    *) echo "浮汐有异常" ;;
+  esac
+}
+
+bark() {  # bark <title> <body> <level>
+  [ -n "${BARK_URL:-}" ] || return 0
+  sound=alarm; [ "$3" = timeSensitive ] || sound=""   # 恢复通知不响警报
+  out=$(curl -s -m 10 -X POST "${BARK_URL%/}" \
+        --data-urlencode "title=$1" --data-urlencode "body=$2" --data-urlencode "level=$3" \
+        --data-urlencode "group=浮汐" --data-urlencode "sound=$sound" \
+        --data-urlencode "url=${BARK_CLICK_URL:-}" 2>&1)
+  case "$out" in *'"code":200'*) return 0 ;; esac
+  log "推送 Bark 失败：$(echo "$out" | head -c 200)"
+  return 1
+}
+
+bark_tick() {  # bark_tick <up|down> <msg>：进入告警、换了问题、到了重复提醒时间、恢复时各推一次
+  [ -n "${BARK_URL:-}" ] || return 0
+  now=$(date +%s)
+  if [ "$1" = up ]; then
+    [ -n "$bark_title_sent" ] || return 0
+    bark "浮汐恢复正常" "之前：$bark_title_sent" active && bark_title_sent=""
+    return 0
+  fi
+  title=$(bark_title "$2")
+  if [ "$title" != "$bark_title_sent" ] || [ $((now - bark_at)) -ge $((BARK_REPEAT * 60)) ]; then
+    body="$2"
+    [ -n "$bark_title_sent" ] && [ "$title" = "$bark_title_sent" ] && body="仍未恢复（已 $(( (now - bark_since) / 60 )) 分钟）：$2"
+    if bark "$title" "$body" timeSensitive; then
+      [ "$title" != "$bark_title_sent" ] && bark_since=$now
+      bark_title_sent=$title; bark_at=$now
+    fi
+  fi
+}
 
 push() {  # push <up|down> <msg>
   [ -n "${KUMA_PUSH_URL:-}" ] || return 0
@@ -101,9 +153,10 @@ check_health() {
   if [ "$status" != "$last_status" ]; then log "状态 → $status：$msg"; fi
   last_status=$status
   push "$status" "$msg"
+  bark_tick "$status" "$msg"
 }
 
-log "看门狗启动：间隔 ${INTERVAL}s，Kuma 推送$([ -n "${KUMA_PUSH_URL:-}" ] && echo 已配置 || echo 未配置)，每天 ${BACKUP_AT:-（不备份）} 备份"
+log "看门狗启动：间隔 ${INTERVAL}s，Kuma 推送$([ -n "${KUMA_PUSH_URL:-}" ] && echo 已配置 || echo 未配置)，Bark $([ -n "${BARK_URL:-}" ] && echo "已配置（${BARK_REPEAT} 分钟重提醒）" || echo 未配置)，每天 ${BACKUP_AT:-（不备份）} 备份"
 [ "${1:-}" = backup ] && { backup_now; exit $?; }   # docker exec fuxi-watchdog /watchdog.sh backup：立即备份一次
 # 启动时如果今天还没有备份（比如 04:30 时容器没在跑），过了时间点就补一次
 ls /backups/kernel-data-"$(date +%Y%m%d)"-*.tgz >/dev/null 2>&1 && backup_day=$(date +%F)

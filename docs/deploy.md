@@ -165,6 +165,16 @@ watchdog 每分钟读一次 `healthz`，推送到 Uptime Kuma 的 Push 监控，
 连续 3 次不健康才报 down（避开重启、扫描密钥的空窗），熔断立即报。watchdog 没有推送（宿主宕机、
 watchdog 自己挂了）时，Kuma 按超时报警。
 
+Kuma 发的通知标题是「Monitor Down · No heartbeat」，看不出要做什么，也只发一次。所以 `.env` 里填了
+`BARK_URL`（Bark 地址加设备 key）时，watchdog 还会**直接推 Bark**：
+
+- 标题写清要做什么，比如「微信掉线了，需要扫码登录」「浮汐已熔断，停止了一切发送」，正文是 healthz 的原因；
+- 用**时效性通知**，能穿透睡眠/专注模式（iOS 上要在 Bark 的通知设置里允许「时效性通知」）；
+- 没恢复就每 `BARK_REPEAT_MINUTES`（默认 120）分钟再提醒一次，问题换了类型立即再推，恢复时推一条「浮汐恢复正常」；
+- `BARK_CLICK_URL` 填微信网页端地址，点通知就能直接去扫码。
+
+改完 `.env` 后 `docker compose up -d watchdog`。Kuma 那条通知可以留着，作为 watchdog 自己挂掉时的兜底。
+
 ### 白名单（改完即时生效，不用重启）
 
 bot 只回复白名单里的会话。空名单 = 谁都不回，`*` = 全部放行。

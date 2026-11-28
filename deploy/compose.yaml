@@ -71,6 +71,9 @@ services:
       FUXI_API_PORT: ${FUXI_API_PORT:-8790}
       FUXI_API_TOKEN: ${FUXI_API_TOKEN:-}
       KUMA_PUSH_URL: ${KUMA_PUSH_URL:-}
+      BARK_URL: ${BARK_URL:-}
+      BARK_REPEAT_MINUTES: ${BARK_REPEAT_MINUTES:-120}
+      BARK_CLICK_URL: ${BARK_CLICK_URL:-}
       BACKUP_AT: ${FUXI_BACKUP_AT-04:30}            # 每天备份的时间；设成空 = 不备份
       BACKUP_KEEP: ${FUXI_BACKUP_KEEP:-14}
     volumes:

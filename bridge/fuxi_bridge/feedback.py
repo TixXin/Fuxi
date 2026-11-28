@@ -24,8 +24,13 @@
 附件挂到条目上：模型列出的消息里带的图片 / 视频直接挂；另外每次整理完再按「同一群、同一人、和条目引用的
 消息相差不超过 5 分钟」把还没挂的图片 / 视频补挂上（模型常漏掉单独一条图片，切批时图文也会分开）；
 原话里明说「上面发的视频 / 截图」的，先把这个人此前 40 分钟内发的同类附件挂上。
-状态：new（新）| known（GitHub 上已有 issue）| answered（群里已解答的提问）| fixed（已随某个正式版发布，fixed_in）
+状态：new（新）| known（GitHub 上已有 issue）| answered（群里已解答的提问）| in_progress（本地会话认领了在修）
+     | fixed（已处理；随正式版发布后记 fixed_in）| reopened（待复核：已处理 / 已修 / 已答过，反馈人又说还有问题）
      | ignored（主人 /忽略）
+
+追问：反馈人在群里问「修好了吗」「还是这样」时（followup_kind），挂到他最近 N 天报过的那条上
+（find_followup / note_followup：提及次数、最近时间、原话、引用、附件），说还有问题而条目已处理过的改成 reopened。
+桥接在回复前就挂（assist.py 的追问唤醒），整理时再按同样规则补一遍（没唤醒的，比如在冷却里）。
 """
 
 from __future__ import annotations
@@ -57,6 +62,17 @@ BACKREF_MEDIA = 40 * 60   # 原话说「上面发的视频 / 截图」时，往�
 _BACKREF = re.compile(r"(上面|上边|前面|刚才|刚刚|之前|以上)[^，。,.!?！？\n]{0,6}?(视频|录屏|截图|图片|图(?![标层表]))")
 UPGRADE_AFTER = (60, 300, 1800, 7200, 86400)   # 缩略图 / 视频封面隔多久再看一次有没有原图 / mp4
 VIDEO_EXT = (".mp4", ".mov")
+FOLLOWUP_DAYS = 14     # 默认：反馈人这么多天内报过的条目，追问才挂上去（设置「反馈追问天数」）
+LATE_GRACE = 600       # 晚入库的消息（create_time 早于上次整理到的时间）这么多秒内仍会整理
+# 群友追问自己报过的反馈：说还没好（broken）/ 问进度（ask）。只看本人打的字，最长 FOLLOWUP_MAX_CHARS 字
+_FOLLOW_BROKEN = re.compile(
+    r"还(?:是|没|没有)(?:有)?(?:修|好|解决|这样|那样|不行|没用|一样|老样子|会|出现|有问题|有这个)|"
+    r"(?:又|再次)(?:出现|这样|那样|来了|复现|坏了|不行)|依(?:旧|然)|仍(?:然|旧)|"
+    r"没(?:有)?(?:修好|修复|解决)|一直(?:这样|有这个|出现)|(?:经常|老是|总是)这样|并没有(?:修|好|解决)")
+_FOLLOW_ASK = re.compile(
+    r"修(?:复|好)?了?(?:吗|没|么|嘛|没有)|修没修|有没有修|(?:修复|解决|处理|搞定|改)(?:好)?了?(?:吗|没|么|嘛)|"
+    r"什么时候(?:能)?(?:修|好|解决|更新|改)|进度|怎么样了|好了(?:吗|没|么)|有(?:消息|进展)(?:吗|没|了吗)")
+FOLLOWUP_MAX_CHARS = 60
 COVER_SUFFIX = "_vcover.jpg"
 
 
@@ -104,6 +120,29 @@ MATCH_SYSTEM = """判断浮屿用户在群里的反馈，是不是 GitHub 上已
 只输出 JSON，不要解释、不要代码块围栏：{"matches":[{"id":反馈编号,"issue":issue编号或null}]}"""
 
 
+def _own_words(text: str) -> str:
+    """只留本人打的字：去掉桥接拼上的看图 / 语音识别、引用内容和 [图片] 这类占位。"""
+    out = []
+    for line in (text or "").splitlines():
+        if line.startswith("（引用 ") or line.startswith("（注意：") or line.startswith("（提示："):
+            continue
+        for mark in ("（图片内容：", "（语音内容：", "（视频内容："):
+            if mark in line:
+                line = line.split(mark, 1)[0]
+        out.append(re.sub(r"\[[^\]\n]{1,10}\]", "", line).strip())
+    return " ".join(x for x in out if x)
+
+
+def followup_kind(text: str) -> str:
+    """像在追问反馈：「还没好 / 还是这样」→ broken，「修好了吗 / 进度」→ ask，否则空串。"""
+    words = _own_words(text)
+    if not words or len(words) > FOLLOWUP_MAX_CHARS:
+        return ""
+    if _FOLLOW_BROKEN.search(words):
+        return "broken"
+    return "ask" if _FOLLOW_ASK.search(words) else ""
+
+
 def _day(ts: float | None = None) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(ts if ts is not None else time.time()))
 
@@ -146,6 +185,7 @@ class Feedback:
         self._lock = threading.RLock()
         self.meta: dict = self._read("meta.json", {})
         self.items: list[dict] = self._read("items.json", [])
+        self.followup_days = lambda: FOLLOWUP_DAYS   # 桥接换成读设置「反馈追问天数」
 
     # ---- 文件 ----
     def _path(self, name: str) -> str:
@@ -343,16 +383,23 @@ class Feedback:
         now = now or time.time()
         with self._lock:
             since = float(self.meta.get("classified_until") or 0)
-            msgs = [m for m in self._inbox(since) if m["ts"] <= now - 30]   # 最近 30 秒的可能还在补识别
+            # 同一秒发的图片常比文字晚几秒到几分钟才入库，create_time 却和文字一样：按 mid 记住整理过的，
+            # 往前多看 LATE_GRACE 秒，免得这种晚到的消息永远排在「已整理到」之前（旧版 meta 没记就不往前看）
+            done = self.meta.get("classified_mids")
+            grace = LATE_GRACE if isinstance(done, dict) else 0
+            done = dict(done) if grace else {}
+            msgs = [m for m in self._inbox(since - grace)
+                    if m["ts"] <= now - 30 and m["mid"] not in done]   # 最近 30 秒的可能还在补识别
             if not msgs:
                 self.attach_nearby(now)   # 附件可能是上次整理后才解密落盘的
                 return "没有新消息"
+            follow = self._note_followups(msgs, now)
             made = touched = 0
             fresh: list[dict] = []
             for i in range(0, len(msgs), BATCH):
                 part = msgs[i:i + BATCH]
                 try:
-                    out = self._classify_batch(part)
+                    out = self._classify_batch(part, follow)
                 except Exception as e:
                     self.meta["last_error"] = f"{type(e).__name__}: {e}"[:200]
                     self._save()
@@ -363,7 +410,11 @@ class Feedback:
                     touched += not new
                     if not cur.get("issue") and cur not in fresh:
                         fresh.append(cur)
-                self.meta["classified_until"] = part[-1]["ts"]
+                until = max(since, part[-1]["ts"])
+                self.meta["classified_until"] = until
+                done.update((m["mid"], m["ts"]) for m in part)
+                done = {k: t for k, t in done.items() if t > until - LATE_GRACE}
+                self.meta["classified_mids"] = done
                 self.meta["last_error"] = ""
                 self._save()
             self._match(fresh)
@@ -372,15 +423,34 @@ class Feedback:
             extra = self.attach_nearby(now)
             self._trim_inbox(now - 7 * 86400)
             tail = f"，补挂附件 {extra} 个" if extra else ""
+            if follow:
+                reopened = sum(1 for _, r in follow.values() if r)
+                tail += f"，追问 {len(follow)} 条" + (f"（{reopened} 条改为待复核）" if reopened else "")
             return f"整理了 {len(msgs)} 条消息：新反馈 {made} 条，更新已有 {touched} 条{tail}"
 
-    def _classify_batch(self, part: list[dict]) -> list[dict]:
+    def _note_followups(self, msgs: list[dict], now: float) -> dict[str, tuple[int, bool]]:
+        """整理前先认追问：反馈人问自己报过的那条（规则同 assist 的追问唤醒，已经挂过的不重复记）。
+        返回 {mid: (条目编号, 这次是否改成待复核)}，给模型的消息上标出来，免得它另建一条。"""
+        out: dict[str, tuple[int, bool]] = {}
+        for m in msgs:
+            if m.get("role"):
+                continue
+            kind = followup_kind(m.get("text") or "")
+            if not kind:
+                continue
+            it = self.find_followup(m["chat"], m["sender"], m["ts"])
+            if it:
+                out[m["mid"]] = (it["id"], self.note_followup(it, [m], broken=kind == "broken", now=now))
+        return out
+
+    def _classify_batch(self, part: list[dict], follow: dict | None = None) -> list[dict]:
         recent = [i for i in self.items if i["status"] != "ignored" and i["last_seen"] > time.time() - 14 * 86400]
         existing = "\n".join(f"#{i['id']} [{i['category']}] {i['title']}" for i in recent[-60:]) or "（无）"
         lines = []
         for n, m in enumerate(part, 1):
             role = {"owner": "（主人）", "bot": "（bot）"}.get(m.get("role") or "", "")
-            lines.append(f"[{n}] {_hm(m['ts'])} {m.get('name') or '群友'}{role}：{m['text']}")
+            hint = f"（这条是在追问已有条目 #{follow[m['mid']][0]}）" if follow and m["mid"] in follow else ""
+            lines.append(f"[{n}] {_hm(m['ts'])} {m.get('name') or '群友'}{role}：{m['text']}{hint}")
         raw = self.complete(SYSTEM.format(existing=existing), "\n".join(lines))
         data = _json_block(raw)
         out = []
@@ -412,7 +482,8 @@ class Feedback:
             if it.get("detail") and len(str(it["detail"])) > len(cur.get("detail") or ""):
                 cur["detail"] = str(it["detail"]).strip()[:200]
             cur["last_seen"] = max(cur["last_seen"], ts)
-        cur["count"] += max(1, len(users)) if users or new else 0
+        seen = {r["mid"] for r in cur.get("refs") or []}
+        cur["count"] += max(1, len(users)) if new else sum(1 for m in users if m["mid"] not in seen)
         known = {r["wxid"] for r in cur["reporters"]}
         for m in users:
             if m["sender"] not in known:
@@ -557,6 +628,135 @@ class Feedback:
     def get(self, iid: int) -> dict | None:
         return next((x for x in self.items if x["id"] == iid), None)
 
+    def records(self, mids: list[str], now: float | None = None) -> list[dict]:
+        """收件箱里这几条消息（带上看图 / 语音识别和附件补写），按时间排。"""
+        want = set(mids or [])
+        if not want:
+            return []
+        return [r for r in self._inbox((now or time.time()) - 7 * 86400) if r["mid"] in want]
+
+    # ---- 追问 ----
+    def find_followup(self, chat: str, sender: str, ts: float | None = None, days: float | None = None) -> dict | None:
+        """sender 在最近 days 天里报过（是反馈人）的条目里，他最近一次说到的那条；同一个群的才算。没有返回 None。"""
+        ts = ts or time.time()
+        days = self.followup_days() if days is None else days
+        if not sender or not days or days <= 0:
+            return None
+        best = None
+        for it in self.items:
+            if it["status"] == "ignored" or (it.get("chats") and chat not in it["chats"]):
+                continue
+            if not any(r.get("wxid") == sender for r in it.get("reporters") or []):
+                continue
+            mine = [float(r["ts"]) for r in it.get("refs") or [] if r.get("sender") == sender]
+            last = max(mine, default=float(it.get("last_seen") or 0))
+            if last < ts - days * 86400 or last > ts + 60:
+                continue
+            if best is None or last > best[0]:
+                best = (last, it)
+        return best[1] if best else None
+
+    def note_followup(self, it: dict, recs: list[dict], broken: bool, now: float | None = None) -> bool:
+        """把追问挂到条目上：提及次数 +1、最近时间、原话、引用、附件。同一条消息只记一次。
+        反馈人说还有问题、而条目已经处理过（已处理 / 已修 / 群里答过 / 对应 issue 已修好或关闭）时改成
+        reopened（待复核），fuxi-fb list 看得到。返回这次是否改成了待复核。"""
+        now = now or time.time()
+        with self._lock:
+            refs = it.setdefault("refs", [])
+            seen = {r["mid"] for r in refs}
+            fresh = [r for r in recs if r.get("mid") and r["mid"] not in seen and not r.get("role")]
+            if not fresh:
+                return False
+            quotes = it.setdefault("quotes", [])
+            chats = it.setdefault("chats", [])
+            for r in fresh:
+                refs.append({"mid": r["mid"], "ts": r["ts"], "chat": r["chat"], "sender": r["sender"]})
+                q = f"{_hm(r['ts'])} {r.get('name') or ''}：{(r.get('text') or '')[:200]}"
+                if q not in quotes:
+                    quotes.append(q)
+                if r["chat"] not in chats:
+                    chats.append(r["chat"])
+                med = r.get("media")
+                if med:
+                    imgs = it.setdefault("images", [])
+                    if med not in imgs:
+                        imgs.append(med)
+                    it["images"] = imgs[-MAX_MEDIA:]
+            it["quotes"] = quotes[-8:]
+            it["refs"] = refs[-MAX_REFS:]
+            ts = max(float(r["ts"]) for r in fresh)
+            it["count"] = int(it.get("count") or 0) + 1
+            it["last_seen"] = max(float(it.get("last_seen") or 0), ts)
+            it["followups"] = int(it.get("followups") or 0) + 1
+            it["followup_at"] = ts
+            reopened = bool(broken) and self._resolved(it)
+            if reopened:
+                it["reopened_from"] = it["status"]
+                it["reopened_at"] = now
+                it["status"] = "reopened"
+            self._save()
+            return reopened
+
+    def _fix_status(self, it: dict) -> str:
+        """仓库缓存里这条的进度原句（优先看结单时记的 PR，其次 issue）；没有返回空串。"""
+        if not self.fuyu:
+            return ""
+        for num in (it.get("agent_pr"), it.get("issue")):
+            if num:
+                try:
+                    s = self.fuyu.status(int(num))
+                except Exception:
+                    continue
+                if s and "不在缓存里" not in s:
+                    return s
+        return ""
+
+    def _resolved(self, it: dict) -> bool:
+        """已经算处理过了：已处理 / 已修 / 群里答过，或对应的 issue、PR 已修好、已关闭。"""
+        if it["status"] in ("fixed", "answered"):
+            return True
+        if it["status"] != "known":
+            return False
+        s = self._fix_status(it)
+        return bool(re.search(r"已修复|已合并|已解决|已关闭|关闭（", s))
+
+    def followup_facts(self, it: dict) -> str:
+        """群友追问时交给 bot 的事实：这条反馈现在到底是什么状态（在修 / 修好了还没发版 / 已发版在哪个版本 /
+        之前修过又报了在复核）。只用条目记录和仓库缓存，不推测。"""
+        st = it["status"]
+        fix = self._fix_status(it)
+        rel = _FIXED_RELEASE.search(fix)
+        beta = re.search(r"测试版 (v[\w.-]+) 已包含", fix)
+        merged = bool(re.search(r"已修复|已合并", fix))
+        if st == "fixed" and it.get("fixed_in"):
+            shipped = f"修复已随正式版 {it['fixed_in']} 发布"
+        elif rel:
+            shipped = f"修复已随正式版 {rel.group(1)}（{rel.group(2)} 发布）发出"
+        elif beta:
+            shipped = f"修复已进测试版 {beta.group(1)}，正式版还没发"
+        elif merged or st == "fixed":
+            shipped = "修复已经做完，但还没发版，会在下个版本发布"
+        else:
+            shipped = ""
+        head = (f"这条反馈：{CATEGORIES.get(it['category'], '')}「{it['title']}」，"
+                f"{time.strftime('%m-%d', time.localtime(it['first_seen']))} 第一次提，算上这次提到 {it['count']} 次。")
+        if st == "reopened":
+            before = shipped or {"answered": "之前在群里解答过", "known": "对应的问题单之前已关闭"}.get(
+                it.get("reopened_from") or "", "之前已经处理过")
+            now = (f"{before}；但对方说还有问题，所以已经重新标记为「待复核」交给开发者再看。现在还没有新的修复，"
+                   "不能说已经修好；如果对方还没更新到上面说的版本，可以提醒先更新试试")
+        elif st == "in_progress":
+            now = "开发者正在修，还没修好，也还没发版"
+        elif shipped:
+            now = shipped
+        elif st == "known":
+            now = "已经记下并建了问题单，还没修好" + ("（不计划处理）" if "不计划处理" in fix else "")
+        elif st == "answered":
+            now = "之前在群里解答过"
+        else:
+            now = "已经记下转给开发者，还没开始修"
+        return f"{head}\n现在的状态：{now}。"
+
     def ignore(self, iid: int) -> str:
         with self._lock:
             it = self.get(iid)
@@ -664,6 +864,11 @@ class Feedback:
 
     def progress(self, it: dict) -> str:
         """给主人看的进度（带 issue 编号）。"""
+        if it["status"] == "reopened":
+            before = self._fix_status(it) or {"fixed": f"已处理（PR #{it['agent_pr']}）" if it.get("agent_pr") else "已处理",
+                                              "answered": "群里已解答"}.get(it.get("reopened_from") or "", "已处理")
+            when = time.strftime("%m-%d %H:%M", time.localtime(it.get("reopened_at") or it["last_seen"]))
+            return f"待复核：{when} 反馈人说还有问题（之前：{before}）"
         if it.get("issue") and self.fuyu:
             try:
                 s = self.fuyu.status(it["issue"])
@@ -689,6 +894,8 @@ class Feedback:
             return "已在群里解答"
         if it["status"] == "in_progress":
             return "正在处理中"
+        if it["status"] == "reopened":
+            return "之前修过，这次又有人遇到，已在跟进"
         if it["status"] == "fixed":
             return f"已在 {it['fixed_in']} 修复，更新到最新版即可" if it.get("fixed_in") else "已修好，会在下个版本发布"
         if it.get("issue") and self.fuyu:
@@ -782,9 +989,12 @@ class Feedback:
         if it.get("status") == "in_progress":
             who = f"({it['claimed_by']})" if it.get("claimed_by") else ""
             tag = f" → 处理中{who}" + (f" / issue #{it['issue']}" if it.get("issue") else "")
-        elif it.get("status") == "fixed":
+        elif it.get("status") in ("fixed", "reopened"):
             extra = f"PR #{it['agent_pr']}" if it.get("agent_pr") else (f"issue #{it['issue']}" if it.get("issue") else "")
-            tag = f" → 已处理" + (f"（{extra}）" if extra else "")
+            if it["status"] == "fixed":
+                tag = " → 已处理" + (f"（{extra}）" if extra else "")
+            else:
+                tag = " → 待复核：反馈人说还有问题" + (f"（之前 {extra}）" if extra else "")
         elif it.get("issue"):
             tag = f" → issue #{it['issue']}"
         elif it["status"] == "answered":
@@ -852,7 +1062,7 @@ class Feedback:
             self._save()
 
     def brief(self) -> str:
-        open_ = sum(1 for i in self.items if i["status"] in ("new", "known"))
+        open_ = sum(1 for i in self.items if i["status"] in ("new", "known", "reopened"))
         at = self.meta.get("classified_at")
         when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "从未"
         err = f"；上次出错：{self.meta['last_error']}" if self.meta.get("last_error") else ""

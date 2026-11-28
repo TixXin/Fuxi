@@ -397,7 +397,8 @@ def _feedback_row(fb, it: dict, quote_limit: int = 5) -> dict:
     vids = [fn for fn, _, k in files if k != "image"]
     return ({k: it.get(k) for k in ("id", "category", "title", "detail", "platform", "status", "first_seen",
                                     "last_seen", "count", "issue", "fixed_in", "claimed_by", "claimed_at",
-                                    "claimed_branch", "claimed_note", "done_at", "done_note", "agent_pr")}
+                                    "claimed_branch", "claimed_note", "done_at", "done_note", "agent_pr",
+                                    "followups", "followup_at", "reopened_at", "reopened_from")}
             | {"code": fb_code(it["id"]),
                "category_zh": CATEGORIES.get(it["category"], it["category"]),
                "reporters": [r.get("name") or "" for r in it.get("reporters", [])],

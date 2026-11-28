@@ -12,7 +12,7 @@ import re
 import threading
 import time
 
-from . import knowledge
+from . import feedback, knowledge
 from .sending import SendJob
 
 log = logging.getLogger("fuxi")
@@ -35,6 +35,7 @@ FEEDBACK_RE = re.compile(
     re.I,
 )
 FEEDBACK_ACK_COOLDOWN = 120
+FB_FOLLOWUP_COOLDOWN = 600     # 同一位群友追问反馈，10 分钟内只主动答一次（之后的补充交给同人续接）
 FOLLOWUP_WINDOW = 180          # 浮汐刚回复过某群友后，3 分钟内同人补充细节/截图自动接住（绕过内核 30 字截断）
 FOLLOWUP_MAX_TURNS = 2         # 单段对话最多自动续接 2 轮，防无限拉扯
 CLOSING_ACK_RE = re.compile(
@@ -133,22 +134,30 @@ class AssistMixin:
             if payload.get("sender_id") in masters or payload.get("user_id") in masters:
                 table.pop(chat, None)
 
-    def _wait_qa_yield(self, chat: str, seq_before: int | None, delay: float) -> bool:
-        """主动答疑前先观察 delay 秒；期间若群里已有新消息（别人/主人接了话）或被暂停，返回 True 表示让贤。"""
+    def _wait_qa_yield(self, chat: str, seq_before: int | None, delay: float, sender: str = "") -> bool:
+        """主动答疑前先观察 delay 秒；期间若群里已有新消息（别人/主人接了话）或被暂停，返回 True 表示让贤。
+        给了 sender 时只看别人发的（本人接着补一张截图不算有人接话）。"""
         if delay <= 0 or seq_before is None:
             return False
         seq_map = getattr(self, "_chat_msg_seq", None)
         if seq_map is None:
             return False
-        if seq_map.get(chat, 0) > seq_before:
+        seq_log = (getattr(self, "_chat_seq_log", None) or {}).get(chat) if sender else None
+
+        def newer() -> bool:
+            if seq_log is not None:
+                return any(n > seq_before and who != sender for n, who in list(seq_log))
+            return seq_map.get(chat, 0) > seq_before
+
+        if newer():
             return True
         deadline = time.monotonic() + delay
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                return seq_map.get(chat, 0) > seq_before or bool(getattr(self, "paused", False))
+                return newer() or bool(getattr(self, "paused", False))
             time.sleep(min(0.5, left))
-            if seq_map.get(chat, 0) > seq_before or getattr(self, "paused", False):
+            if newer() or getattr(self, "paused", False):
                 return True
 
     def _assist(self, chat: str, payload: dict) -> None:
@@ -363,10 +372,75 @@ class AssistMixin:
                  "、重启补回" if boot_catchup else "", fb_pct)
         return True
 
+    def _followup_target_ok(self, payload: dict, sender: str) -> bool:
+        """追问反馈时可以接：没 @ 别人、没引用别人；@ 的或引用的是主人、引用自己当初那条也算。"""
+        masters = set(getattr(self, "masters", None) or [])
+        quoted = payload.get("reply_to_user_id") or ""
+        if quoted and not payload.get("reply_to_bot") and quoted != sender and quoted not in masters:
+            return False
+        if payload.get("at_owner_only"):
+            return True
+        return not self._talking_to_other({**payload, "reply_to_user_id": ""})
+
+    def _try_feedback_followup(self, chat: str, payload: dict, q: str, seq_before: int | None = None,
+                               boot_catchup: bool = False, msg_ts: float | None = None) -> bool:
+        """反馈人追问自己最近报过的反馈（「这个还没修好吗」「还是这样」），没 @ 也接：先把追问挂到原条目上
+        （已处理过的改成待复核并告诉主人），再附上这条反馈的真实状态让她如实回答。其他人闲聊不受影响。"""
+        fb = getattr(self, "feedback", None)
+        if fb is None or not getattr(self, "is_feedback_group", lambda _c: False)(chat):
+            return False
+        sender = payload.get("sender_id") or payload.get("user_id") or ""
+        if not sender or sender in set(getattr(self, "masters", None) or []):
+            return False
+        kind = feedback.followup_kind(q)
+        days = self.cfg.get("feedback_followup_days")
+        if not kind or not days or not self._followup_target_ok(payload, sender):
+            return False
+        ts = float(msg_ts) if msg_ts else time.time()
+        it = fb.find_followup(chat, sender, ts, days)
+        if not it:
+            return False
+        recs = fb.records(payload.get("_mids") or [])
+        if not recs:
+            recs = [{"mid": payload.get("msg_id") or f"{chat}:{ts}", "ts": ts, "chat": chat, "sender": sender,
+                     "name": payload.get("senderName") or "", "text": q}]
+        before = fb.progress(it)
+        reopened = fb.note_followup(it, recs, broken=kind == "broken")
+        code, name = feedback.fb_code(it["id"]), payload.get("senderName") or "群友"
+        log.info("产品助手 %s：%s 追问 %s「%s」（%s%s）", self.name_of(chat), name, code, it["title"],
+                 "说还有问题" if kind == "broken" else "问进度", "，改为待复核" if reopened else "")
+        if reopened:
+            self.events.publish("feedback", {"id": it["id"]})
+            self.notify_owner(f"【反馈追问 · 待复核】{name} 在「{self.name_of(chat)}」追问 {code}「{it['title']}」：\n"
+                              f"{q[:200]}\n\n之前：{before}\n已改为待复核（fuxi-fb list 能看到），/fb {it['id']} 看详情")
+        table = getattr(self, "_fb_followup_at", None)
+        if table is None:
+            table = self._fb_followup_at = {}
+        last = table.get((chat, sender), 0.0)
+        if last and time.monotonic() - last < FB_FOLLOWUP_COOLDOWN:
+            return False     # 刚答过这位：挂上就行，补充的话交给同人续接
+        wait_s = 10 if payload.get("at_owner_only") else max(8, self.cfg.get("fuyu_qa_delay") or 0)
+        elapsed = max(0.0, time.time() - ts) if msg_ts else 0.0
+        if not boot_catchup and self._wait_qa_yield(chat, seq_before, max(0.0, wait_s - elapsed), sender=sender):
+            log.info("产品助手 %s：追问反馈避让（%d 秒内已有人接话）", self.name_of(chat), wait_s)
+            return True
+        tail = ("\n\n（这位群友在追问自己之前报过的问题，没 @ 你。下面是这条反馈的真实记录，只按它回答：不编进度、"
+                "版本号和时间，不承诺什么时候修好，也不用报编号；简短自然地告诉对方现在的状态，别用客服腔，别追问系统版本）\n"
+                + fb.followup_facts(it))
+        payload["text"] = _fit_append(payload["text"], "", "", tail)
+        payload["at_me"] = True
+        table[(chat, sender)] = time.monotonic()
+        self._mark_fb_ack(chat)
+        self._mark_fuyu_proactive(chat)
+        return True
+
     def _assist_proactive(self, chat: str, payload: dict, q: str, seq_before: int | None = None,
                           boot_catchup: bool = False, msg_ts: float | None = None,
                           followup_img: bool = False) -> None:
         if len(q) < 2 or self._is_group_silenced(chat):
+            return
+        if not followup_img and self._try_feedback_followup(chat, payload, q, seq_before,
+                                                            boot_catchup=boot_catchup, msg_ts=msg_ts):
             return
         reply_to_other = bool(payload.get("reply_to_user_id") and not payload.get("reply_to_bot"))
         if reply_to_other:

@@ -135,6 +135,7 @@ STATUS_ZH = {
     "in_progress": "处理中",
     "answered": "群里已答",
     "fixed": "已处理",
+    "reopened": "待复核",
     "ignored": "已忽略",
 }
 
@@ -151,6 +152,10 @@ def print_item(it: dict, image_paths: list[str] | None = None) -> None:
         print(f"说明: {it['detail']}")
     print(f"平台: {it.get('platform') or '未知'} | 提及次数: {it.get('count', 1)} | 反馈人: {', '.join(it.get('reporters') or []) or '-'}")
     print(f"时间: 首次 {fmt_ts(it.get('first_seen'))} / 最近 {fmt_ts(it.get('last_seen'))}")
+    if it.get("followups"):
+        print(f"追问: {it['followups']} 次，最近 {fmt_ts(it.get('followup_at'))}")
+    if it.get("status") == "reopened":
+        print(f"待复核: {fmt_ts(it.get('reopened_at'))} 反馈人说还有问题（之前状态：{STATUS_ZH.get(it.get('reopened_from') or '', it.get('reopened_from') or '-')}）")
     if it.get("issue"):
         print(f"Issue: #{it['issue']} ({it.get('progress') or ''})")
     if it.get("agent_pr"):
@@ -184,7 +189,7 @@ def main() -> None:
     p_list = sub.add_parser("list", help="列出近期群反馈")
     p_list.add_argument("--sync", action="store_true", help="先立即把最新群消息归类")
     p_list.add_argument("--days", type=int, default=14, help="查看最近 N 天（默认 14）")
-    p_list.add_argument("--status", default="", help="按状态过滤，逗号分隔：new,in_progress,known,fixed")
+    p_list.add_argument("--status", default="", help="按状态过滤，逗号分隔：new,in_progress,known,fixed,reopened")
     p_list.add_argument("--all", action="store_true", help="包含已忽略条目")
     p_list.add_argument("--json", action="store_true", help="输出原始 JSON")
 

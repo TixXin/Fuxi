@@ -10,7 +10,7 @@ import "./Feedback.css";
 
 type Cat = "all" | FeedbackItem["category"];
 const ICON = { bug: <Bug size={16} />, suggestion: <Lightbulb size={16} />, question: <HelpCircle size={16} /> };
-const TONE: Record<string, "mint" | "warn" | "bad" | "accent" | undefined> = { new: "warn", known: "accent", fixed: "mint", answered: "mint" };
+const TONE: Record<string, "mint" | "warn" | "bad" | "accent" | undefined> = { new: "warn", known: "accent", fixed: "mint", answered: "mint", reopened: "bad" };
 
 export function Feedback({ onMenu }: { onMenu: () => void }) {
   const [ignored, setIgnored] = useState(false);

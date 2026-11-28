@@ -41,6 +41,7 @@ log = logging.getLogger("fuxi")
 
 # 交给内核的消息类型：文本 + 解析过的 appmsg（引用、链接、文件、拍一拍…）
 ACCEPT_TYPES = ("text",) + messages.APP_KINDS + messages.MEDIA_KINDS
+HOT_REPOLL = 180   # 会话有新消息后这么多秒内，库一变就再读一遍（接住同一秒晚入库的图片）
 
 
 def _brief(text: str) -> str:
@@ -135,6 +136,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self._fuyu_proactive_at: dict[str, float] = {}
         self._group_silenced_until: dict[str, float] = {}
         self._chat_msg_seq: dict[str, int] = {}
+        self._chat_seq_log: dict[str, collections.deque] = {}   # 每个会话最近收到的 (序号, 发言人)，避让时分清是谁说的
+        self._hot_chats: dict[str, float] = {}
+        self.feedback.followup_days = lambda: self.cfg.get("feedback_followup_days")
         self.control = control.Control(self)
         self.owner_agent = owner_agent.OwnerAgent(self, state)
         self.apply_settings()
@@ -253,7 +257,17 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     out.append(u)
                 self.session_seen[u] = ts
         self.session_seen["__init__"] = 1
-        return out
+        # 和文字同一秒发的图片常在缩略图下好后才入库（实测晚 2~3 分钟），会话时间戳却不变，只看时间戳就要等
+        # 下一条消息才读到它，那时已超过 stale 被当成旧消息跳过：最近 HOT_REPOLL 秒有动静的会话，库一变也再读一遍
+        hot = getattr(self, "_hot_chats", None)
+        if hot is None:
+            return out
+        now = time.monotonic()
+        for u in out:
+            hot[u] = now
+        for u in [u for u, t in hot.items() if now - t > HOT_REPOLL]:
+            hot.pop(u, None)
+        return out + [u for u in hot if u not in out]
 
     def _allowed_chat(self, chat: str) -> bool:
         return self.allowlist.allows(chat)
@@ -308,7 +322,12 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     self.pool.submit(self._run_command, control.extract_command(m.text, names), m.chat)
             acc = [m for m in new if m not in cmds and self._accept(m)]
             if acc:
-                self._chat_msg_seq[chat] = self._chat_msg_seq.get(chat, 0) + len(acc)
+                seq0 = self._chat_msg_seq.get(chat, 0)
+                self._chat_msg_seq[chat] = seq0 + len(acc)
+                seq_log = getattr(self, "_chat_seq_log", None)
+                if seq_log is not None:
+                    lg = seq_log.setdefault(chat, collections.deque(maxlen=50))
+                    lg.extend((seq0 + i + 1, m.sender) for i, m in enumerate(acc))
                 self.pending.setdefault(chat, []).extend(acc)
                 self.pending_at[chat] = time.monotonic()
                 self.pending_seen[chat] = time.time()
@@ -640,6 +659,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             if seq_before is not None:
                 payload["_chat_seq"] = seq_before
             payload["_msg_ts"] = batch[-1].create_time
+            payload["_mids"] = [m.msg_id for m in batch]
             if boot_catchup:
                 payload["_boot_catchup"] = True
             if followup_img:
@@ -648,6 +668,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             was_followup = bool(payload.pop("_followup_turn", False))
             payload.pop("_chat_seq", None)
             payload.pop("_msg_ts", None)
+            payload.pop("_mids", None)
             payload.pop("_boot_catchup", None)
             payload.pop("_followup_img", None)
             log.info("→ 内核 %s [%s] %s", payload["chat_title"] or self.name_of(chat), payload["senderName"],

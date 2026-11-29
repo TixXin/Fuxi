@@ -337,6 +337,8 @@ class CareTest(unittest.TestCase):
         b.kernel.send_permission.return_value = (True, "")
         b.kernel.care_text.return_value = {"text": "在干啥呢"}
         b.send = mock.Mock(return_value=mock.Mock(ok=True))
+        b.sender = mock.Mock()
+        b.sender.window_state.return_value = "ok"
         self.b, self.path = b, os.path.join(d, "care.json")
         self.c = care.Care(b, self.path)
 
@@ -368,6 +370,53 @@ class CareTest(unittest.TestCase):
         self.assertEqual(self.c.tick(), "已暂停")
         self.b.send.assert_not_called()
         self.assertIn("当前不发：已暂停", self.c.brief())
+
+    def test_window_not_ok_skips_without_kernel_or_model(self):
+        self.b.sender.window_state.return_value = "login"
+        for _ in range(5):
+            self.assertEqual(self.c.tick(), "微信待登录")
+        self.b.kernel.care_due.assert_not_called()
+        self.b.kernel.care_text.assert_not_called()
+        self.b.send.assert_not_called()
+        self.b.sender.window_state.side_effect = RuntimeError("xdotool 挂了")
+        self.assertIn("微信窗口异常", self.c.tick())
+        self.b.kernel.care_text.assert_not_called()
+        # 恢复登录后照常发
+        self.b.sender.window_state.side_effect = None
+        self.b.sender.window_state.return_value = "ok"
+        self.assertEqual(self.c.tick(), "sent")
+
+    def test_send_failure_backs_off_instead_of_regenerating_every_minute(self):
+        self.b.send.return_value = mock.Mock(ok=False, error="找不到微信主窗口，放弃发送")
+        self.assertIn("发送失败", self.c.tick())
+        for _ in range(10):
+            self.assertIn("退避中", self.c.tick())
+        self.assertEqual(self.b.kernel.care_text.call_count, 1)
+        # 退避到期后再试一次；连续失败退避翻倍
+        self.c.retry_at = 0
+        self.assertIn("发送失败", self.c.tick())
+        self.assertGreater(self.c.retry_at - __import__("time").time(), 1100)
+        self.assertEqual(self.b.kernel.care_text.call_count, 2)
+        # 当天失败到上限后今天不再试
+        self.c.retry_at = 0
+        self.c.tick()
+        self.c.retry_at = 0
+        self.assertIn("明天再试", self.c.tick())
+        self.assertEqual(self.b.kernel.care_text.call_count, 3)
+        # 手动 /care 不受退避限制
+        self.b.send.return_value = mock.Mock(ok=True)
+        self.assertEqual(self.c.tick(manual=True), "sent")
+        self.assertEqual((self.c.fails, self.c.retry_at), (0, 0.0))
+
+    def test_relogin_clears_backoff(self):
+        self.b.send.return_value = mock.Mock(ok=False, error="放弃发送")
+        self.c.tick()
+        self.assertIn("退避中", self.c.tick())
+        self.b.sender.window_state.return_value = "login"
+        self.assertEqual(self.c.tick(), "微信待登录")
+        self.b.sender.window_state.return_value = "ok"
+        self.b.send.return_value = mock.Mock(ok=True)
+        self.assertEqual(self.c.tick(), "sent")
 
 
 class StickerTest(unittest.TestCase):

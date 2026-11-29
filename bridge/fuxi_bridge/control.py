@@ -222,7 +222,7 @@ class Control:
         b = self.b
         if not b.care_on:
             return "主动搭话已关闭（/设置 主动搭话 开）。"
-        r = b.care.tick()
+        r = b.care.tick(manual=True)
         return "已发出一次主动搭话。" if r == "sent" else f"这次不发：{r}"
 
     def save_sticker(self, arg: str) -> str:

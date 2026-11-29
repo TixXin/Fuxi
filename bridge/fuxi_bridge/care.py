@@ -9,6 +9,10 @@
 
 桥接这边再加几道闸：暂停 / 熔断 / 静默时段不发；目标必须在桥接白名单里；最近
 quietAfterMinutes 分钟内有过聊天的会话算「正在聊」，不打扰；生成期间对方来了消息也放弃。
+
+发不出去时不空耗模型：微信主窗口不正常（掉线待扫码、藏到托盘、没窗口）直接跳过本轮，
+不问内核也不生成；窗口正常却发送失败则退避（10 → 20 → 40 … 分钟，最长 2 小时），
+当天失败 FAIL_DAILY_CAP 次后今天不再试。微信从异常恢复正常时清掉退避。手动 /care 不受退避限制。
 """
 
 from __future__ import annotations
@@ -41,6 +45,10 @@ REASONS = {
 
 
 class Care:
+    BACKOFF_FIRST = 600      # 发送失败后首次退避（秒），之后每次翻倍
+    BACKOFF_MAX = 7200
+    FAIL_DAILY_CAP = 3       # 当天失败这么多次就不再试，明天重新开始
+
     def __init__(self, bridge: "Bridge", state_path: str, interval: float = 60):
         self.b = bridge
         self.path = state_path
@@ -49,6 +57,11 @@ class Care:
         self.day = ""
         self.sent_today = 0
         self.last_reason = ""  # 最近一次「不发」的原因，/状态 里看
+        self.fails = 0         # 连续发送失败次数（成功或微信恢复登录后清零）
+        self.fail_day = ""     # fails_today 属于哪天
+        self.fails_today = 0
+        self.retry_at = 0.0    # 退避到这个时间（time.time()）之前不再尝试
+        self._wx_bad = False   # 上一轮看到微信窗口不正常
         self._lock = threading.Lock()
         self._load()
 
@@ -101,14 +114,52 @@ class Care:
         except KernelError:
             return 20
 
-    def tick(self) -> str:
-        """检查一次；返回结果说明（测试和 /状态 用）。"""
+    def tick(self, manual: bool = False) -> str:
+        """检查一次；返回结果说明（测试和 /状态 用）。manual = 手动 /care，不受失败退避限制。"""
         with self._lock:
-            r = self._tick()
+            r = self._tick(manual)
             self.last_reason = "" if r == "sent" else r
             return r
 
-    def _tick(self) -> str:
+    def _window_problem(self) -> str:
+        """微信主窗口不正常时返回原因（本轮不发、不生成）；正常返回空串。从异常恢复时清掉退避。"""
+        try:
+            state = self.b.sender.window_state()
+        except Exception as e:
+            state = f"查询失败：{e}"
+        if state != "ok":
+            self._wx_bad = True
+            return {"login": "微信待登录", "tray": "微信主窗口被隐藏到托盘",
+                    "missing": "找不到微信窗口"}.get(state, f"微信窗口异常（{state}）")
+        if self._wx_bad:
+            self._wx_bad = False
+            if self.fails or self.retry_at:
+                log.info("微信窗口恢复正常，清除主动搭话的失败退避")
+            self.fails, self.retry_at = 0, 0.0
+            self.fails_today, self.fail_day = 0, ""
+        return ""
+
+    def _backoff(self) -> str:
+        """发送失败后的退避/当日上限；不用等返回空串。"""
+        today = time.strftime("%Y-%m-%d")
+        if self.fail_day != today:
+            self.fail_day, self.fails_today = today, 0
+        if self.fails_today >= self.FAIL_DAILY_CAP:
+            return f"今天已发送失败 {self.fails_today} 次，明天再试"
+        wait = self.retry_at - time.time()
+        if wait > 0:
+            return f"上次发送失败，退避中（还要 {int(wait // 60) + 1} 分钟）"
+        return ""
+
+    def _note_failure(self, error: str) -> None:
+        self._backoff()  # 跨天时先把当日计数归零
+        self.fails += 1
+        self.fails_today += 1
+        delay = min(self.BACKOFF_FIRST * 2 ** (self.fails - 1), self.BACKOFF_MAX)
+        self.retry_at = time.time() + delay
+        log.warning("主动搭话发送失败（今天第 %d 次），%d 分钟后再试：%s", self.fails_today, delay // 60, error)
+
+    def _tick(self, manual: bool = False) -> str:
         b = self.b
         if not b.care_on:
             return "已关闭（/设置 主动搭话 开）"
@@ -118,6 +169,14 @@ class Care:
             return "已熔断"
         if b.in_quiet_hours():
             return "静默时段"
+        # 发不出去就别问内核、别调模型（掉线那天曾每分钟生成一句、发失败再来）
+        problem = self._window_problem()
+        if problem:
+            return problem
+        if not manual:
+            wait = self._backoff()
+            if wait:
+                return wait
         quiet = self.quiet_minutes()
         active = self.active_chats(quiet)
         due = b.kernel.care_due(self.last_ms, self._today(), active)
@@ -146,7 +205,9 @@ class Care:
         from .app import SendJob
         job = b.send(SendJob(chat=chat, text=text, source="care"))
         if not job.ok:
+            self._note_failure(job.error)
             return f"发送失败：{job.error}"
+        self.fails, self.retry_at = 0, 0.0
         self.last_ms = int(time.time() * 1000)
         self._today()
         self.sent_today += 1

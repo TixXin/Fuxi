@@ -111,6 +111,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.paused = os.path.exists(self.paused_path)
         self.relogin_timer = relogin.ReloginCycle()   # 定时退出再登录（设置「定时重登」）
         self.outage = outage.OutageCatchup()          # 掉线恢复、解除熔断后补回没回的消息
+        self.night = relogin.NightOffline()           # 夜间下线（设置「夜间下线」）
         self.care = care.Care(self, os.path.join(state, "care.json"))
         self.kernel_data = env.get("FUXI_KERNEL_DATA", "/kernel-data")  # 内核 data 卷（只读）挂在这里
         self.images = images.Images(os.path.dirname(os.path.normpath(self.db_root)), self.self_wxid,
@@ -699,8 +700,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         out = []
         if self.halted:
             out.append(f"已熔断：{self.halted}")
+        night = getattr(self, "night", None)
         state = self.sender.window_state()
-        if state != "ok":
+        if state != "ok" and not (night and night.active(self)):   # 夜间下线时不在线是计划内的
             login_msg = {
                 "clicked_login": "微信待登录（已自动点登录，请在手机上确认）",
                 "waiting_phone": "微信待登录（请在手机上确认登录）",
@@ -715,7 +717,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             out.append("消息轮询停滞或持续出错")
         if now - self.kernel_ok_at > 90:
             out.append("内核不可达")
-        if self.last_abort and now - self.last_abort[0] < 600:
+        planned = night and "找不到微信主窗口" in self.last_abort[1] and night.active(self, self.last_abort[0]) \
+            if self.last_abort else False
+        if self.last_abort and now - self.last_abort[0] < 600 and not planned:
             out.append(f"10 分钟内有发送被拦截：{self.last_abort[1]}")
         return out
 
@@ -740,6 +744,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             return state, ""
         if getattr(self, "relogin_timer", None) and self.relogin_timer.busy:
             return "cycling", ""   # 定时重登正在退出/进入，别插手
+        night = getattr(self, "night", None)
+        if night and (night.busy or (not force and night.active(self))):
+            return "night_offline", ""   # 夜间下线：到点由它自己登回来
         if not force:
             if self.paused or not self.cfg.get("auto_relogin"):
                 return "disabled", ""
@@ -883,6 +890,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 if now_m >= next_relogin:
                     next_relogin = now_m + 20
                     self._relogin_tick()
+                    self.night.tick(self)
                     cycle.tick(self)
                     self.outage.tick(self)
                 if getattr(self, "_last_wx_state", "ok") == "login" and "session/session.db" not in self.keyring.keys:

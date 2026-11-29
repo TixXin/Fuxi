@@ -149,6 +149,9 @@ ITEMS: list[Item] = [
     Item("relogin_cycle", "定时重登", "bool", False,
          "每隔「定时重登间隔」小时（随机）在微信里退出登录，等 5 秒再点「进入微信」登回来；"
          "微信设置里「登录方式」不是「自动」或没开「保留聊天记录」时不退出"),
+    Item("night_offline", "夜间下线", "text", "",
+         "每天这段时间退出微信登录、到点再点「进入微信」登回来，如 02:00-06:00；空 = 不下线。"
+         "这段时间收不到也发不了消息，不告警、不自动重登，登回来后会补回没回的消息；要求登录方式是「自动」"),
     Item("relogin_every", "定时重登间隔", "text", "3-5", "定时重登隔多少小时，写成「3-5」表示每次在 3～5 小时之间随机；最短 1 小时"),
 ]
 BY_KEY = {i.key: i for i in ITEMS}
@@ -202,7 +205,7 @@ def parse(item: Item, raw) -> object:
         raise ValueError(f"{item.label} 格式：12:00")
     if item.key == "agent_token_expires" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         raise ValueError(f"{item.label} 格式：2027-11-24")
-    if item.key in ("quiet", "open_hours", "owner_notify_hours") and not _QUIET.match(s):
+    if item.key in ("quiet", "open_hours", "owner_notify_hours", "night_offline") and not _QUIET.match(s):
         raise ValueError(f"{item.label} 格式：09:00-24:00")
     return s
 

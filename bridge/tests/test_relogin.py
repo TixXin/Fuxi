@@ -194,5 +194,111 @@ class CycleTest(unittest.TestCase):
         b.sender.auto_relogin.assert_not_called()
 
 
+def at(day, hh, mm=0):
+    import time as _t
+    return _t.mktime((2026, 11, day, hh, mm, 0, 0, 0, -1))
+
+
+def finish(job):
+    res = job.action()
+    job.done.set()
+    return res
+
+
+class NightOfflineTest(unittest.TestCase):
+    def test_window(self):
+        self.assertEqual(relogin.window_start("02:00-06:00", at(29, 3)), at(29, 2))
+        self.assertIsNone(relogin.window_start("02:00-06:00", at(29, 6)))
+        self.assertIsNone(relogin.window_start("02:00-06:00", at(29, 1, 59)))
+        self.assertEqual(relogin.window_start("23:00-05:00", at(29, 1)), at(28, 23))
+        self.assertEqual(relogin.window_start("23:00-05:00", at(29, 23, 30)), at(29, 23))
+        self.assertIsNone(relogin.window_start("", at(29, 3)))
+        self.assertIsNone(relogin.window_start("乱写", at(29, 3)))
+
+    def test_logout_at_start_login_at_end(self):
+        b = bridge()
+        b.cfg.set("night_offline", "02:00-06:00")
+        n = relogin.NightOffline()
+        n.tick(b, now=at(29, 1, 59))
+        self.assertEqual(b.jobs, [])
+        n.tick(b, now=at(29, 2))
+        self.assertEqual(len(b.jobs), 1)
+        with mock.patch("fuxi_bridge.relogin.logout_only", return_value="ok") as lo:
+            self.assertEqual(finish(b.jobs[0]), "ok")
+        lo.assert_called_once()
+        b.sender.window_state.return_value = "login"
+        n.tick(b, now=at(29, 2, 1))
+        n.tick(b, now=at(29, 4))
+        self.assertEqual(len(b.jobs), 1)            # 这一晚已经退过了
+        n.tick(b, now=at(29, 6))
+        self.assertEqual(len(b.jobs), 2)            # 到点登回来
+        with mock.patch("fuxi_bridge.relogin.login_only", return_value="ok"):
+            self.assertEqual(finish(b.jobs[1]), "ok")
+        self.assertEqual(b._last_wx_state, "login")  # 会重扫密钥
+        n.tick(b, now=at(29, 6, 1))
+        self.assertEqual(len(b.jobs), 2)
+
+    def test_owner_logs_in_during_window_is_left_alone(self):
+        b = bridge()
+        b.cfg.set("night_offline", "02:00-06:00")
+        n = relogin.NightOffline()
+        n.tick(b, now=at(29, 2))
+        with mock.patch("fuxi_bridge.relogin.logout_only", return_value="ok"):
+            finish(b.jobs[0])
+        b.sender.window_state.return_value = "ok"   # 主人半夜手动登回来
+        n.tick(b, now=at(29, 3))
+        self.assertEqual(len(b.jobs), 1)
+        n.tick(b, now=at(30, 2))                    # 第二晚照常退
+        self.assertEqual(len(b.jobs), 2)
+
+    def test_failed_logout_retries_three_times(self):
+        b = bridge()
+        b.cfg.set("night_offline", "02:00-06:00")
+        n = relogin.NightOffline()
+        with mock.patch("fuxi_bridge.relogin.logout_only", return_value="登录方式不是「自动」"), \
+                mock.patch("fuxi_bridge.relogin.time.time", side_effect=lambda: t[0]):
+            t = [at(29, 2)]
+            for i in range(5):
+                n.tick(b, now=t[0])
+                if len(b.jobs) > i:
+                    finish(b.jobs[i])
+                n.tick(b, now=t[0] + 60)            # 退避期内不重试
+                t[0] += relogin.RETRY_LATER
+        self.assertEqual(len(b.jobs), relogin.NightOffline.MAX_TRIES)
+
+    def test_already_offline_is_not_logged_out(self):
+        b = bridge()
+        b.cfg.set("night_offline", "02:00-06:00")
+        b.sender.window_state.return_value = "login"
+        n = relogin.NightOffline()
+        n.tick(b, now=at(29, 2))
+        self.assertEqual(b.jobs, [])
+
+    def test_bridge_quiet_during_window(self):
+        b = bridge()
+        b.cfg.set("night_offline", "00:00-24:00")
+        b.sender.window_state.return_value = "login"
+        b.night = relogin.NightOffline()
+        self.assertEqual(b._relogin_tick(), ("night_offline", ""))
+        b.sender.auto_relogin.assert_not_called()
+        c = relogin.ReloginCycle(rand=lambda lo, hi: 3.0)
+        c.next_at = 0
+        c.tick(b, now=100)
+        self.assertEqual(b.jobs, [])                # 定时重登也不动
+
+    def test_no_alert_for_planned_offline(self):
+        import time as _t
+        b = bridge()
+        b.cfg.set("night_offline", "00:00-24:00")
+        b.night = relogin.NightOffline()
+        b.sender.window_state.return_value = "login"
+        b.keyring = mock.Mock(keys={"session/session.db": 1, "message/message_0.db": 1})
+        b.last_poll_ok_at = b.kernel_ok_at = _t.time()
+        b.last_abort = (_t.time(), "进入会话时出错：找不到微信主窗口（未登录、待确认或已退出），放弃发送")
+        self.assertEqual(b.problems(), [])
+        b.cfg.set("night_offline", "")
+        self.assertEqual(len(b.problems()), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

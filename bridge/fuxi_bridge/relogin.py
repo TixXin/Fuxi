@@ -90,12 +90,35 @@ def logout_relogin(s: "Sender", wait: float = 5.0, login_timeout: float = 60.0) 
     """退出登录 → 等 wait 秒 → 进入微信。返回 ok 或没做成的原因（中文）。"""
     with s._lock:
         try:
-            return _logout_relogin(s, wait, login_timeout)
+            res = _logout(s)
+            if res != "ok":
+                return res
+            log.warning("定时重登：已退出登录，%g 秒后进入微信", wait)
+            time.sleep(wait)
+            return _login(s, login_timeout)
         finally:
             s._current_chat = None
 
 
-def _logout_relogin(s: "Sender", wait: float, login_timeout: float) -> str:
+def logout_only(s: "Sender") -> str:
+    """只退出登录（夜间下线）。返回 ok 或没做成的原因。"""
+    with s._lock:
+        try:
+            return _logout(s)
+        finally:
+            s._current_chat = None
+
+
+def login_only(s: "Sender", login_timeout: float = 60.0) -> str:
+    """在登录小窗点「进入微信」（夜间下线结束）。已经登着返回 ok。"""
+    with s._lock:
+        try:
+            return "ok" if s.window_state() == "ok" else _login(s, login_timeout)
+        finally:
+            s._current_chat = None
+
+
+def _logout(s: "Sender") -> str:
     main = s.window()
     mh = next((hh for w, _, hh in s._windows() if w == main), 1280)
     s._click_in(main, MENU_X, mh - MENU_FROM_BOTTOM)
@@ -137,8 +160,10 @@ def _logout_relogin(s: "Sender", wait: float, login_timeout: float) -> str:
                     time.sleep(0.5)
     if not _wait(lambda: s.window_state() == "login", 20):
         return "点了确定但没回到登录窗口"
-    log.warning("定时重登：已退出登录，%g 秒后进入微信", wait)
-    time.sleep(wait)
+    return "ok"
+
+
+def _login(s: "Sender", login_timeout: float) -> str:
     wins = [w for w in s._windows() if w[1] >= 300]
     if not wins:
         return "退出后找不到登录窗口"
@@ -183,7 +208,8 @@ class ReloginCycle:
             return
         if now < self.next_at or self.busy:
             return
-        if b.paused or b.halted or b.sender.window_state() != "ok":
+        night = getattr(b, "night", None)
+        if b.paused or (night and (night.busy or night.active(b, now))) or b.halted or b.sender.window_state() != "ok":
             self.next_at = now + RETRY_LATER
             return
         self._schedule(b, now)
@@ -204,4 +230,97 @@ class ReloginCycle:
             b._last_wx_state = "login"   # 下一轮 _relogin_tick 看到 login → ok，会重扫数据库密钥
         else:
             log.warning("定时重登没做成：%s", res)
+        return res
+
+
+def _minutes(spec: str) -> tuple[int, int] | None:
+    """「02:00-06:00」→ (120, 360)；不合法返回 None。可以跨午夜（23:00-05:00）。"""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", str(spec or ""))
+    if not m:
+        return None
+    a, b = int(m[1]) * 60 + int(m[2]), int(m[3]) * 60 + int(m[4])
+    return (a, b) if a != b and a < 1440 and b <= 1440 else None
+
+
+def window_start(spec: str, now: float) -> float | None:
+    """now 落在下线时段里时，返回这一段开始的时间戳（每晚一个，用来记「这一晚退过了」）；不在时段里返回 None。"""
+    ab = _minutes(spec)
+    if not ab:
+        return None
+    a, b = ab
+    t = time.localtime(now)
+    m = t.tm_hour * 60 + t.tm_min
+    inside = a <= m < b if a < b else (m >= a or m < b)
+    if not inside:
+        return None
+    midnight = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+    start = midnight + a * 60
+    return start - 86400 if start > now else start
+
+
+class NightOffline:
+    """夜间下线（设置「夜间下线」，如 02:00-06:00）：时段开始时退出微信登录，结束时点「进入微信」登回来。
+
+    每晚只退一次：时段里有人手动登回来就不再退。时段里不自动重登、不定时重登，
+    微信不在线也不算问题（不告警）。退出没成功 10 分钟后再试，每晚最多 3 次。"""
+
+    MAX_TRIES = 3
+
+    def __init__(self):
+        self.done_for: float | None = None   # 哪一晚（时段开始时间）已经退过了
+        self.tries_for: float | None = None
+        self.tries = 0
+        self.retry_at = 0.0
+        self.inside = False
+        self.job: SendJob | None = None
+
+    @property
+    def busy(self) -> bool:
+        return self.job is not None and not self.job.done.is_set()
+
+    def active(self, b: "Bridge", now: float | None = None) -> bool:
+        return window_start(b.cfg.get("night_offline") or "", time.time() if now is None else now) is not None
+
+    def tick(self, b: "Bridge", now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        start = window_start(b.cfg.get("night_offline") or "", now)
+        if start is None:
+            if self.inside:
+                self.inside = False
+                log.warning("夜间下线结束，进入微信")
+                if not self.busy and b.sender.window_state() == "login":
+                    self.job = b.enqueue(SendJob(chat="", source="gui", verify=False, action=lambda: self._login(b)))
+            return
+        if not self.inside:
+            self.inside = True
+            log.warning("夜间下线开始（%s）", b.cfg.get("night_offline"))
+        if self.done_for == start or self.busy or now < self.retry_at:
+            return
+        if self.tries_for != start:
+            self.tries_for, self.tries = start, 0
+        if self.tries >= self.MAX_TRIES:
+            return
+        if b.sender.window_state() != "ok":   # 本来就不在线（掉线了）：不用退
+            self.done_for = start
+            return
+        self.job = b.enqueue(SendJob(chat="", source="gui", verify=False, action=lambda: self._logout(b, start)))
+
+    def _logout(self, b: "Bridge", start: float) -> str:
+        res = logout_only(b.sender)
+        if res == "ok":
+            self.done_for = start
+            log.warning("夜间下线：已退出微信登录")
+        else:
+            self.tries += 1
+            self.retry_at = time.time() + RETRY_LATER
+            log.warning("夜间下线没退成（第 %d 次）：%s", self.tries, res)
+        return res
+
+    def _login(self, b: "Bridge") -> str:
+        res = login_only(b.sender)
+        if res == "ok":
+            log.warning("夜间下线结束：已重新登录")
+            b._last_wx_state = "login"   # 下一轮 _relogin_tick 重扫数据库密钥
+        else:
+            log.warning("夜间下线结束，登回来没成：%s（交给自动重登和告警）", res)
         return res

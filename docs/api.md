@@ -110,11 +110,21 @@ curl -s -H "Authorization: Bearer $T" -H "Content-Type: application/json" \
 {"key": "fuyu-v1.2.3", "text": "浮屿 v1.2.3 已更新…", "image_base64": "<png>", "to": "可省，默认用 /设置 发版群"}
 ```
 
-→ `{"ok": true, "created": true, "item": {"key", "code", "to", "status", "status_zh"}}`。`key` 是幂等键：
-同一个 key 再调只返回原记录（`created: false`），不会重复预览或重复发群。直接发时返回的 `status` 已是 `sent` 或 `failed`。
-`status`：`pending` 等确认、
-`sent` 已发出、`cancelled`、`expired`（24 小时没确认）、`failed`（发了一半不会自动重试，避免刷屏）。
-遥控：`/待发` 列出、`/发布 [编号]`、`/取消 [编号]`。
+→ `{"ok": true, "created": true, "item": {"key", "code", "to", "status", "status_zh", "error", "wait"}}`。`key` 是幂等键：
+`pending`、`queued`、`sending`、`sent`、`cancelled` 的再调只返回原记录（`created: false`），不会重复预览或重复发群；
+`failed`、`expired` 的再调用这次带来的图和字**重新来一遍**（`created: true`），上次已经发出去的部分（比如图）不再发。
+
+`status`：`pending` 等确认、`queued` 等微信上线、`sending`、`sent` 已发出、`cancelled`、`expired`（24 小时没确认）、`failed`。
+直接发时返回的 `status` 是 `sent`、`queued` 或 `failed`：
+
+- 微信不在线（夜间下线、定时重登中、未登录或待手机确认、刚登回来还没重扫密钥）时不判失败，记成 `queued`，`wait` 写原因；
+  登回来稳定 1 分钟后自动发出。发的时候因为掉线、有人在用微信而没粘贴任何内容就放弃的也排队。排队 24 小时还没发出去才判 `failed`，
+  这时会私聊告诉主人。
+- 进了会话之后才出错、已熔断等判 `failed`，不自动重试；失败、过期的记录留着图 30 天。
+
+遥控（只认主人）：`/待发` 列出等确认和排队的、`/发布 [编号]`、`/取消 [编号]`、`/补发 版本或key`（重发失败或过期的，
+如 `/补发 0.3.15-beta.4`；不带参数列出没发出去的）。主人私聊问「beta.4 的公告怎么没发」也能查到记录和原因，
+让她补发会先要确认。旧版本发失败时会删图，这种记录 `/补发` 不了，让浮屿再推一次同一个版本即可。
 
 ## 示例（在本机通过 SSH 调用）
 

@@ -22,6 +22,7 @@ def fake_bridge():
     b.halted, b.paused, b.quiet = "", False, ""
     b.in_quiet_hours.return_value = False
     b.sender.window_state.return_value = "ok"
+    b.night = b.relogin_timer = None   # 不在夜间下线、不在定时重登（发版公告据此判断微信能不能发）
     b.keyring.keys = {"a": 1, "b": 2}
     b.kernel_ok_at = b.last_poll_ok_at = b.started = time.time()
     b.allowlist.items = ["filehelper", "g@chatroom"]

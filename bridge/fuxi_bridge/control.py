@@ -13,7 +13,8 @@
   /test /测试 名字          只打开该会话并核对标题、不发送，回报耗时
   /sticker /存表情 [分类]   把 10 分钟内发到这里的最新表情存进图库（默认开心，还有傲娇、炸毛）
   /care /搭话              立即检查一次主动搭话
-  /announce /待发          列出等确认的发版公告；/pub [编号] 发出，/cancel [编号] 放弃
+  /announce /待发          列出等确认和排队等微信上线的发版公告；/pub [编号] 发出，/cancel [编号] 放弃
+  /resend /补发 [版本或key] 重发发送失败或过期的发版公告（如 /补发 0.3.15-beta.4）；不带参数列出没发出去的
   /kb /资料                资料库状态；/kb sync 同步；/kb search 问题；/kb faq；/kb add 问题 | 回答；/kb del 编号
   /fb /反馈                最近 7 天群反馈；/fb 1（或 FB-1）看详情；/fb sync 整理；/fb digest 摘要；/fb summary 小结
   /ignore /忽略 编号        忽略该反馈（支持 1 或 FB-1）
@@ -464,7 +465,19 @@ class Control:
             return str(e)
         if it["status"] == "sent":
             return f"#{it['code']} 已发到「{it['to']}」。"
-        return f"#{it['code']} 发送失败：{it.get('error')}（不会自动重试，避免重复发）"
+        if it["status"] == "queued":
+            return f"#{it['code']} 现在发不了（{it.get('wait')}），已排队，微信登回来后自动发到「{it['to']}」。"
+        return f"#{it['code']} 发送失败：{it.get('error')}（不会自动重试，看过原因后可以 /补发 {it['key']}）"
+
+    def announce_resend(self, arg: str) -> str:
+        from .announce import AnnounceError
+        a = self.b.announcer
+        if not arg.strip():
+            return a.resend_listing()
+        try:
+            return a.outcome(a.resend(arg))
+        except AnnounceError as e:
+            return str(e)
 
     def group_qr(self, arg: str) -> str:
         qr = getattr(self.b, "groupqr", None)
@@ -531,6 +544,7 @@ COMMANDS = {
     "/待发": "announce_list", "/announce": "announce_list", "/pending": "announce_list",
     "/发布": "announce_publish", "/pub": "announce_publish", "/publish": "announce_publish",
     "/取消": "announce_cancel", "/cancel": "announce_cancel",
+    "/补发": "announce_resend", "/resend": "announce_resend",
     "/资料": "knowledge", "/kb": "knowledge", "/docs": "knowledge",
     "/浮屿": "fuyu", "/fuyu": "fuyu",
     "/反馈": "feedback", "/fb": "feedback", "/feedback": "feedback",

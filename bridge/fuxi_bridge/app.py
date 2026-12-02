@@ -893,6 +893,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     self.night.tick(self)
                     cycle.tick(self)
                     self.outage.tick(self)
+                    self.announcer.tick()   # 微信不在线时排队的发版公告，登回来后补发
                 if getattr(self, "_last_wx_state", "ok") == "login" and "session/session.db" not in self.keyring.keys:
                     time.sleep(2)
                     continue

@@ -214,5 +214,83 @@ class CareBackoffAndVisionPromptTest(unittest.TestCase):
         self.assertEqual(b.kernel.vision.call_args.kwargs.get("prompt"), FUYU_VISION_PROMPT)
 
 
+class ReleaseNotesAndToolUseTest(unittest.TestCase):
+    def test_release_notes_cleans_english_and_fetches_missing_tag_live(self):
+        import json
+        from fuxi_bridge.fuyu import Fuyu
+
+        tmp = tempfile.mkdtemp()
+        calls = []
+
+        def fake_http(url, etag=""):
+            calls.append(url)
+            body = {
+                "tag_name": "v0.3.15",
+                "name": "v0.3.15",
+                "published_at": "2026-12-03T14:40:00Z",
+                "html_url": "https://github.com/TixXin/Fuyu/releases/tag/v0.3.15",
+                "prerelease": False,
+                "body": "## 关于这个版本\n下载链接略\n\n## 更新内容\n- **全局快捷键**：新增一键展开/收起面板\n- **便携模式**：支持免安装 zip 包\n\n## What's New\n- Global shortcut\n",
+            }
+            return 200, {}, json.dumps(body).encode("utf-8")
+
+        fy = Fuyu(tmp, repo="TixXin/Fuyu", token="", http=fake_http)
+        out = fy.release_notes("v0.3.15", fetch_missing=True)
+        self.assertIn("浮屿 v0.3.15（正式版", out)
+        self.assertIn("全局快捷键", out)
+        self.assertIn("便携模式", out)
+        self.assertNotIn("What's New", out)
+        self.assertEqual(len(calls), 1)
+        # 第二次直接命中本地缓存，不再请求 GitHub
+        out2 = fy.release_notes("0.3.15", fetch_missing=True)
+        self.assertIn("全局快捷键", out2)
+        self.assertEqual(len(calls), 1)
+
+    def test_research_readonly_introduces_new_version_from_recent_announce(self):
+        from fuxi_bridge.fuyu import Fuyu
+
+        b = SmartAssistTriageTest()._bridge()
+        b.fuyu = Fuyu(tempfile.mkdtemp(), repo="TixXin/Fuyu", token="", http=lambda u, e="": (404, {}, b"{}"))
+        b.fuyu.releases = [{
+            "tag_name": "v0.3.15",
+            "name": "v0.3.15",
+            "published_at": "2026-12-03T14:40:00Z",
+            "html_url": "https://github.com/TixXin/Fuyu/releases/tag/v0.3.15",
+            "prerelease": False,
+            "body": "## 更新内容\n- **全局快捷键**：支持一键展开和收起\n- **待办重复修复**：修复每日重复待办不刷新的问题",
+        }]
+        now = int(time.time())
+        b.reader = mock.Mock()
+        b.reader.history.return_value = [
+            Message("g@chatroom", 1, 1, "text", "wxid_bot", True, now - 60,
+                    "@所有人 浮屿 v0.3.15 正式版已更新\n更新说明：https://github.com/TixXin/fuyu/releases/tag/v0.3.15",
+                    "", "message_0.db"),
+        ]
+        b.kernel.complete.return_value = '{"calls":[{"tool":"get_release_notes","args":{"tag":"v0.3.15"}}],"need_handoff":false}'
+        p = {"text": "@浮汐 - Fuxi\u2005用一段话介绍下新版本", "at_me": True, "reply_to_bot": False,
+             "self_names": ["浮汐", "fuxi"], "senderName": "煜哥", "sender_id": "wxid_owner"}
+        b._assist("g@chatroom", p)
+        self.assertEqual(p["text"], "@浮汐 - Fuxi\u2005用一段话介绍下新版本")
+        ctx = p.get("fuxi_context", "")
+        self.assertIn("浮屿 v0.3.15（正式版", ctx)
+        self.assertIn("全局快捷键", ctx)
+        self.assertIn("绝对不要答应", ctx)
+        self.assertTrue(p.get("fuxi_thinking"))
+
+    def test_research_readonly_two_round_retry_with_read_doc(self):
+        b = SmartAssistTriageTest()._bridge()
+        # 第 1 轮 search_docs 没命中 → 第 2 轮改调 read_doc(1) 命中快捷键文档
+        b.kernel.complete.side_effect = [
+            '{"calls":[{"tool":"search_docs","args":{"query":"不存在的词"}}],"need_handoff":false}',
+            '{"calls":[{"tool":"read_doc","args":{"index":1}}],"need_handoff":false}',
+        ]
+        p = {"text": "@浮汐 怎么配置展开面板热键？", "at_me": True, "reply_to_bot": False,
+             "self_names": ["浮汐"], "senderName": "小埋", "sender_id": "wxid_u1"}
+        b._assist("g@chatroom", p)
+        ctx = p.get("fuxi_context", "")
+        self.assertIn("展开/收起面板", ctx)
+        self.assertTrue(p.get("fuxi_thinking"))
+
+
 if __name__ == "__main__":
     unittest.main()

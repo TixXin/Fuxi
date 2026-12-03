@@ -66,6 +66,38 @@ def _release(r: dict) -> dict:
         "body": (r.get("body") or "")[:BODY_MAX * 4]}
 
 
+def _clean_release_body(body: str, limit: int = 1600) -> str:
+    """提取 release 正文里的中文更新说明，裁掉英文重复段和杂项链接，控制长度。"""
+    s = (body or "").strip()
+    if not s:
+        return ""
+    # 去掉英文重复段（## What's New 及之后）
+    m_en = re.search(r"(?m)^##\s+What'?s New\b", s)
+    if m_en:
+        s = s[:m_en.start()].strip()
+    # 如果有「## 更新内容」，优先保留从它开始的内容（去掉前面冗长的下载表格）
+    m_zh = re.search(r"(?m)^##\s+更新内容\s*$", s)
+    if m_zh:
+        s = s[m_zh.start():].strip()
+    # 去掉 HTML 注释、图片和 markdown 链接括号，省 token
+    s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    if len(s) > limit:
+        s = s[:limit - 1].rstrip() + "…"
+    return s
+
+
+def _norm_tag(tag: str) -> str:
+    t = (tag or "").strip().lstrip("#")
+    if not t:
+        return ""
+    if re.fullmatch(r"\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.]+)?", t, re.I):
+        return "v" + t
+    return t
+
+
 def _item(i: dict) -> dict:
     out = {k: i.get(k) for k in ("number", "title", "state", "state_reason", "created_at", "updated_at",
                                   "closed_at", "html_url", "comments")}
@@ -277,6 +309,72 @@ class Fuyu:
             if bool(r.get("prerelease")) == prerelease:
                 return r
         return None
+
+    def _merge_release(self, rel: dict) -> None:
+        with self._lock:
+            by_tag = {r["tag_name"]: r for r in self.releases}
+            by_tag[rel["tag_name"]] = rel
+            self.releases = sorted(by_tag.values(), key=lambda r: _ts(r.get("published_at")), reverse=True)
+            try:
+                self._write("releases.json", self.releases)
+            except OSError:
+                pass
+
+    def get_release(self, tag: str = "", fetch_missing: bool = True, stable_only: bool = False) -> dict | None:
+        """按版本号查 release（支持带或不带 v）；缓存里没有时可即时向 GitHub 拉取。"""
+        nt = _norm_tag(tag)
+        if nt and nt.lower() not in ("latest", "最新", "新版", "新版本"):
+            low = nt.lower()
+            for r in self.releases:
+                tn = (r.get("tag_name") or "").lower()
+                if tn == low or tn.lstrip("v") == low.lstrip("v"):
+                    return r
+            if fetch_missing:
+                base = API.format(repo=self.repo)
+                try:
+                    _, _, data = self._get_json(f"{base}/releases/tags/{urllib.parse.quote(nt)}")
+                    if isinstance(data, dict) and data.get("tag_name") and not data.get("draft"):
+                        rel = _release(data)
+                        self._merge_release(rel)
+                        log.info("浮屿仓库：即时补拉 release %s", rel["tag_name"])
+                        return rel
+                except Exception as e:
+                    log.debug("即时补拉 release %s 失败：%s", nt, e)
+            return None
+        # 未指定版本号：取最新（stable_only 时只看正式版，否则按发布时间取最新）
+        if stable_only:
+            hit = self.latest(prerelease=False)
+        else:
+            hit = self.releases[0] if self.releases else None
+        if hit:
+            return hit
+        if fetch_missing:
+            base = API.format(repo=self.repo)
+            try:
+                _, _, data = self._get_json(f"{base}/releases?per_page=5")
+                rels = [_release(r) for r in (data or []) if isinstance(r, dict) and not r.get("draft")]
+                for rel in rels:
+                    self._merge_release(rel)
+                if stable_only:
+                    return self.latest(prerelease=False)
+                return self.releases[0] if self.releases else None
+            except Exception as e:
+                log.debug("即时拉取最新 release 失败：%s", e)
+        return None
+
+    def release_notes(self, tag: str = "", limit: int = 1600, fetch_missing: bool = True,
+                      stable_only: bool = False) -> str:
+        """返回指定版本（或最新版本）的中文更新说明，供问答工具和版本介绍直接引用。"""
+        rel = self.get_release(tag, fetch_missing=fetch_missing, stable_only=stable_only)
+        if not rel:
+            return f"仓库里暂未找到 {tag} 的发布记录" if tag else "还没有同步到浮屿的版本更新说明"
+        kind = "测试版" if rel.get("prerelease") else "正式版"
+        day = _day(rel.get("published_at"))
+        head = f"【浮屿 {rel['tag_name']}（{kind}，{day} 发布）】\n链接：{rel.get('html_url') or ''}"
+        body = _clean_release_body(rel.get("body") or "", limit=limit)
+        if not body:
+            return head + "\n（该版本在 GitHub Release 上没有填写文字说明）"
+        return head + "\n" + body
 
     def release_after(self, iso: str | None, stable_only: bool = True) -> dict | None:
         """在 iso 之后发布的第一个版本（找「包含这次修复的版本」）。"""

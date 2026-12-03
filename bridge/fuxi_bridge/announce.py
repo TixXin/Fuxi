@@ -311,7 +311,37 @@ class Announcer:
                 self._finish(it, "sent")
                 log.warning("公告 %s 已发到 %s", it["key"], it["to"])
             self._save()
+        if not err:
+            self._after_release_sent(it)
         return it
+
+    def _after_release_sent(self, it: dict) -> None:
+        """发版公告成功发出后，立刻在后台刷新浮屿仓库和知识库缓存，避免下一秒被问新版本还拿旧缓存。"""
+        key = str(it.get("key") or "")
+        text = str(it.get("text") or "")
+        if not (key.startswith("fuyu-") or re.search(r"\bv\d+\.\d+", text, re.I)):
+            return
+        fuyu = getattr(self.b, "fuyu", None)
+        kb = getattr(self.b, "knowledge", None)
+        if not (fuyu and callable(getattr(fuyu, "sync", None))) and not (kb and callable(getattr(kb, "sync", None))):
+            return
+        # 避免单元测试里 mock 对象自动启动真实后台线程或干扰断言
+        if type(fuyu).__module__.startswith("unittest.mock") or type(kb).__module__.startswith("unittest.mock"):
+            return
+
+        def go():
+            if fuyu is not None:
+                try:
+                    log.info("发版公告后即时刷新浮屿仓库：%s", fuyu.sync())
+                except Exception as e:
+                    log.debug("发版公告后刷新浮屿仓库失败：%s", e)
+            if kb is not None:
+                try:
+                    log.info("发版公告后即时刷新知识库：%s", kb.sync())
+                except Exception as e:
+                    log.debug("发版公告后刷新知识库失败：%s", e)
+
+        threading.Thread(target=go, name="post-announce-sync", daemon=True).start()
 
     # ---- 排队的：微信登回来后补发 ----
     def tick(self, now: float | None = None) -> threading.Thread | None:

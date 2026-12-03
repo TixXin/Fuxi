@@ -17,7 +17,14 @@ from .sending import SendJob
 
 log = logging.getLogger("fuxi")
 
-VERSION_Q = re.compile(r"版本|新版|更新|升级|发版|最新|release|v\d+\.\d+", re.I)
+VERSION_Q = re.compile(r"版本|新版|更新|升级|发版|最新|release|changelog|v\d+\.\d+", re.I)
+RELEASE_DETAIL_Q = re.compile(r"介绍|总结|汇总|更新了|新版本|新版|changelog|更新内容|更新说明|有什么变化|亮点|改了啥|加了啥|v\d+\.\d+", re.I)
+RESEARCH_Q = re.compile(
+    r"介绍|总结|汇总|changelog|更新了|新版本|新版|版本|功能|变化|亮点|怎么|如何|为什么|为啥|"
+    r"能不能|可以|有没有|支持|哪里|在哪|修复|修了|进度|bug|报错|插件|设置|快捷键|代理|同步|反馈|#\d+|v\d+\.\d+",
+    re.I,
+)
+TAG_RE = re.compile(r"\b(v\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.]+)?)\b", re.I)
 BUG_Q = re.compile(r"修(了|好|复)|bug|问题|没反应|不行|不了|不能|看不到|打不开|闪退|崩|卡|报错|失败|异常|不显示|没效果", re.I)
 EXPLAIN_Q = re.compile(r"解释|说明|干啥|什么意思|原因|弹窗|权限|钥匙串|keychain|报错|异常|凭据|credential|源码", re.I)
 SOURCE_Q = re.compile(r"源码|源代码|开源|source ?code|代码在哪", re.I)
@@ -79,6 +86,30 @@ TRIAGE_SYSTEM = """你是「浮屿（Fuyu，桌面效率悬浮岛软件）」用
 CATALOG_SYSTEM = """你在帮浮屿（桌面悬浮岛软件）用户群答疑挑文档。
 给你用户问题和一个编号文档目录，挑出最可能直接回答这个问题的 1~2 个编号（用英文逗号分隔）。
 如果目录里没有任何文档能回答这个问题，只输出 0。不要输出任何解释。"""
+
+RESEARCH_SYSTEM = """你是「浮汐」（浮屿 / Fuyu 桌面悬浮岛软件的 AI 助手）的【只读资料调研器】。
+你的任务是：在回答用户前，决定是否需要调用只读工具去查真实资料（版本更新日志、使用文档、Issue/PR 进度、近期反馈），避免空口瞎编或画大饼。
+
+可用只读工具（每轮最多 3 个）：
+1. get_release_notes: {"tag":""} — 获取浮屿指定版本（如 "v0.3.15"、"v0.3.15-beta.5"）或最新版本的完整更新说明（changelog）。若最近群消息刚提到某个新版本号（如刚发了 v0.3.15 公告），必须把该 tag 传进去！缓存没有时会自动从 GitHub 即时拉取。
+2. search_docs: {"query":"关键词"} — 按关键词检索浮屿用户使用文档与常见问答。
+3. read_doc: {"index":1} — 按下面「文档目录」里的编号读取整篇用户文档或 FAQ。
+4. search_issues: {"query":"","number":0} — 查指定编号（number>0）或按关键词查浮屿 GitHub issue/PR 修复进度。
+5. list_feedback: {"query":""} — 查近期群里已记录的未处理/处理中反馈列表（可带关键词过滤）。
+
+规则：
+- 如果这是闲聊、打招呼、纯情绪、或不需要查任何资料就能答的简单话，输出：{"calls":[]}
+- 如果对方问新版本介绍/更新了什么/某个版本号，优先调用 get_release_notes（并从上下文提取准确 tag）。
+- 如果对方问怎么用/有没有某功能/设置项/快捷键/报错排查，结合文档目录调用 read_doc 或 search_docs（不要盲目瞎猜）。
+- 如果对方问某个 bug 修了没、进度如何、#编号，调用 search_issues 或 list_feedback。
+- 只输出一行合法 JSON，不要解释、不要 markdown 围栏：
+  {"calls":[{"tool":"工具名","args":{...}}],"need_handoff":false}
+  （当这是第二轮、且已查过相关工具仍确定没有任何资料能回答该问题时，输出 {"calls":[],"need_handoff":true}）"""
+
+NO_PROMISE_RULE = (
+    "【回复硬约束】只根据上面工具查到的真实内容回答；查不到的就坦诚直说目前没有资料，严禁编造。"
+    "绝对不要答应「我去 release 页翻齐再写给你」「我一会儿查完再发给你」这类无法兑现的后续承诺。"
+)
 
 
 def strip_self_mentions(text: str, self_names: list[str] | None) -> str:
@@ -310,10 +341,189 @@ class AssistMixin:
         log.info("产品助手分诊 %s [%s]：%s（%s）", self.name_of(chat), sender, action, reason or query or "-")
         return {"action": action, "query": query, "reason": reason}
 
+    def _recent_tag_hint(self, text: str, recent_lines: list[str] | None = None) -> str:
+        """从当前消息或最近几条聊天记录里找最近提到的版本号（如刚发的 v0.3.15 公告）。"""
+        m = TAG_RE.search(text or "")
+        if m:
+            return m.group(1)
+        for line in reversed(recent_lines or []):
+            m = TAG_RE.search(line)
+            if m:
+                return m.group(1)
+        return ""
+
+    def _exec_readonly_tool(self, tool: str, args: dict, catalog: list[tuple[str, str]],
+                            recent_lines: list[str] | None = None) -> tuple[str, bool]:
+        """执行单个只读查询工具，返回 (输出文本, 是否查到有效信息)。绝不做任何写操作。"""
+        if tool == "get_release_notes":
+            fuyu = getattr(self, "fuyu", None)
+            if fuyu is None or not hasattr(fuyu, "release_notes"):
+                return ("仓库同步模块未启用", False)
+            tag = str(args.get("tag") or "").strip()
+            if not tag:
+                tag = self._recent_tag_hint("", recent_lines)
+            try:
+                out = fuyu.release_notes(tag=tag, limit=1600, fetch_missing=True)
+            except Exception as e:
+                log.warning("只读工具 get_release_notes 出错：%s", e)
+                return (f"拉取版本说明失败：{e}", False)
+            found = "暂未找到" not in out and "还没有同步到" not in out
+            return (out, found)
+
+        if tool == "search_docs":
+            kb = getattr(self, "knowledge", None)
+            query = str(args.get("query") or "").strip()
+            if kb is None or not query:
+                return ("未提供检索关键词", False)
+            try:
+                hits = kb.search(query, k=3, budget=1200)
+            except Exception as e:
+                log.warning("只读工具 search_docs 出错：%s", e)
+                return (f"文档检索出错：{e}", False)
+            if not hits:
+                return ("按关键词未直接命中文档（可改用文档目录里的 read_doc 编号读取）", False)
+            return (knowledge.render(hits), True)
+
+        if tool == "read_doc":
+            kb = getattr(self, "knowledge", None)
+            if kb is None or not hasattr(kb, "fetch_catalog_keys") or not catalog:
+                return ("文档目录不可用", False)
+            try:
+                idx = int(args.get("index") or 0)
+            except (TypeError, ValueError):
+                return ("无效的文档编号", False)
+            if not (1 <= idx <= len(catalog)):
+                return (f"编号 {idx} 超出目录范围（1~{len(catalog)}）", False)
+            key, label = catalog[idx - 1]
+            chunks = kb.fetch_catalog_keys([key], query=str(args.get("query") or ""), budget=1200, k=3)
+            if not chunks:
+                return (f"文档「{label}」内容为空", False)
+            return (knowledge.render(chunks), True)
+
+        if tool == "search_issues":
+            fuyu = getattr(self, "fuyu", None)
+            if fuyu is None:
+                return ("仓库同步模块未启用", False)
+            try:
+                num = int(args.get("number") or 0)
+            except (TypeError, ValueError):
+                num = 0
+            if num > 0:
+                try:
+                    st = fuyu.status(num)
+                except Exception as e:
+                    return (f"查询 #{num} 失败：{e}", False)
+                return (st, "不在缓存里" not in st)
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return ("未提供 issue 检索词", False)
+            try:
+                matches = fuyu.find(query, k=3)
+            except Exception as e:
+                return (f"搜索 issue 失败：{e}", False)
+            lines = [fuyu.status(it["number"]) for score, it in matches if score >= 0.35]
+            if not lines:
+                return ("未在仓库缓存里找到匹配的 issue/PR", False)
+            return ("\n".join(lines), True)
+
+        if tool == "list_feedback":
+            fb = getattr(self, "feedback", None)
+            if fb is None:
+                return ("反馈库未启用", False)
+            query = str(args.get("query") or "").strip().lower()
+            items = [it for it in getattr(fb, "items", []) if it.get("status") not in ("ignored", "fixed")]
+            items.sort(key=lambda it: float(it.get("last_seen") or 0), reverse=True)
+            if query:
+                filtered = [it for it in items if query in (it.get("title") or "").lower() or query in (it.get("detail") or "").lower()]
+                items = filtered or items[:5]
+            lines = []
+            for it in items[:8]:
+                st = fb.progress(it) if hasattr(fb, "progress") else (it.get("status") or "")
+                lines.append(f"- FB-{it.get('id')} [{it.get('status')}] {it.get('title')}（{st}）")
+            if not lines:
+                return ("近期没有未处理的群反馈", True)
+            return ("\n".join(lines), True)
+
+        return (f"不支持的只读工具：{tool}", False)
+
+    def _research_readonly(self, chat: str, q: str) -> tuple[list[str], bool, bool] | None:
+        """轻量只读 Tool-Use 调研（最多 2 轮，每轮最多 3 个只读调用）。
+        返回 (工具结果段列表, 是否查到有效信息, 是否明确建议转人工)；
+        模型不可用或返回非 JSON 时返回 None，让调用方无缝回退到旧 BM25 逻辑。"""
+        if not hasattr(self, "kernel") or not hasattr(self.kernel, "complete"):
+            return None
+        recent = self._recent_group_lines(chat, limit=6)
+        kb = getattr(self, "knowledge", None)
+        catalog = kb.catalog() if kb is not None and hasattr(kb, "catalog") else []
+        cat_text = "\n".join(f"[{i}] {label}" for i, (_, label) in enumerate(catalog, 1)) if catalog else "（空）"
+        ver_brief = ""
+        if hasattr(self, "fuyu") and hasattr(self.fuyu, "version_brief"):
+            try:
+                ver_brief = self.fuyu.version_brief()
+            except Exception:
+                pass
+
+        base_parts = [f"当前时间：{time.strftime('%Y-%m-%d %H:%M')}"]
+        if ver_brief:
+            base_parts.append(f"当前本地缓存版本：{ver_brief}")
+        if recent:
+            base_parts.append("最近聊天上下文（只读参考）：\n" + "\n".join(recent))
+        base_parts.append("浮屿用户文档目录（供 read_doc 按编号读取）：\n" + cat_text)
+        base_parts.append(f"当前用户消息：\n{q[:500]}")
+
+        evidence: list[str] = []
+        any_found = False
+        need_handoff = False
+        seen_calls: set[str] = set()
+
+        for rnd in range(2):
+            prompt = "\n\n".join(base_parts)
+            if evidence:
+                prompt += "\n\n上一轮工具已查到的结果：\n" + "\n\n".join(evidence)
+                prompt += "\n\n如果以上信息已够回答或确定查不到，请输出 {\"calls\":[],\"need_handoff\":false或true}；如需换工具补充查询，再输出 calls。"
+            pool = cf.ThreadPoolExecutor(max_workers=1)
+            try:
+                raw = pool.submit(self.kernel.complete, RESEARCH_SYSTEM, prompt, 260).result(timeout=12)
+            except Exception as e:
+                log.debug("只读调研第 %d 轮超时/出错：%s", rnd + 1, e)
+                return (evidence, any_found, need_handoff) if evidence else None
+            finally:
+                pool.shutdown(wait=False)
+            plan = _extract_json(str(raw or ""))
+            if not plan or "calls" not in plan or not isinstance(plan.get("calls"), list):
+                return (evidence, any_found, need_handoff) if evidence else None
+            if plan.get("need_handoff") is True:
+                need_handoff = True
+            calls = plan["calls"][:3]
+            if not calls:
+                break
+            round_found = False
+            for c in calls:
+                if not isinstance(c, dict):
+                    continue
+                tool = str(c.get("tool") or "").strip()
+                args = c.get("args") if isinstance(c.get("args"), dict) else {}
+                sig = f"{tool}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                if sig in seen_calls:
+                    continue
+                seen_calls.add(sig)
+                res, ok = self._exec_readonly_tool(tool, args, catalog, recent_lines=recent)
+                log.info("产品助手只读工具 %s(%s) → %s（%d 字）", tool, json.dumps(args, ensure_ascii=False)[:60],
+                         "命中" if ok else "未命中", len(res))
+                if ok:
+                    round_found = True
+                    any_found = True
+                evidence.append(f"【工具查询：{tool}】\n{res[:1600]}")
+            # 第一轮已经查到有效内容就直接交给回复模型，省一轮延迟；没查到才给第二轮换路子
+            if round_found:
+                break
+
+        return (evidence, any_found, need_handoff)
+
     def _assist(self, chat: str, payload: dict) -> None:
         """产品助手处理（所有参考资料与行为提示只写入 payload['fuxi_context']，绝不污染 payload['text']）：
         1) 私聊：聊到浮屿 / 仓库 / #issue 时顺手附资料和仓库动态（不转人工）；
-        2) 产品助手群被 @ / 被回复：非寒暄时检索浮屿资料和仓库信息，所有命中都过 _judge 防误配；
+        2) 产品助手群被 @ / 被回复：非寒暄时优先走只读 Tool-Use 调研，查完直接带着真实资料回答；
         3) 产品助手群未被 @：主人活跃时主动让贤；对非噪音消息优先走轻量上下文分诊，决定 ignore / answer / ack_feedback / chat。
         """
         seq_before = payload.pop("_chat_seq", None)
@@ -334,18 +544,26 @@ class AssistMixin:
                                    msg_ts=msg_ts, followup_img=followup_img)
 
     def _assist_private(self, chat: str, payload: dict, q: str) -> None:
-        """私聊聊到浮屿 / 仓库 / #编号 时顺手附上仓库动态和相关资料（不触发转人工）。"""
+        """私聊聊到浮屿 / 仓库 / #编号 时顺手附上仓库动态、版本说明或相关资料（不触发转人工）。"""
         if len(q) < 2:
             return
         if not (FUYU_TOPIC_RE.search(q) or ISSUE_NUM_RE.search(q)):
             return
+        if RESEARCH_Q.search(q):
+            res = self._research_readonly(chat, q)
+            if res is not None:
+                evidence, any_found, _ = res
+                if evidence:
+                    append_context(payload, *evidence, NO_PROMISE_RULE)
+                    payload["fuxi_thinking"] = True
+                    return
         hits = []
         if hasattr(self, "knowledge"):
             try:
                 hits = self.knowledge.search(q, k=2, budget=800)
             except Exception as e:
                 log.warning("私聊资料检索出错：%s", e)
-        notes, _ = self._fuyu_notes(q)
+        notes, _ = self._fuyu_notes(q, recent_lines=self._recent_group_lines(chat, limit=4))
         if not notes and re.search(r"浮屿|fuyu", q, re.I) and hasattr(self, "fuyu"):
             try:
                 if self.fuyu.latest():
@@ -358,7 +576,7 @@ class AssistMixin:
         if notes:
             blocks.append("浮屿仓库最新情况（仅作事实参考）：\n" + "\n".join(notes))
         if blocks:
-            append_context(payload, *blocks)
+            append_context(payload, *blocks, NO_PROMISE_RULE)
             log.info("私聊 %s：附上浮屿参考（%d 段资料/%d 条仓库）", self.name_of(chat), len(hits), len(notes))
 
     def _assist_addressed(self, chat: str, payload: dict, q: str) -> None:
@@ -366,8 +584,31 @@ class AssistMixin:
         if len(q) < 2 or CLOSING_ACK_RE.match(q):
             return
         is_q = knowledge.is_question(q) or bool(EXPLAIN_Q.search(q))
+        want_research = is_q or bool(RESEARCH_Q.search(q))
+        if want_research:
+            res = self._research_readonly(chat, q)
+            if res is not None:
+                evidence, any_found, need_handoff = res
+                if any_found:
+                    append_context(payload, *evidence, NO_PROMISE_RULE)
+                    payload["fuxi_thinking"] = True
+                    return
+                if need_handoff or (evidence and is_q):
+                    append_context(
+                        payload,
+                        *evidence,
+                        "浮屿资料与仓库里暂未查到这个问题的直接答案。请坦诚直说目前没有对应资料、会转给开发者确认，严禁编造。",
+                        NO_PROMISE_RULE,
+                    )
+                    self._handoff(chat, payload, q)
+                    payload["fuxi_thinking"] = True
+                    return
+                # 调研器明确判断 calls=[]（纯闲聊/无需查资料）：不再强塞 BM25 噪音
+                return
+        # 调研器不可用（超时或单元测试 mock）时回退到规则 + BM25 流程
+        recent = self._recent_group_lines(chat, limit=6)
         hits = self._search_with_catalog(q, allow_catalog=is_q)
-        notes, sure = self._fuyu_notes(q)
+        notes, sure = self._fuyu_notes(q, recent_lines=recent)
         blocks: list[str] = []
         if hits:
             blocks.append(
@@ -382,7 +623,7 @@ class AssistMixin:
             blocks.append("浮屿资料里没找到这个问题的答案。不确定就直说不知道或需要核实源码，严禁猜测编造原因，简短告诉对方会转给开发者即可。")
             self._handoff(chat, payload, q)
         if blocks:
-            append_context(payload, *blocks)
+            append_context(payload, *blocks, NO_PROMISE_RULE)
         if hits or notes or is_q:
             payload["fuxi_thinking"] = True
 
@@ -619,7 +860,7 @@ class AssistMixin:
             self._handoff(chat, payload, q)
         else:
             return False
-        append_context(payload, *blocks)
+        append_context(payload, *blocks, NO_PROMISE_RULE)
         payload["at_me"] = True
         payload["fuxi_thinking"] = True
         self._mark_fuyu_proactive(chat)
@@ -667,8 +908,18 @@ class AssistMixin:
             if action == "ignore":
                 return
             if action == "answer":
+                res = self._research_readonly(chat, q)
+                if res is not None:
+                    evidence, any_found, _ = res
+                    if any_found:
+                        self._emit_proactive_qa(chat, payload, q, [], evidence, seq_before, boot_catchup, msg_ts,
+                                                allow_unknown=False)
+                        return
+                    self._emit_proactive_qa(chat, payload, q, [], [], seq_before, boot_catchup, msg_ts,
+                                            allow_unknown=True)
+                    return
                 hits = self._search_with_catalog(tq, allow_catalog=True)
-                notes, sure = self._fuyu_notes(tq, strict=False)
+                notes, sure = self._fuyu_notes(tq, strict=False, recent_lines=self._recent_group_lines(chat, limit=6))
                 self._emit_proactive_qa(chat, payload, q, hits, notes, seq_before, boot_catchup, msg_ts,
                                         allow_unknown=True)
                 return
@@ -760,7 +1011,7 @@ class AssistMixin:
         log.info("产品助手资料筛选：%s → %s", out[:20], picked or "都不能回答")
         return [hits[i - 1] for i in dict.fromkeys(picked)]
 
-    def _fuyu_notes(self, q: str, strict: bool = False) -> tuple[list[str], bool]:
+    def _fuyu_notes(self, q: str, strict: bool = False, recent_lines: list[str] | None = None) -> tuple[list[str], bool]:
         """版本 / #编号 / 像问题反馈时，从 F2 的仓库缓存里找参考。返回 (几行说明, 是否把握较大可不转人工)。
         strict=True 用于未 @ 且未明提浮屿/未命中文档时：不把泛泛的「更新/最新」当浮屿版本提问。"""
         notes, sure = [], False
@@ -769,6 +1020,12 @@ class AssistMixin:
             if not strict and VERSION_Q.search(q):
                 notes.append(self.fuyu.version_brief())
                 sure = bool(self.fuyu.latest()) and not bug
+                if not bug and RELEASE_DETAIL_Q.search(q) and hasattr(self.fuyu, "release_notes"):
+                    tag = self._recent_tag_hint(q, recent_lines)
+                    rn = self.fuyu.release_notes(tag=tag, limit=1500, fetch_missing=True)
+                    if isinstance(rn, str) and rn and "暂未找到" not in rn and "还没有同步到" not in rn:
+                        notes.append(rn)
+                        sure = True
             numbers = list(dict.fromkeys(int(x) for x in ISSUE_NUM_RE.findall(q)))
             for n in numbers:
                 notes.append(self.fuyu.status(n))

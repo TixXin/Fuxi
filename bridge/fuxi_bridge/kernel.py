@@ -11,6 +11,7 @@
 - POST /api/config {patch}       改配置并立即生效（用于同步白名单、主人）
 - GET  /api/care/due · GET /api/care · POST /api/care/sent   主动搭话（见 care.py）
 - POST /api/stickers/claim|ack|cancel|upload                  表情包（webhook 回复里带 sticker 任务）
+- POST /api/fuxi/note {chat, group, role, text, uid, name, id, ts}  桥接层自己发的话补记进内核记忆（见 memo.py）
 """
 
 from __future__ import annotations
@@ -139,10 +140,10 @@ class Kernel:
             raise KernelError(f"语音识别失败：{r.get('error')}")
         return str(r.get("text") or "").strip()
 
-    def complete(self, system: str, text: str, max_tokens: int = 1500) -> str:
+    def complete(self, system: str, text: str, max_tokens: int = 1500, timeout: float = 130) -> str:
         """后台整理用的大模型调用（浮汐内核扩展 /api/fuxi/complete，沿用内核的聊天模型配置）。"""
         r = self._req("POST", "/api/fuxi/complete", {"system": system, "text": text, "maxTokens": max_tokens},
-                      timeout=130)
+                      timeout=timeout)
         if not r.get("ok"):
             raise KernelError(f"模型调用失败：{r.get('error')}")
         return str(r.get("text") or "").strip()
@@ -169,6 +170,14 @@ class Kernel:
 
     def care_sent(self, chat: str, text: str, group: bool, sid: str) -> None:
         self._req("POST", "/api/care/sent", {"chat": chat, "text": text, "group": group, "id": sid}, timeout=10)
+
+    def note(self, chat: str, text: str, *, group: bool = False, role: str = "assistant", uid: str = "",
+             name: str = "", nid: str = "", ts: float = 0.0) -> None:
+        """把桥接层自己发的话（role=assistant）或被桥接接走的主人发言（role=user）补记进内核会话记忆。"""
+        body = {"chat": chat, "text": text, "group": group, "role": role, "uid": uid, "name": name, "id": nid}
+        if ts:
+            body["ts"] = int(ts * 1000)
+        self._req("POST", "/api/fuxi/note", body, timeout=10)
 
     def patch_config(self, path: tuple, value) -> None:
         """改内核配置的一项（如 ("features", "stickers")），内核会落盘。"""

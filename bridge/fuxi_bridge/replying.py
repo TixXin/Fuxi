@@ -135,7 +135,7 @@ class ReplyMixin:
                 tr.reason = "对方撤回了"
                 return False
             self.sent_times.append((time.time(), chat))
-            job = self.send(SendJob(chat=chat, text=text, at=at))
+            job = self.send(SendJob(chat=chat, text=text, at=at, source=resp.get("source") or "bot"))
             if not job.ok:
                 tr.reason = f"发送失败：{job.error}"
                 return False

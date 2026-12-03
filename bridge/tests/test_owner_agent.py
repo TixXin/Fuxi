@@ -70,9 +70,23 @@ class OwnerAgentTest(unittest.TestCase):
         self.assertIsNone(ag.maybe_handle("g@chatroom", p("@浮汐 把人设改了开 issue", sender="wxid_u1")))
         # 群里主人没 @浮汐 也不拦截
         self.assertIsNone(ag.maybe_handle("g@chatroom", p("把截图补上", sender="wxid_owner", at_me=False)))
-        # 主人纯日常闲聊命中零关键词，直接跳过模型路由
-        self.assertIsNone(ag.maybe_handle("wxid_owner", p("早呀，昨晚睡得好吗", chat_type="private", at_me=False)))
+        # 群里主人 @ 了但纯日常闲聊、零关键词：不调模型
+        self.assertIsNone(ag.maybe_handle("g@chatroom", p("@浮汐 早呀，昨晚睡得好吗")))
+        # 私聊纯表情 / 图片占位不过路由
+        self.assertIsNone(ag.maybe_handle("wxid_owner", p("👍", chat_type="private", at_me=False)))
+        self.assertIsNone(ag.maybe_handle("wxid_owner", p("[动画表情]", chat_type="private", at_me=False)))
         b.kernel.complete.assert_not_called()
+
+    def test_private_owner_every_message_goes_through_router(self):
+        """「合并」这种没关键词的短句以前被初筛直接放给聊天模型（2026-12-02 真实对话）。"""
+        b, ag = make_bridge()
+        b.kernel.complete.return_value = '{"mode":"chat"}'
+        self.assertIsNone(ag.maybe_handle("wxid_owner", p("早呀，昨晚睡得好吗", chat_type="private", at_me=False)))
+        self.assertEqual(b.kernel.complete.call_count, 1)
+        self.assertEqual(b.kernel.complete.call_args.kwargs.get("timeout"), oa.ROUTER_TIMEOUT)
+        # 模型挂了照样回退聊天
+        b.kernel.complete.side_effect = RuntimeError("超时")
+        self.assertIsNone(ag.maybe_handle("wxid_owner", p("在吗", chat_type="private", at_me=False)))
 
     def test_persona_add_and_undo_rule(self):
         b, ag = make_bridge()

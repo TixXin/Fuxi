@@ -9,10 +9,14 @@ const routes = require('../src/http/routes');
 // 链接阅读增强：替换上游 links 模块导出的 describeLink / formatForPrompt（见 links.js）
 require('./links').install();
 
+// 主人私聊须知：包一层 context.buildTurns（见 owner.js）
+require('./owner').install();
+
 const original = routes.createRouter;
 routes.createRouter = function createRouter(runtime) {
   const router = original(runtime);
   require('./asr')(router);
   require('./complete')(router);
+  require('./note')(router);
   return router;
 };

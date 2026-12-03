@@ -187,6 +187,8 @@ class SendingMixin:
                     self.halted_at = time.time()
                     log.critical("已熔断，停止一切发送：%s。确认无误后 POST /resume 恢复", self.halted)
             self.last_send_ok = job.verified is not False
+            if self.last_send_ok:
+                self._memo_sent(job)
         except (SendError, OSError) as e:
             job.error = str(e)
             # 回车之后出错时界面状态未知，保守起见熔断；回车之前的错误都带「放弃发送」
@@ -198,6 +200,16 @@ class SendingMixin:
                 self.last_abort = (time.time(), str(e))
             self.last_send_ok = False
             log.error("发送到 %s 失败：%s", job.chat, e)
+
+    def _memo_sent(self, job: SendJob) -> None:
+        """桥接层自己发的话（通知、指令回复、定时、代发）补记进内核记忆，见 memo.py。"""
+        memo = getattr(self, "memo", None)
+        if memo is None:
+            return
+        try:
+            memo.bot_sent(job.chat, text=job.text, image=bool(job.image), source=job.source)
+        except Exception:
+            log.debug("补记发送内容失败", exc_info=True)
 
     def _verify(self, job: SendJob, t0: int, wait: float = 8) -> bool:
         want = _squash(job.text or "")

@@ -239,6 +239,12 @@ class GroupWorkMixin:
                 qr.tick(now)
             except Exception:
                 log.exception("换群码定时任务出错")
+        pm = getattr(self, "prmerge", None)
+        if pm is not None:
+            try:
+                pm.tick(now)
+            except Exception:
+                log.exception("自动合并检查出错")
         if not self.cfg.get("feedback_groups"):
             return
         fb, now = self.feedback, now or time.time()
@@ -391,7 +397,7 @@ class GroupWorkMixin:
                         continue
                     fb.set_fields(it, agent_pr=e["number"])
                     texts.append(f"【代理出 PR 了】反馈 {feedback.fb_code(it['id'])}「{it['title']}」→ issue #{it['issue']}\n"
-                                 f"PR #{e['number']}：{e['title']}\n{e['url']}\n看过没问题就在 GitHub 上转正式并合并。")
+                                 f"PR #{e['number']}：{e['title']}\n{e['url']}\n看过没问题回「合并」，我来转正式并合并。")
             elif e.get("type") == "pr_merged":
                 for it in fb.agent_items(e.get("refs") or []):
                     if not it.get("agent_pr"):

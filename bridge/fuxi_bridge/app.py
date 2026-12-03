@@ -26,7 +26,7 @@ import threading
 import time
 
 from . import messages, store
-from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, outreach, owner_agent, remote_agent, schedule, settings, timing, voice
+from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, outage, relogin
 from .allow import AllowList
 from .assist import AssistMixin
@@ -141,6 +141,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self._hot_chats: dict[str, float] = {}
         self.feedback.followup_days = lambda: self.cfg.get("feedback_followup_days")
         self.control = control.Control(self)
+        self.memo = memo.Memo(self.kernel, os.path.join(state, "notices.json"))
+        self.prmerge = prmerge.PrMerge(self, os.path.join(state, "prmerge.json"))
         self.owner_agent = owner_agent.OwnerAgent(self, state)
         self.apply_settings()
 
@@ -320,7 +322,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     self._collect(non_cmds)
             for m in cmds:
                 if m.create_time >= time.time() - self.stale:
-                    self.pool.submit(self._run_command, control.extract_command(m.text, names), m.chat)
+                    self.pool.submit(self._run_command, control.extract_command(m.text, names), m.chat, m)
             acc = [m for m in new if m not in cmds and self._accept(m)]
             if acc:
                 seq0 = self._chat_msg_seq.get(chat, 0)
@@ -372,7 +374,10 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         who = "你" if q.get("sender") == self.self_wxid else (q.get("name") or self.name_of(q.get("sender", "")))
         return f"{m.text}\n（引用 {who} 的消息：{q.get('text') or '[消息]'}）"
 
-    def _run_command(self, text: str, reply_to: str = "filehelper") -> None:
+    def _run_command(self, text: str, reply_to: str = "filehelper", msg: Message | None = None) -> None:
+        memo_ = getattr(self, "memo", None)
+        if memo_ is not None and msg is not None:   # 指令不经过内核：补记进它的记忆，回报由发送线程补记
+            memo_.user_said(reply_to, text, uid=msg.sender or "", name=self.name_of(msg.sender) if msg.sender else "")
         reply = self.control.handle(text)
         ch = getattr(self, "_control_hashes", None)
         if ch is not None and reply:
@@ -655,7 +660,11 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     ch = getattr(self, "_control_hashes", None)
                     if ch is not None:
                         ch.append(_h(agent_reply))
-                    self._deliver(chat, batch, {"action": "reply", "reply": agent_reply}, tr, k0)
+                    memo_ = getattr(self, "memo", None)
+                    if memo_ is not None:   # 被路由接走的话内核没见过：补记，回复由发送线程按 owner-agent 补记
+                        memo_.user_said(chat, payload["text"], uid=payload.get("sender_id") or "",
+                                        name=payload.get("senderName") or "")
+                    self._deliver(chat, batch, {"action": "reply", "reply": agent_reply, "source": "owner-agent"}, tr, k0)
                     return
             if seq_before is not None:
                 payload["_chat_seq"] = seq_before

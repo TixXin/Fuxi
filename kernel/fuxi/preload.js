@@ -1,8 +1,10 @@
 // 浮汐新增（不属于上游）：`node -r ./fuxi/preload.js server.js` 预加载，给内核路由表追加浮汐自己的接口，
 // 不改上游文件。server.js 启动时解构 require('./src/http/routes').createRouter，这里先把它包一层。
 'use strict';
-// 固定话术的判断收紧（见 intent.js）。要排在下面 require routes 之前：chat.js 加载时就解构了 canned 的导出。
+// 固定话术的判断收紧（见 intent.js）与上下文隔离 / @ 净化（见 context.js）。
+// 要排在下面 require routes 之前：chat.js 加载时就解构了 canned 和 mentions 的导出。
 require('./intent').install();
+require('./context').install();
 
 const routes = require('../src/http/routes');
 

@@ -15,6 +15,19 @@ from .sending import SendJob
 
 log = logging.getLogger("fuxi")
 
+# 浮屿用户群截图多为桌面悬浮岛 UI / 设置页 / 任务管理器 / 报错弹窗，针对性提示能显著减少误认和错行
+FUYU_VISION_PROMPT = (
+    "请准确识别这张图片，用纯文本简洁回答（不要 JSON、不要 markdown 代码块，总长 700 字以内）：\n"
+    "1. 桌面软件/界面截图（群里常见「浮屿 / Fuyu」顶部悬浮岛软件、设置页、任务管理器、系统弹窗、终端报错）：\n"
+    "   - 优先原样抄写关键标题、报错文案、按钮文字、设置项名称及开关状态（开/关/当前选中项）。\n"
+    "   - 表格或进程列表（如任务管理器）必须把每一行的「名称」和对应「数值（CPU/内存等）」严格同行对应，绝不错行。\n"
+    "   - 若图里有红圈/箭头/高亮标注，重点说明圈出的位置和视觉异常（截断、重叠、阴影、黑线、空白）。\n"
+    "   - 屏幕顶部的长条悬浮栏通常是桌面软件「浮屿（Fuyu）」的悬浮岛，不要误判为手机状态栏。\n"
+    "2. 若是微信聊天截图：左边气泡写「对方：」，右边绿色气泡写「本人：」，从上到下逐条抄写。\n"
+    "3. 若图片纯白、全黑或过于模糊看不清文字：直接写「图片过模糊或空白，无法辨认细节」，绝不猜测编造。\n"
+    "最后一行用一句话总结核心内容。"
+)
+
 
 class ReplyMixin:
     def _understand(self, chat: str, batch: list[Message], tr: "timing.Trace") -> None:
@@ -79,8 +92,10 @@ class ReplyMixin:
     def _recognize(self, chat: str, kind: str, media: str) -> str:
         if kind == "image":
             jpeg, src = self.images.load(chat, media)
+            prompt = FUYU_VISION_PROMPT if hasattr(self, "is_assistant_group") and self.is_assistant_group(chat) else ""
             try:
-                text = self.kernel.vision(base64.b64encode(jpeg).decode())
+                b64 = base64.b64encode(jpeg).decode()
+                text = self.kernel.vision(b64, prompt=prompt) if prompt else self.kernel.vision(b64)
             except KernelError as e:
                 ocr = self._ocr_jpeg(jpeg)
                 if ocr:

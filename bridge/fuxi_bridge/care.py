@@ -48,6 +48,7 @@ class Care:
     BACKOFF_FIRST = 600      # 发送失败后首次退避（秒），之后每次翻倍
     BACKOFF_MAX = 7200
     FAIL_DAILY_CAP = 3       # 当天失败这么多次就不再试，明天重新开始
+    MAX_UNANSWERED = 2       # 对方连续这么多条自己发出的消息都没回复，暂停主动搭话直到对方开口
 
     def __init__(self, bridge: "Bridge", state_path: str, interval: float = 60):
         self.b = bridge
@@ -159,6 +160,27 @@ class Care:
         self.retry_at = time.time() + delay
         log.warning("主动搭话发送失败（今天第 %d 次），%d 分钟后再试：%s", self.fails_today, delay // 60, error)
 
+    def _unanswered_streak(self, chat: str) -> int:
+        """最近 7 天内，对方最后一次发言之后自己连续发出的消息条数（防无人理睬还一直刷问候）。"""
+        reader = getattr(self.b, "reader", None)
+        if reader is None or not hasattr(reader, "history"):
+            return 0
+        try:
+            hist = reader.history(chat, int(time.time() - 7 * 86400))
+        except Exception:
+            return 0
+        if not isinstance(hist, (list, tuple)):
+            return 0
+        streak = 0
+        for m in reversed(hist):
+            if not getattr(m, "text", "").strip():
+                continue
+            if getattr(m, "is_self", False):
+                streak += 1
+            else:
+                break
+        return streak
+
     def _tick(self, manual: bool = False) -> str:
         b = self.b
         if not b.care_on:
@@ -189,6 +211,8 @@ class Care:
         chat = target.get("wxid") or ""
         if not chat:
             return "内核没给目标"
+        if not manual and self._unanswered_streak(chat) >= self.MAX_UNANSWERED:
+            return f"对方已连续 {self.MAX_UNANSWERED} 条未回复，等对方开口后再搭话"
         if not b.allowlist.allows(chat):
             return f"{b.name_of(chat)} 不在白名单"
         allowed, reason = b.kernel.send_permission(chat, b.name_of(chat))

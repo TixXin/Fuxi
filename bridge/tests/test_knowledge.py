@@ -190,8 +190,10 @@ class AssistTest(unittest.TestCase):
         b = assist_bridge()
         p = payload("@浮汐 截图怎么贴到屏幕上")
         b._assist("g@chatroom", p)
-        self.assertIn("【截图 › 贴图】", p["text"])
-        self.assertTrue(p["text"].startswith("@浮汐 截图怎么贴到屏幕上\n\n（以下是浮屿的说明资料"))
+        self.assertEqual(p["text"], "@浮汐 截图怎么贴到屏幕上")   # 原文保持干净，绝不污染历史
+        self.assertIn("【截图 › 贴图】", p.get("fuxi_context", ""))
+        self.assertIn("以下是浮屿的说明资料", p.get("fuxi_context", ""))
+        self.assertTrue(p.get("fuxi_thinking"))
 
     def test_non_assistant_group_ignored(self):
         b = assist_bridge()
@@ -199,6 +201,7 @@ class AssistTest(unittest.TestCase):
         before = p["text"]
         b._assist("h@chatroom", p)
         self.assertEqual(p["text"], before)
+        self.assertFalse(p.get("fuxi_context"))
 
     def test_proactive_qa_wakes_and_attaches_when_answerable(self):
         b = assist_bridge()
@@ -206,8 +209,9 @@ class AssistTest(unittest.TestCase):
         with mock.patch("fuxi_bridge.assist.random.random", return_value=0.0):
             b._assist("g@chatroom", p)
         self.assertTrue(p["at_me"])
-        self.assertIn("【截图 › 贴图】", p["text"])
-        self.assertIn("没直接 @ 你", p["text"])
+        self.assertEqual(p["text"], "截图怎么贴到屏幕上")
+        self.assertIn("【截图 › 贴图】", p.get("fuxi_context", ""))
+        self.assertIn("没直接 @ 你", p.get("fuxi_context", ""))
         b.send.assert_not_called()                                    # 主动答疑不转人工
 
     def test_proactive_qa_stays_silent_when_unanswerable(self):
@@ -253,7 +257,7 @@ class AssistTest(unittest.TestCase):
              mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1000.0):
             b._assist("g@chatroom", p2)
         self.assertTrue(p2["at_me"])
-        self.assertIn("在聊浮屿", p2["text"])
+        self.assertIn("在聊浮屿", p2.get("fuxi_context", ""))
 
         # 冷却期内（+60s < 240s）不再主动插话
         p3 = payload("浮屿的灵动岛很丝滑", at=False)
@@ -283,7 +287,7 @@ class AssistTest(unittest.TestCase):
         with mock.patch("fuxi_bridge.assist.random.random", return_value=0.0):
             b._assist("g@chatroom", p2)
         self.assertTrue(p2["at_me"])
-        self.assertIn("v0.3.13", p2["text"])
+        self.assertIn("v0.3.13", p2.get("fuxi_context", ""))
 
     def test_proactive_respects_dismiss_silence(self):
         b = assist_bridge()
@@ -334,12 +338,13 @@ class AssistTest(unittest.TestCase):
             b._assist("g@chatroom", p2)
         self.assertTrue(p2["at_me"])
 
-    def test_fit_append_keeps_under_kernel_limit_and_preserves_tail(self):
-        from fuxi_bridge.assist import PAYLOAD_TEXT_LIMIT, _fit_append
-        out = _fit_append("原问题", "\n\n（资料）\n", "长" * 3000, "\n\n（尾注不要丢）")
-        self.assertLessEqual(len(out), PAYLOAD_TEXT_LIMIT)
-        self.assertTrue(out.startswith("原问题\n\n（资料）\n"))
-        self.assertTrue(out.endswith("…\n\n（尾注不要丢）"))
+    def test_append_context_respects_limit_and_keeps_text_clean(self):
+        from fuxi_bridge.assist import CONTEXT_LIMIT, append_context
+        p = {"text": "原问题"}
+        append_context(p, "资料：" + "长" * 4000)
+        self.assertEqual(p["text"], "原问题")
+        self.assertLessEqual(len(p["fuxi_context"]), CONTEXT_LIMIT)
+        self.assertTrue(p["fuxi_context"].endswith("…"))
 
     def test_proactive_feedback_fallback_and_cooldown(self):
         b = assist_bridge()
@@ -353,7 +358,7 @@ class AssistTest(unittest.TestCase):
             th.return_value.start = lambda: th.call_args.kwargs["target"]()
             b._assist("g@chatroom", p)
         self.assertTrue(p["at_me"])
-        self.assertIn("反馈浮屿的问题或建议", p["text"])
+        self.assertIn("反馈一个新问题或建议", p.get("fuxi_context", ""))
         self.assertEqual(b.send.call_count, 1)
         self.assertEqual(b.send.call_args.args[0].chat, "wxid_owner")
         self.assertIn("【浮屿群反馈】", b.send.call_args.args[0].text)
@@ -407,38 +412,37 @@ class AssistTest(unittest.TestCase):
                 {"sender_id": "wxid_pdone", "senderName": "pdone"},
                 {"reply": "我记下转给煜哥了。你是想弹窗带内容还是推一条就行？"},
             )
-        # 1) 1 分钟后 pdone 发了超过 30 字的陈述式补充 + [图片]，没 @ 浮汐 → 应自动续接
+        # 1) 1 分钟后 pdone 认真回答浮汐刚才的反问 → 应自动续接（最多 1 轮）
         p1 = {**payload("在企微设置中已启用通知显示详情了，服务收到通知时，在岛上显示消息内容即可\n[图片]", at=False),
               "sender_id": "wxid_pdone", "senderName": "pdone"}
         with mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1060.0):
             b._assist("g@chatroom", p1)
         self.assertTrue(p1["at_me"])
         self.assertTrue(p1.get("_followup_turn"))
-        self.assertIn("补充细节或回答你的问题", p1["text"])
+        self.assertIn("回答你刚才的问题", p1.get("fuxi_context", ""))
 
         # 记下第 1 轮续接（不再反问）
         with mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1065.0):
             b._note_group_reply("g@chatroom", p1, {"reply": "收到，这个细节和截图也一起记上了。"}, was_followup=True)
 
-        # 2) 对方紧接着发「好的谢谢」这种结束语且浮汐没再反问 → 不强行回复，优雅收尾
-        p_close = {**payload("好的谢谢", at=False), "sender_id": "wxid_pdone"}
-        with mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1080.0):
-            b._assist("g@chatroom", p_close)
-        self.assertFalse(p_close["at_me"])
+        # 2) 对方紧接着发「好的谢谢」或「是的」「哈哈哈哈」→ 不再强行回复
+        for ack in ("好的谢谢", "是的", "哈哈哈哈"):
+            p_close = {**payload(ack, at=False), "sender_id": "wxid_pdone"}
+            with mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1080.0):
+                b._assist("g@chatroom", p_close)
+            self.assertFalse(p_close["at_me"])
 
-        # 3) 单独发一张补充截图（followup_img=True）→ 也能接住并确认收到截图
+        # 3) 单独发一张补充截图（followup_img=True）→ 后台静默收录进反馈库，不再刷屏回复「收到截图」
         with mock.patch("fuxi_bridge.assist.time.monotonic", return_value=2000.0):
             b._note_group_reply("g@chatroom", {"sender_id": "wxid_pdone"}, {"reply": "记下了，转给煜哥。"})
         p_img = {**payload("[图片]", at=False), "sender_id": "wxid_pdone", "_followup_img": True}
         with mock.patch("fuxi_bridge.assist.time.monotonic", return_value=2020.0):
             b._assist("g@chatroom", p_img)
-        self.assertTrue(p_img["at_me"])
-        self.assertIn("补充刚才反馈的截图", p_img["text"])
+        self.assertFalse(p_img["at_me"])
 
-        # 4) 超过 2 轮或超过 3 分钟后不再自动续接；@ 别人也不抢答
+        # 4) 超过 1 轮续接上限后不再自动续接
         with mock.patch("fuxi_bridge.assist.time.monotonic", return_value=2025.0):
-            b._note_group_reply("g@chatroom", p_img, {"reply": "截图收到了"}, was_followup=True)
-            b._note_group_reply("g@chatroom", p_img, {"reply": "好的"}, was_followup=True)
+            b._note_group_reply("g@chatroom", p_img, {"reply": "截图收到了？"}, was_followup=True)
         p_cap = {**payload("我还有一点想顺便补充说明一下情况", at=False), "sender_id": "wxid_pdone"}
         with mock.patch("fuxi_bridge.assist.time.monotonic", return_value=2030.0):
             b._assist("g@chatroom", p_cap)
@@ -452,8 +456,8 @@ class AssistTest(unittest.TestCase):
         b.kernel.complete.return_value = "0"
         p = payload("@浮汐 截图里这个钥匙串弹窗好好解释下")
         b._assist("g@chatroom", p)
-        self.assertNotIn("【截图 › 贴图】", p["text"])
-        self.assertIn("严禁猜测编造", p["text"])
+        self.assertNotIn("【截图 › 贴图】", p.get("fuxi_context", ""))
+        self.assertIn("严禁猜测编造", p.get("fuxi_context", ""))
 
         # 未提浮屿且带未看清 [图片] 的「这是干啥的」绝不触发浮屿闲聊主动插话
         p_img = payload("这是干啥的\n[图片]", at=False)
@@ -503,7 +507,7 @@ class AssistTest(unittest.TestCase):
         b.fuyu.version_brief.return_value = "浮屿最新测试版 v0.3.14-beta.1"
         p = {**payload("浮屿现在最新版本是多少", at=False), "chat_type": "private"}
         b._assist("wxid_owner", p)
-        self.assertIn("v0.3.14-beta.1", p["text"])
+        self.assertIn("v0.3.14-beta.1", p.get("fuxi_context", ""))
         b.send.assert_not_called()                                    # 私聊不转人工
 
     def test_handoff_once(self):
@@ -512,7 +516,7 @@ class AssistTest(unittest.TestCase):
             th.return_value.start = lambda: th.call_args.kwargs["target"]()
             p = payload("@浮汐 能导出到 Notion 吗")
             b._assist("g@chatroom", p)
-            self.assertIn("已经转给主人", p["text"])
+            self.assertIn("会转给开发者", p.get("fuxi_context", ""))
             msg = b.send.call_args.args[0]
             self.assertEqual(msg.chat, "filehelper")
             self.assertIn("小明 在「浮屿用户群」问", msg.text)
@@ -520,7 +524,8 @@ class AssistTest(unittest.TestCase):
             self.assertEqual(b.send.call_count, 1)
         p = payload("@浮汐 哈哈哈")
         b._assist("g@chatroom", p)
-        self.assertEqual(p["text"], "@浮汐 哈哈哈")                       # 不是提问：什么都不加
+        self.assertEqual(p["text"], "@浮汐 哈哈哈")
+        self.assertFalse(p.get("fuxi_context"))                       # 不是提问：什么都不加
 
     def test_version_question_uses_fuyu(self):
         b = assist_bridge()
@@ -528,7 +533,7 @@ class AssistTest(unittest.TestCase):
         b.fuyu.version_brief.return_value = "浮屿最新正式版 v0.3.13（2026-11-24 发布）"
         p = payload("@浮汐 现在最新版本是多少？")
         b._assist("g@chatroom", p)
-        self.assertIn("浮屿最新正式版 v0.3.13", p["text"])
+        self.assertIn("浮屿最新正式版 v0.3.13", p.get("fuxi_context", ""))
         b.send.assert_not_called()                                    # 有版本信息就不转人工
 
     def test_bug_report_mentioning_update_still_hands_off(self):
@@ -538,7 +543,7 @@ class AssistTest(unittest.TestCase):
         with mock.patch("threading.Thread"):
             p = payload("@浮汐 更新后打不开了怎么办")
             b._assist("g@chatroom", p)
-        self.assertIn("已经转给主人", p["text"])
+        self.assertIn("会转给开发者", p.get("fuxi_context", ""))
         self.assertEqual(len(b.handoffs), 1)
 
     def test_issue_number_and_bug_match(self):
@@ -546,13 +551,13 @@ class AssistTest(unittest.TestCase):
         b.fuyu.status.side_effect = lambda n: f"#{n} 已修复"
         p = payload("@浮汐 #1234 修了吗")
         b._assist("g@chatroom", p)
-        self.assertIn("#1234 已修复", p["text"])
+        self.assertIn("#1234 已修复", p.get("fuxi_context", ""))
         b.fuyu.find.assert_not_called()
         b.fuyu.find.return_value = [(0.59, {"number": 7}), (0.3, {"number": 8})]
         p = payload("@浮汐 全屏时提醒看不到")
         b._assist("g@chatroom", p)
-        self.assertIn("#7 已修复", p["text"])
-        self.assertNotIn("#8", p["text"])                            # 低于阈值的不带
+        self.assertIn("#7 已修复", p.get("fuxi_context", ""))
+        self.assertNotIn("#8", p.get("fuxi_context", ""))             # 低于阈值的不带
         b.fuyu.find.reset_mock()
         b._assist("g@chatroom", payload("@浮汐 怎么设置开机自启"))     # 用法问题不查 issue
         b.fuyu.find.assert_not_called()
@@ -565,15 +570,15 @@ class AssistTest(unittest.TestCase):
         p = payload("@浮汐 截图能自动上传到图床吗")
         b._assist("g@chatroom", p)
         b._handoff.assert_called_once()
-        self.assertNotIn("【截图", p["text"])
-        self.assertIn("已经转给主人", p["text"])
+        self.assertNotIn("【截图", p.get("fuxi_context", ""))
+        self.assertIn("会转给开发者", p.get("fuxi_context", ""))
 
     def test_judge_error_keeps_hits(self):
         b = assist_bridge()
         b.kernel.complete.side_effect = RuntimeError("内核挂了")
         p = payload("@浮汐 截图怎么贴到屏幕上")
         b._assist("g@chatroom", p)
-        self.assertIn("【截图 › 贴图】", p["text"])
+        self.assertIn("【截图 › 贴图】", p.get("fuxi_context", ""))
 
     def test_is_question(self):
         for q in ("翻译用的什么引擎", "剪贴板历史能保存多久", "更新后打不开了", "能导出吗"):

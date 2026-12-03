@@ -241,8 +241,16 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             self.names_cache[username] = self.reader.display_name(username)
         return self.names_cache[username]
 
-    def self_names(self) -> list[str]:
-        return list(dict.fromkeys(self.extra_names + self.reader.self_names()))
+    def self_names(self, chat: str = "") -> list[str]:
+        names = [n for n in list(self.extra_names) + list(self.reader.self_names()) if isinstance(n, str) and n]
+        if chat and chat.endswith("@chatroom"):
+            try:
+                gn = self.reader.member_name(chat, self.self_wxid)
+                if isinstance(gn, str) and gn:
+                    names.append(gn)
+            except Exception:
+                pass
+        return list(dict.fromkeys(names))
 
     # ---------- 收 ----------
     def _changed_chats(self) -> list[str]:
@@ -314,7 +322,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             except Exception:
                 log.exception("读取 %s 失败", chat)
                 continue
-            names = self.self_names()
+            names = self.self_names(chat)
             cmds = [m for m in new if control.is_command(m, self.self_wxid, self.masters, names)]
             if new and self.is_feedback_group(chat):
                 non_cmds = [m for m in new if m not in cmds]
@@ -325,6 +333,18 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     self.pool.submit(self._run_command, control.extract_command(m.text, names), m.chat, m)
             acc = [m for m in new if m not in cmds and self._accept(m)]
             if acc:
+                masters = set(getattr(self, "masters", None) or [])
+                if chat.endswith("@chatroom") and masters:
+                    owner_active = getattr(self, "_owner_active_at", None)
+                    if owner_active is None:
+                        owner_active = self._owner_active_at = {}
+                    for m in acc:
+                        # 主人在群里正常说话（非 @ 机器人催它干活）→ 记录活跃时间，助手短时间主动让贤
+                        if m.sender in masters:
+                            at_bot = (self.self_wxid in messages.at_users(m.source)
+                                      or any(re.search(rf"@{re.escape(n)}", m.text, re.I) for n in names if n))
+                            if not at_bot:
+                                owner_active[chat] = max(owner_active.get(chat, 0.0), float(m.create_time or time.time()))
                 seq0 = self._chat_msg_seq.get(chat, 0)
                 self._chat_msg_seq[chat] = seq0 + len(acc)
                 seq_log = getattr(self, "_chat_seq_log", None)
@@ -402,21 +422,29 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
 
     def _payload(self, chat: str, batch: list[Message]) -> dict:
         last = batch[-1]
-        names = self.self_names()
+        names = self.self_names(chat)
         mine = [m for m in batch if m.sender == last.sender]
         bare = "\n".join(m.text for m in mine)          # @ 识别只看本人写的内容，不看被引用的
         text = "\n".join(self._render(m) for m in mine)
-        at_me = (any(self.self_wxid in messages.at_users(m.source) for m in mine)
-                 or any(f"@{n}" in bare for n in names)
-                 or any(m.type == "pat" for m in mine))
-        other_uids = [u for m in mine for u in messages.at_users(m.source) if u != self.self_wxid]
-        self_lower = {n.lower() for n in names}
+        xml_at_uids = [u for m in mine for u in messages.at_users(m.source)]
+        at_me_xml = self.self_wxid in xml_at_uids
+        at_me_text = any(re.search(rf"@{re.escape(n)}(?=$|[\s\u2005，,。！？!?-])", bare, re.I) for n in names if n)
+        at_me = at_me_xml or at_me_text or any(m.type == "pat" for m in mine)
+        other_uids = [u for u in xml_at_uids if u != self.self_wxid]
+        # 微信 XML 的 atuserlist 明确只 @ 了自己、没 @ 别人时（如群友 @ 了机器人旧昵称 Calm），
+        # 正文里的 @xxx 全部视作机器人别名，绝不误判为 @ 别人或塞进 mentioned_names
+        text_ats = [m.group(1) for m in re.finditer(r"(?:^|[\s，,。！？!?])@([^\s@，,。！？!?\u2005]+)", bare)]
+        if at_me_xml and not other_uids and text_ats:
+            names = list(dict.fromkeys(names + text_ats))
+        self_lower = {n.lower() for n in names if n}
         masters = set(getattr(self, "masters", None) or [])
         master_names = {self.name_of(u).lower() for u in masters if u}
-        text_ats = [m.group(1) for m in re.finditer(r"(?:^|[\s，,。！？!?])@([^\s@，,。！？!?\u2005]+)", bare)]
-        other_text = [a for a in text_ats if a.lower() not in self_lower and not any(a.lower() in s or s in a.lower() for s in self_lower)]
+        other_text = [
+            a for a in text_ats
+            if a.lower() not in self_lower and not any(a.lower() in s or s in a.lower() for s in self_lower)
+        ]
         other_names = [self.name_of(u) for u in other_uids if u != "notify@all"] + other_text
-        mentioned = list(dict.fromkeys([n for n in names if f"@{n}" in bare] + other_names))
+        mentioned = list(dict.fromkeys([n for n in names if re.search(rf"@{re.escape(n)}", bare, re.I)] + other_names))
         at_other = bool(other_uids or other_text)
         # 是否只 @ 了主人（群友报 bug 常直接 @ 开发者，主人一时没回时可由助手兜底接住）
         only_owner_uids = bool(other_uids) and all(u in masters for u in other_uids)
@@ -542,7 +570,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             gone = self._revoked(hist)
             is_group = chat.endswith("@chatroom")
             last_reply_seq = 0
-            names = self.self_names()
+            names = self.self_names(chat)
             for m in hist:
                 if m.msg_id in gone:
                     continue
@@ -645,9 +673,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     tr.reason = "群里纯媒体未看懂，跳过"
                     return
                 if not followup_img:
-                    payload["text"] += "\n（提示：未能看清/听清这段媒体的具体内容，不要凭空猜测，自然说明看不到或听不清即可）"
+                    assist.append_context(payload, "提示：未能看清/听清这段媒体的具体内容，不要凭空猜测，自然说明看不到或听不清即可。")
             if not followup_img and "[图片]" in payload["text"] and "（图片内容：" not in payload["text"]:
-                payload["text"] += "\n（注意：图里内容未能看清，严禁猜测或编造图片里是什么界面、弹窗或报错，直说没看清图请对方补文字或转开发者）"
+                assist.append_context(payload, "注意：图里内容未能看清，严禁猜测或编造图片里是什么界面、弹窗或报错，直说没看清图请对方补文字或转开发者。")
             if self._source_asked(payload):
                 url = self.cfg.get("source_url")
                 log.info("%s 问源码，回仓库地址", self.name_of(chat))

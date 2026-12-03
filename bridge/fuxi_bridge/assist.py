@@ -35,17 +35,18 @@ FEEDBACK_RE = re.compile(
     re.I,
 )
 FEEDBACK_ACK_COOLDOWN = 120
-FB_FOLLOWUP_COOLDOWN = 600     # 同一位群友追问反馈，10 分钟内只主动答一次（之后的补充交给同人续接）
-FOLLOWUP_WINDOW = 180          # 浮汐刚回复过某群友后，3 分钟内同人补充细节/截图自动接住（绕过内核 30 字截断）
-FOLLOWUP_MAX_TURNS = 2         # 单段对话最多自动续接 2 轮，防无限拉扯
+FB_FOLLOWUP_COOLDOWN = 600     # 同一位群友追问反馈，10 分钟内只主动答一次
+FOLLOWUP_WINDOW = 180          # 浮汐刚问过某群友问题后，3 分钟内同人回答自动续接
+FOLLOWUP_MAX_TURNS = 1         # 最多自动续接 1 轮，防刷屏抢话
+OWNER_YIELD_SEC = 180          # 主人在群里刚发过言的 3 分钟内，未 @ 浮汐的普通群消息主动让贤
+CONTEXT_LIMIT = 3000           # 每轮注入到 fuxi_context（不落盘历史）的字符上限
 CLOSING_ACK_RE = re.compile(
-    r"^(?:好[的滴呀啊啦]?|行[吧的呀]?|嗯+[嗯呀啊]?|哦+[哦呀]?|ok|okay|收到|明白|了解|知道了|"
-    r"谢+谢[啦呀啊]?|多谢|感谢[啦呀]?|辛苦[了啦]?|太好了|赞|棒|👍|🙏|👌)+[。！!~～]*$",
+    r"^(?:好[的滴呀啊啦耶]?|行[吧的呀]?|嗯+[嗯呀啊]?|哦+[哦呀]?|ok|okay|收到|明白|了解|知道了|"
+    r"谢+谢[啦呀啊]?|多谢|感谢[啦呀]?|辛苦[了啦]?|太好了|赞|棒|是的|对[的呀啊]?|确实|牛[的逼]?|6+|"
+    r"哈+|呵+|嘿+|👍|🙏|👌|\[[^\]]{1,8}\])+[。！!~～\s]*$",
     re.I,
 )
 ISSUE_NUM_RE = re.compile(r"#(\d{1,6})")
-# 内核 pipeline/chat.js normalize() 会对 msg.text 做 2000 字硬截断，桥接拼资料时必须留出余量
-PAYLOAD_TEXT_LIMIT = 1920
 # 群里赶她闭嘴/退场的常见表达（与内核 canned.js 保持一致，用来在桥接侧同步静默期，防止未 @ 主动触发误破静默）
 DISMISS_DIRECT_RE = re.compile(
     r"闭嘴|滚蛋|滚开|滚出去|你滚|^滚[吧啊呀了嘛哦]*$|走开|退下|一边去|别说了|别吵|别接话|别插嘴|没你事|不用你了|安静点?$"
@@ -56,17 +57,69 @@ DISMISS_THIRD_RE = re.compile(
 )
 SILENCE_SEC = 600
 
+TRIAGE_SYSTEM = """你是「浮屿（Fuyu，桌面效率悬浮岛软件）」用户交流群的智能分诊器，帮 AI 助手浮汐决定要不要对当前这条【未 @ 浮汐】的群消息开口。
 
-def _fit_append(base: str, hits_header: str, hits_body: str, tail: str, limit: int = PAYLOAD_TEXT_LIMIT) -> str:
-    """把资料段和尾注拼到 base 后面，总长严格不超过 limit（保住原话与尾注，只裁超长的资料正文）。"""
-    if not hits_body:
-        out = base + tail
-        return out[:limit]
-    budget = limit - len(base) - len(hits_header) - len(tail)
-    if budget <= 40:
-        return (base + tail)[:limit]
-    body = hits_body if len(hits_body) <= budget else (hits_body[:budget - 1].rstrip() + "…")
-    return base + hits_header + body + tail
+判断原则（宁可克制，绝不刷屏抢话）：
+1. action="ignore"（大多数情况都该选 ignore）：
+   - 群友之间的日常闲聊、开玩笑、发感慨、哈哈大笑、纯表情包、简短附和（是的/对/收到/谢谢/确实/统一/大部分吧/牛的）。
+   - 开发者（煜哥）刚刚正在群里和这位群友直接互动，或者已经回复了这条话题。
+   - 这位群友刚刚报过 bug/建议且浮汐已经回过「记下了」，现在对方只是顺着补充细节/发截图/闲聊几句（后台反馈库会自动静默收集，不要每条都重复回「收到我记下了」）。
+   - 明确在跟别的普通群友说话，与浮屿用法或新反馈无关。
+2. action="answer"：
+   - 群友在请教浮屿怎么用、有没有某个功能/快捷键/设置、为什么某功能没反应、插件怎么开发调试等【真实产品问题】（即使没写出「浮屿」二字），且群里还没人回答。
+   - 同时给出精炼的检索关键词 query（去掉寒暄和无关词，如「全局快捷键 打开 面板」「微信 通知 显示内容」「插件 开发者调试」）。
+3. action="ack_feedback"：
+   - 群友发出了【全新的】浮屿 bug 反馈或功能建议（前面几条里开发者和浮汐都还没接住过），需要浮汐温和简短地接一下。
+4. action="chat"：
+   - 大家在轻松夸/聊浮屿，且确实有个很自然有趣的话头可以插一句短话（极少使用）。
+
+只输出一行合法 JSON，不要解释、不要 markdown 围栏：
+{"action":"ignore|answer|ack_feedback|chat","query":"检索词或空串","reason":"不超过15字的理由"}"""
+
+CATALOG_SYSTEM = """你在帮浮屿（桌面悬浮岛软件）用户群答疑挑文档。
+给你用户问题和一个编号文档目录，挑出最可能直接回答这个问题的 1~2 个编号（用英文逗号分隔）。
+如果目录里没有任何文档能回答这个问题，只输出 0。不要输出任何解释。"""
+
+
+def strip_self_mentions(text: str, self_names: list[str] | None) -> str:
+    """去掉消息里 @ 机器人自己的片段（不区分大小写，且吃掉 `@浮汐 - Fuxi\\u2005` 整段群名片）。"""
+    q = str(text or "")
+    names = [n.strip() for n in (self_names or []) if n and str(n).strip()]
+    if not names:
+        return q.strip()
+    lows = [n.lower() for n in names]
+
+    def _drop_u2005(m: re.Match) -> str:
+        body = m.group(1).lower()
+        return " " if any(n in body for n in lows) else m.group(0)
+
+    q = re.sub(r"@([^\u2005\n]{1,40})\u2005", _drop_u2005, q)
+    for n in sorted(names, key=len, reverse=True):
+        q = re.sub(rf"@{re.escape(n)}(?:\s*[-–—]\s*\S+)?", " ", q, flags=re.I)
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def append_context(payload: dict, *blocks: str, limit: int = CONTEXT_LIMIT) -> None:
+    """把当轮系统参考资料/行为提示追加到 payload['fuxi_context']（绝不污染 payload['text'] 和聊天历史）。"""
+    parts = [str(payload.get("fuxi_context") or "").strip()]
+    parts.extend(str(b or "").strip() for b in blocks if b and str(b).strip())
+    merged = "\n\n".join(p for p in parts if p)
+    if not merged:
+        return
+    if len(merged) > limit:
+        merged = merged[:limit - 1].rstrip() + "…"
+    payload["fuxi_context"] = merged
+
+
+def _extract_json(raw: str) -> dict | None:
+    m = re.search(r"\{[\s\S]*\}", raw or "")
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
 
 
 class AssistMixin:
@@ -160,24 +213,114 @@ class AssistMixin:
             if newer() or getattr(self, "paused", False):
                 return True
 
+    def _owner_recently_active(self, chat: str) -> bool:
+        """主人在群里最近 OWNER_YIELD_SEC 秒内刚发过言（非 @ 机器人），助手主动让贤不抢话。"""
+        table = getattr(self, "_owner_active_at", None) or {}
+        last = float(table.get(chat, 0.0) or 0.0)
+        return bool(last and (time.time() - last) < OWNER_YIELD_SEC)
+
+    def _search_with_catalog(self, q: str, k: int = 4, budget: int = 1200, allow_catalog: bool = True) -> list:
+        """先 BM25 粗筛，再按需用目录选文档补召回（解决 BM25 漏召回，如「插件调试」「全局快捷键」）。"""
+        hits = []
+        if hasattr(self, "knowledge"):
+            try:
+                hits = self.knowledge.search(q, k=k, budget=budget)
+            except Exception as e:
+                log.warning("资料检索出错：%s", e)
+                hits = []
+        if hits:
+            return self._judge(q, hits)
+        if not allow_catalog or not hasattr(self, "knowledge") or not hasattr(self.knowledge, "catalog"):
+            return []
+        return self._catalog_pick(q, budget=budget, k=min(k, 3))
+
+    def _catalog_pick(self, q: str, budget: int = 1200, k: int = 3) -> list:
+        """BM25 没命中时，让轻量模型从紧凑的文档目录里挑 1~2 篇相关文档，再做一次相关性验证。"""
+        cat = self.knowledge.catalog()
+        if not cat:
+            return []
+        listing = "\n".join(f"[{i}] {label}" for i, (_, label) in enumerate(cat, 1))
+        pool = cf.ThreadPoolExecutor(max_workers=1)
+        try:
+            out = pool.submit(self.kernel.complete, CATALOG_SYSTEM, f"问题：{q}\n\n目录：\n{listing}", 30).result(timeout=15)
+        except Exception as e:
+            log.debug("目录选文档出错，跳过：%s", e)
+            return []
+        finally:
+            pool.shutdown(wait=False)
+        nums = [int(n) for n in re.findall(r"\d+", str(out or "")) if 1 <= int(n) <= len(cat)]
+        if not nums:
+            return []
+        keys = [cat[i - 1][0] for i in dict.fromkeys(nums[:2])]
+        cand = self.knowledge.fetch_catalog_keys(keys, query=q, budget=budget, k=k)
+        if not cand:
+            return []
+        log.info("产品助手目录补召回：%s → %s", q[:24], "、".join(c.title[:20] for c in cand))
+        return self._judge(q, cand)
+
+    def _recent_group_lines(self, chat: str, limit: int = 6) -> list[str]:
+        """取群里最近几条消息给分诊模型看上下文（读不到返回空列表）。"""
+        reader = getattr(self, "reader", None)
+        if reader is None or not hasattr(reader, "history"):
+            return []
+        masters = set(getattr(self, "masters", None) or [])
+        try:
+            hist = reader.history(chat, int(time.time() - 900))[-limit:]
+        except Exception:
+            return []
+        lines: list[str] = []
+        for m in hist:
+            if getattr(m, "is_self", False):
+                who = "浮汐(机器人)"
+            elif getattr(m, "sender", "") in masters:
+                who = f"{self.name_of(m.sender)}(开发者/主人)"
+            else:
+                who = self.name_of(m.sender) if getattr(m, "sender", "") else "群友"
+            txt = " ".join(str(getattr(m, "text", "") or "").split())[:140]
+            if txt:
+                lines.append(f"- {who}：{txt}")
+        return lines
+
+    def _triage_proactive(self, chat: str, payload: dict, q: str) -> dict | None:
+        """对未 @ 的群消息做轻量上下文分诊；返回 dict(action, query, reason)，模型不可用/非 JSON 时返回 None 走规则兜底。"""
+        if not hasattr(self, "kernel") or not hasattr(self.kernel, "complete"):
+            return None
+        recent = self._recent_group_lines(chat, limit=6)
+        sender = payload.get("senderName") or "群友"
+        prompt_parts = []
+        if recent:
+            prompt_parts.append("最近群聊上下文：\n" + "\n".join(recent))
+        prompt_parts.append(f"当前待判断消息（未 @ 浮汐）：\n{sender}：{q[:400]}")
+        pool = cf.ThreadPoolExecutor(max_workers=1)
+        try:
+            raw = pool.submit(self.kernel.complete, TRIAGE_SYSTEM, "\n\n".join(prompt_parts), 160).result(timeout=12)
+        except Exception as e:
+            log.debug("群消息分诊超时/出错，回退规则：%s", e)
+            return None
+        finally:
+            pool.shutdown(wait=False)
+        plan = _extract_json(str(raw or ""))
+        if not plan:
+            return None
+        action = str(plan.get("action") or "").strip().lower()
+        if action not in ("ignore", "answer", "ack_feedback", "chat"):
+            return None
+        query = str(plan.get("query") or "").strip()[:80]
+        reason = str(plan.get("reason") or "").strip()[:40]
+        log.info("产品助手分诊 %s [%s]：%s（%s）", self.name_of(chat), sender, action, reason or query or "-")
+        return {"action": action, "query": query, "reason": reason}
+
     def _assist(self, chat: str, payload: dict) -> None:
-        """产品助手处理：
-        1) 私聊：聊到浮屿 / 仓库 / #issue 时顺手附资料和仓库动态（不转人工），让她在私聊也了解项目；
-        2) 产品助手群被 @ / 被回复：检索浮屿资料和仓库信息附给内核，答不上且像提问时转主人；
-        3) 产品助手群未被 @：不打断他人对话、不在静默期内，
-           - ① 浮屿提问且资料/仓库真能答上 → 观察避让秒数后，按 fuyu_qa_pct 主动帮答并附资料；
-           - ② 群友报 bug / 提建议（即使没写「浮屿」或只 @ 了主人）→ 等主人避让后按 fuyu_feedback_pct 兜底接住并确认记下；
-           - ③ 普通聊浮屿（非提问）→ 按 fuyu_chat_pct + fuyu_chat_cooldown 偶尔插一句；
-           - ④ 与浮屿无关的闲聊 → 不介入，交回内核按普通插话概率处理。
+        """产品助手处理（所有参考资料与行为提示只写入 payload['fuxi_context']，绝不污染 payload['text']）：
+        1) 私聊：聊到浮屿 / 仓库 / #issue 时顺手附资料和仓库动态（不转人工）；
+        2) 产品助手群被 @ / 被回复：非寒暄时检索浮屿资料和仓库信息，所有命中都过 _judge 防误配；
+        3) 产品助手群未被 @：主人活跃时主动让贤；对非噪音消息优先走轻量上下文分诊，决定 ignore / answer / ack_feedback / chat。
         """
         seq_before = payload.pop("_chat_seq", None)
         boot_catchup = bool(payload.pop("_boot_catchup", False))
         msg_ts = payload.pop("_msg_ts", None)
         followup_img = bool(payload.pop("_followup_img", False))
-        q = payload["text"]
-        for n in payload.get("self_names") or []:
-            q = q.replace(f"@{n}", " ")
-        q = q.strip()
+        q = strip_self_mentions(payload["text"], payload.get("self_names"))
         if payload.get("chat_type") == "private":
             self._assist_private(chat, payload, q)
             return
@@ -209,36 +352,39 @@ class AssistMixin:
                     notes.append(self.fuyu.version_brief())
             except Exception:
                 pass
-        hits_header = "\n\n（以下是浮屿相关说明资料，仅作参考）\n" if hits else ""
-        hits_body = knowledge.render(hits) if hits else ""
-        tail = ("\n\n（浮屿仓库最新情况，仅作事实参考）\n" + "\n".join(notes)) if notes else ""
-        if hits_body or tail:
-            payload["text"] = _fit_append(payload["text"], hits_header, hits_body, tail)
+        blocks: list[str] = []
+        if hits:
+            blocks.append("以下是浮屿相关说明资料（仅作参考）：\n" + knowledge.render(hits))
+        if notes:
+            blocks.append("浮屿仓库最新情况（仅作事实参考）：\n" + "\n".join(notes))
+        if blocks:
+            append_context(payload, *blocks)
             log.info("私聊 %s：附上浮屿参考（%d 段资料/%d 条仓库）", self.name_of(chat), len(hits), len(notes))
 
     def _assist_addressed(self, chat: str, payload: dict, q: str) -> None:
-        try:
-            hits = self.knowledge.search(q)
-        except Exception as e:   # 检索出错不能挡住回复
-            log.warning("资料检索出错：%s", e)
-            hits = []
-        if hits and (knowledge.is_question(q) or EXPLAIN_Q.search(q)):
-            hits = self._judge(q, hits)
+        # 群友只是 @ 了浮汐说「谢谢 / 好的 / 哈哈」或空 @：不查资料，避免无关文档糊脸
+        if len(q) < 2 or CLOSING_ACK_RE.match(q):
+            return
+        is_q = knowledge.is_question(q) or bool(EXPLAIN_Q.search(q))
+        hits = self._search_with_catalog(q, allow_catalog=is_q)
         notes, sure = self._fuyu_notes(q)
-        hits_header, hits_body, tail = "", "", ""
+        blocks: list[str] = []
         if hits:
-            hits_header = ("\n\n（以下是浮屿的说明资料，回答问题时以它为准；如果资料主题和对方问的弹窗、报错或具体代码对不上，"
-                           "严禁硬套或编造，直接说不确定、需要查源码或已经转给主人了）\n")
-            hits_body = knowledge.render(hits)
+            blocks.append(
+                "以下是浮屿的说明资料，回答问题时以它为准；如果资料主题和对方问的弹窗、报错或具体代码对不上，"
+                "严禁硬套或编造，直接说不确定、需要查源码或已经转给主人了：\n" + knowledge.render(hits)
+            )
             log.info("产品助手 %s：附上 %d 段资料（%s）", self.name_of(chat), len(hits), "、".join(h.title[:20] for h in hits))
         if notes:
-            tail += "\n\n（浮屿仓库的最新情况，回答版本、修没修时参考；开发记录未必就是对方说的问题，对不上就别提）\n" + "\n".join(notes)
+            blocks.append("浮屿仓库的最新情况，回答版本、修没修时参考；开发记录未必就是对方说的问题，对不上就别提：\n" + "\n".join(notes))
             log.info("产品助手 %s：附上仓库信息 %d 条", self.name_of(chat), len(notes))
-        if not hits and not sure and (knowledge.is_question(q) or EXPLAIN_Q.search(q)):
-            tail += "\n\n（浮屿资料里没找到这个问题的答案。不确定就直说不知道或需要核实源码，严禁猜测编造原因，告诉对方已经转给主人了）"
+        if not hits and not sure and is_q:
+            blocks.append("浮屿资料里没找到这个问题的答案。不确定就直说不知道或需要核实源码，严禁猜测编造原因，简短告诉对方会转给开发者即可。")
             self._handoff(chat, payload, q)
-        if hits_body or tail:
-            payload["text"] = _fit_append(payload["text"], hits_header, hits_body, tail)
+        if blocks:
+            append_context(payload, *blocks)
+        if hits or notes or is_q:
+            payload["fuxi_thinking"] = True
 
     def _fb_cooldown_ok(self, chat: str) -> bool:
         table = getattr(self, "_fuyu_fb_at", None) or {}
@@ -253,7 +399,7 @@ class AssistMixin:
         table[chat] = time.monotonic()
 
     def _note_group_reply(self, chat: str, payload: dict, resp: dict, was_followup: bool = False) -> None:
-        """记录产品助手群里浮汐刚回复过的非主人群友，用于后续 3 分钟内同人补充说明/截图时自动续接。"""
+        """记录产品助手群里浮汐刚回复过的非主人群友，仅在浮汐主动提问时用于后续 1 轮自动续接。"""
         if not self.is_assistant_group(chat):
             return
         sender = payload.get("sender_id") or payload.get("user_id") or ""
@@ -265,7 +411,6 @@ class AssistMixin:
             table = {}
             self._group_followup = table
         now = time.monotonic()
-        # 顺手清理过期的旧记录
         for k in [k for k, v in table.items() if now - v.get("at", 0) > FOLLOWUP_WINDOW]:
             table.pop(k, None)
         prev = table.get((chat, sender)) or {}
@@ -278,8 +423,10 @@ class AssistMixin:
         }
 
     def _has_recent_followup(self, chat: str, payload: dict) -> bool:
-        """当前消息是否来自刚和浮汐聊过（3 分钟内且未超轮次）的同一非主人群友。"""
+        """当前消息是否来自刚被浮汐追问过（3 分钟内且未超 1 轮）的同一非主人群友。"""
         if not self.is_assistant_group(chat) or self._is_group_silenced(chat):
+            return False
+        if self._owner_recently_active(chat):
             return False
         if self._talking_to_other(payload):
             return False
@@ -298,49 +445,37 @@ class AssistMixin:
 
     def _try_followup(self, chat: str, payload: dict, q: str, hits: list, notes: list[str],
                       followup_img: bool = False) -> bool:
-        """浮汐刚回复过该群友后，对方在 3 分钟内不 @ 补充细节/回答提问/发截图，直接接住避免被内核 30 字上限判为旁人闲聊。"""
+        """克制的同人续接：仅当上一轮浮汐问了问题且对方在认真回答、或对方接着发新提问时续接 1 轮；
+        纯表情/附和/补充截图交给后台反馈库静默记录，不再每句刷屏回「我记下了」。"""
+        if followup_img:
+            return False
         if not self._has_recent_followup(chat, payload):
             return False
         sender = payload.get("sender_id") or payload.get("user_id") or ""
         table = getattr(self, "_group_followup", None) or {}
         entry = table.get((chat, sender)) or {}
         clean_q = q.strip()
-        if not followup_img and CLOSING_ACK_RE.match(clean_q) and not entry.get("had_question"):
+        if CLOSING_ACK_RE.match(clean_q) or len(clean_q) < 4:
             table.pop((chat, sender), None)
             return False
-        hits_header = "\n\n（相关浮屿说明资料，仅作参考）\n" if hits else ""
-        hits_body = knowledge.render(hits[:2]) if hits else ""
-        tail = ""
+        if not entry.get("had_question") and not knowledge.is_question(clean_q):
+            return False
+        blocks: list[str] = []
+        if hits:
+            blocks.append("相关浮屿说明资料（仅作参考）：\n" + knowledge.render(hits[:2]))
         if notes:
-            tail += "\n\n（浮屿仓库的相关记录，对不上就别提）\n" + "\n".join(notes)
-        if followup_img:
-            tail += "\n\n（对方正在补充刚才反馈的截图，没再 @ 你；简短自然地确认截图也收到了、一起记下转给开发者即可，不要继续追问）"
-        else:
-            tail += "\n\n（对方正在接着刚才的对话补充细节或回答你的问题，没再 @ 你；结合上文简短自然地确认已补充记下即可，不要继续追问系统版本或步骤，别用客服腔）"
-        payload["text"] = _fit_append(payload["text"], hits_header, hits_body, tail)
+            blocks.append("浮屿仓库的相关记录（对不上就别提）：\n" + "\n".join(notes))
+        blocks.append("对方正在回答你刚才的问题或继续追问，没再 @ 你；请简短自然地接住，别反复复读「我记下了转给煜哥」，别用客服腔。")
+        append_context(payload, *blocks)
         payload["at_me"] = True
         payload["_followup_turn"] = True
-        log.info("产品助手 %s：同人对话续接（%s，第 %d/%d 轮%s）",
+        log.info("产品助手 %s：同人对话续接（%s，第 %d/%d 轮）",
                  self.name_of(chat), payload.get("senderName") or sender,
-                 int(entry.get("turns", 0)) + 1, FOLLOWUP_MAX_TURNS,
-                 "，纯截图" if followup_img else "")
+                 int(entry.get("turns", 0)) + 1, FOLLOWUP_MAX_TURNS)
         return True
 
-    def _try_feedback_fallback(self, chat: str, payload: dict, q: str, notes: list[str], seq_before: int | None,
-                               owner_at: bool, boot_catchup: bool = False, msg_ts: float | None = None) -> bool:
-        """群友（非主人）报 bug/提建议、或直接 @ 主人说正事且主人没立刻回复时，主动接住并确认记下。"""
-        if owner_at:
-            # 去掉微信 @名字\u2005（或裸 @名字）前缀，光秃秃只 @ 一下不接，有实质内容（≥4字）不卡死在关键词上
-            body = re.sub(r"@[^\u2005\n]+\u2005", "", q)
-            for mn in payload.get("mentioned_names") or []:
-                if mn:
-                    body = body.replace(f"@{mn}", "")
-            body = re.sub(r"^@\S+(?:\s*-\s*\S+)?\s*", "", body.strip())
-            body = re.sub(r"@[^\s@，,。！？!?]+\s*", "", body).strip()
-            if len(body) < 4:
-                return False
-        elif len(q) < 6 or not FEEDBACK_RE.search(q):
-            return False
+    def _emit_feedback_ack(self, chat: str, payload: dict, q: str, notes: list[str], seq_before: int | None,
+                           owner_at: bool = False, boot_catchup: bool = False, msg_ts: float | None = None) -> bool:
         masters = set(getattr(self, "masters", None) or [])
         sender = payload.get("sender_id") or payload.get("user_id") or ""
         if sender and sender in masters:
@@ -356,13 +491,15 @@ class AssistMixin:
         remain = max(0.0, wait_s - elapsed)
         if self._wait_qa_yield(chat, seq_before, remain):
             log.info("产品助手 %s：反馈兜底避让（%d 秒内群里已有新消息）", self.name_of(chat), wait_s)
-            return True   # 已处理（让贤），不要再往下掉进闲聊分支
-        tail = ""
+            return True
+        blocks: list[str] = []
         if notes:
-            tail += "\n\n（浮屿仓库的相关记录，对不上就别提）\n" + "\n".join(notes)
-        tail += ("\n\n（群友在反馈浮屿的问题或建议，没直接 @ 你，开发者暂时没回复；"
-                 "请自然接住、简短确认已经记下转给开发者即可；不要动不动追问对方的系统版本、浮屿版本号或复现步骤，别用客服腔）")
-        payload["text"] = _fit_append(payload["text"], "", "", tail)
+            blocks.append("浮屿仓库的相关记录（对不上就别提）：\n" + "\n".join(notes))
+        blocks.append(
+            "群友在反馈一个新问题或建议，没直接 @ 你，开发者暂时没回复；"
+            "请像群里熟人一样简短自然地接一句（一两句话即可，别用机械套话，不要追问系统版本、浮屿版本号或复现步骤，别用客服腔）。"
+        )
+        append_context(payload, *blocks)
         payload["at_me"] = True
         self._mark_fb_ack(chat)
         self._mark_fuyu_proactive(chat)
@@ -371,6 +508,23 @@ class AssistMixin:
                  self.name_of(chat), "、原 @ 主人" if owner_at else "",
                  "、重启补回" if boot_catchup else "", fb_pct)
         return True
+
+    def _try_feedback_fallback(self, chat: str, payload: dict, q: str, notes: list[str], seq_before: int | None,
+                               owner_at: bool, boot_catchup: bool = False, msg_ts: float | None = None) -> bool:
+        """群友（非主人）报 bug/提建议、或直接 @ 主人说正事且主人没立刻回复时，主动接住并确认记下。"""
+        if owner_at:
+            body = re.sub(r"@[^\u2005\n]+\u2005", "", q)
+            for mn in payload.get("mentioned_names") or []:
+                if mn:
+                    body = body.replace(f"@{mn}", "")
+            body = re.sub(r"^@\S+(?:\s*-\s*\S+)?\s*", "", body.strip())
+            body = re.sub(r"@[^\s@，,。！？!?]+\s*", "", body).strip()
+            if len(body) < 4:
+                return False
+        elif len(q) < 6 or not FEEDBACK_RE.search(q):
+            return False
+        return self._emit_feedback_ack(chat, payload, q, notes, seq_before, owner_at=owner_at,
+                                       boot_catchup=boot_catchup, msg_ts=msg_ts)
 
     def _followup_target_ok(self, payload: dict, sender: str) -> bool:
         """追问反馈时可以接：没 @ 别人、没引用别人；@ 的或引用的是主人、引用自己当初那条也算。"""
@@ -413,25 +567,64 @@ class AssistMixin:
             self.events.publish("feedback", {"id": it["id"]})
             self.notify_owner(f"【反馈追问 · 待复核】{name} 在「{self.name_of(chat)}」追问 {code}「{it['title']}」：\n"
                               f"{q[:200]}\n\n之前：{before}\n已改为待复核（fuxi-fb list 能看到），/fb {it['id']} 看详情")
+        if not boot_catchup and self._owner_recently_active(chat):
+            log.info("产品助手 %s：主人刚活跃，追问已静默挂账不抢答", self.name_of(chat))
+            return True
         table = getattr(self, "_fb_followup_at", None)
         if table is None:
             table = self._fb_followup_at = {}
         last = table.get((chat, sender), 0.0)
         if last and time.monotonic() - last < FB_FOLLOWUP_COOLDOWN:
-            return False     # 刚答过这位：挂上就行，补充的话交给同人续接
+            return False
         wait_s = 10 if payload.get("at_owner_only") else max(8, self.cfg.get("fuyu_qa_delay") or 0)
         elapsed = max(0.0, time.time() - ts) if msg_ts else 0.0
         if not boot_catchup and self._wait_qa_yield(chat, seq_before, max(0.0, wait_s - elapsed), sender=sender):
             log.info("产品助手 %s：追问反馈避让（%d 秒内已有人接话）", self.name_of(chat), wait_s)
             return True
-        tail = ("\n\n（这位群友在追问自己之前报过的问题，没 @ 你。下面是这条反馈的真实记录，只按它回答：不编进度、"
-                "版本号和时间，不承诺什么时候修好，也不用报编号；简短自然地告诉对方现在的状态，别用客服腔，别追问系统版本）\n"
-                + fb.followup_facts(it))
-        payload["text"] = _fit_append(payload["text"], "", "", tail)
+        append_context(
+            payload,
+            "这位群友在追问自己之前报过的问题，没 @ 你。下面是这条反馈的真实记录，只按它回答：不编进度、"
+            "版本号和时间，不承诺什么时候修好，也不用报编号；简短自然地告诉对方现在的状态，别用客服腔，别追问系统版本：\n"
+            + fb.followup_facts(it),
+        )
         payload["at_me"] = True
         table[(chat, sender)] = time.monotonic()
         self._mark_fb_ack(chat)
         self._mark_fuyu_proactive(chat)
+        return True
+
+    def _emit_proactive_qa(self, chat: str, payload: dict, q: str, hits: list, notes: list[str],
+                           seq_before: int | None, boot_catchup: bool, msg_ts: float | None,
+                           allow_unknown: bool = False) -> bool:
+        qa_pct = self.cfg.get("fuyu_qa_pct")
+        if qa_pct <= 0:
+            return False
+        if not boot_catchup and random.random() * 100 >= qa_pct:
+            return True
+        delay = self.cfg.get("fuyu_qa_delay")
+        elapsed = max(0.0, time.time() - float(msg_ts)) if msg_ts else 0.0
+        remain = max(0.0, delay - elapsed)
+        if self._wait_qa_yield(chat, seq_before, remain):
+            log.info("产品助手 %s：主动答疑避让（%d 秒内群里已有新消息）", self.name_of(chat), delay)
+            return True
+        blocks: list[str] = []
+        if hits:
+            blocks.append("以下是浮屿的说明资料，回答浮屿用法问题时以它为准；资料里没写的不要编：\n" + knowledge.render(hits))
+        if notes:
+            blocks.append("浮屿仓库的最新情况，回答版本、修没修时参考；开发记录未必就是对方说的问题，对不上就别提：\n" + "\n".join(notes))
+        if hits or notes:
+            blocks.append("群里没直接 @ 你，但这个问题资料里有答案；自然顺手帮答一句即可，别用客服腔。")
+        elif allow_unknown:
+            blocks.append("群友问了一个浮屿产品问题，但文档里暂时没写答案。严禁编造，简短自然地说文档里没找到、会转给开发者确认即可，别用客服腔。")
+            self._handoff(chat, payload, q)
+        else:
+            return False
+        append_context(payload, *blocks)
+        payload["at_me"] = True
+        payload["fuxi_thinking"] = True
+        self._mark_fuyu_proactive(chat)
+        log.info("产品助手 %s：主动答疑（未 @%s，概率 %d%%，命中 %d 段资料/%d 条仓库）",
+                 self.name_of(chat), "、重启补回" if boot_catchup else "", qa_pct, len(hits), len(notes))
         return True
 
     def _assist_proactive(self, chat: str, payload: dict, q: str, seq_before: int | None = None,
@@ -445,9 +638,12 @@ class AssistMixin:
         reply_to_other = bool(payload.get("reply_to_user_id") and not payload.get("reply_to_bot"))
         if reply_to_other:
             return
+        # 主人刚刚在群里说话（3 分钟内）：主动让贤，不打断主人和群友的一对一交流
+        if not boot_catchup and self._owner_recently_active(chat):
+            log.info("产品助手 %s：主人正在群里活跃，主动让贤", self.name_of(chat))
+            return
         talking_other = self._talking_to_other(payload)
         owner_at = bool(payload.get("at_owner_only"))
-        # @ 别的普通群友：绝不打断；只 @ 了主人（群友报 bug 常 @ 作者）：仅走更长避让后的反馈兜底
         if talking_other:
             if owner_at:
                 notes, _ = self._fuyu_notes(q)
@@ -456,9 +652,47 @@ class AssistMixin:
             return
 
         if followup_img:
-            self._try_followup(chat, payload, q, [], [], followup_img=True)
             return
 
+        if CLOSING_ACK_RE.match(q):
+            return
+
+        # 优先走轻量上下文分诊（仅非重启补回、且发送者不是主人；模型不可用或返回非 JSON 时回退到规则流）
+        masters = set(getattr(self, "masters", None) or [])
+        sender = payload.get("sender_id") or payload.get("user_id") or ""
+        triage = None if (boot_catchup or (sender and sender in masters) or len(q) < 4) else self._triage_proactive(chat, payload, q)
+        if triage is not None:
+            action = triage["action"]
+            tq = triage["query"] or q
+            if action == "ignore":
+                return
+            if action == "answer":
+                hits = self._search_with_catalog(tq, allow_catalog=True)
+                notes, sure = self._fuyu_notes(tq, strict=False)
+                self._emit_proactive_qa(chat, payload, q, hits, notes, seq_before, boot_catchup, msg_ts,
+                                        allow_unknown=True)
+                return
+            if action == "ack_feedback":
+                notes, _ = self._fuyu_notes(tq, strict=False)
+                self._emit_feedback_ack(chat, payload, q, notes, seq_before, owner_at=False,
+                                        boot_catchup=boot_catchup, msg_ts=msg_ts)
+                return
+            if action == "chat":
+                if "[图片]" in payload.get("text", "") and "（图片内容：" not in payload.get("text", ""):
+                    return
+                chat_pct = self.cfg.get("fuyu_chat_pct")
+                cooldown = self.cfg.get("fuyu_chat_cooldown")
+                if chat_pct <= 0 or not self._fuyu_cooldown_ok(chat, cooldown):
+                    return
+                if random.random() * 100 >= chat_pct:
+                    return
+                append_context(payload, "群里在轻松聊浮屿，没直接 @ 你；像熟人一样自然搭一两句短话即可，不要用客服腔，没看到的内容不要编。")
+                payload["at_me"] = True
+                self._mark_fuyu_proactive(chat)
+                log.info("产品助手 %s：分诊同意闲聊插话（未 @，概率 %d%%）", self.name_of(chat), chat_pct)
+                return
+
+        # ---- 规则兜底流（分诊不可用或重启补回时） ----
         fuyu_mentioned = bool(FUYU_TOPIC_RE.search(q))
         has_issue = bool(ISSUE_NUM_RE.search(q))
         asked = knowledge.is_question(q) or has_issue
@@ -469,34 +703,14 @@ class AssistMixin:
             hits = []
         notes, sure = self._fuyu_notes(q, strict=not (fuyu_mentioned or bool(hits)))
 
-        # ① 浮屿提问且资料或仓库真能答上：高概率主动帮答，并附上资料（先等几秒看群里是否已有别人接话）
         if asked:
             qa_pct = self.cfg.get("fuyu_qa_pct")
             if qa_pct > 0 and (hits or sure):
                 if hits:
                     hits = self._judge(q, hits)
                 if hits or sure:
-                    if boot_catchup or random.random() * 100 < qa_pct:
-                        delay = self.cfg.get("fuyu_qa_delay")
-                        elapsed = max(0.0, time.time() - float(msg_ts)) if msg_ts else 0.0
-                        remain = max(0.0, delay - elapsed)
-                        if self._wait_qa_yield(chat, seq_before, remain):
-                            log.info("产品助手 %s：主动答疑避让（%d 秒内群里已有新消息）", self.name_of(chat), delay)
-                            return
-                        hits_header, hits_body, tail = "", "", ""
-                        if hits:
-                            hits_header = "\n\n（以下是浮屿的说明资料，回答浮屿用法问题时以它为准；资料里没写的不要编）\n"
-                            hits_body = knowledge.render(hits)
-                        if notes:
-                            tail += "\n\n（浮屿仓库的最新情况，回答版本、修没修时参考；对不上就别提）\n" + "\n".join(notes)
-                        tail += "\n\n（群里没直接 @ 你，但这个问题资料里有答案；自然顺手帮答一句即可，别用客服腔）"
-                        payload["text"] = _fit_append(payload["text"], hits_header, hits_body, tail)
-                        payload["at_me"] = True
-                        self._mark_fuyu_proactive(chat)
-                        log.info("产品助手 %s：主动答疑（未 @%s，概率 %d%%，命中 %d 段资料/%d 条仓库）",
-                                 self.name_of(chat), "、重启补回" if boot_catchup else "", qa_pct, len(hits), len(notes))
+                    self._emit_proactive_qa(chat, payload, q, hits, notes, seq_before, boot_catchup, msg_ts)
                     return
-            # 没命中资料 → 优先检查是否刚对话过的同人续接，再走 ② 反馈兜底
             if self._try_followup(chat, payload, q, hits, notes):
                 return
             if self._try_feedback_fallback(chat, payload, q, notes, seq_before, owner_at=False,
@@ -504,16 +718,13 @@ class AssistMixin:
                 return
             return
 
-        # ①.5 刚和此人聊过（3 分钟内）：对方接着补充细节/回答提问，不被内核 30 字限制判为旁人闲聊
         if self._try_followup(chat, payload, q, hits, notes):
             return
 
-        # ② 群友陈述式报 bug / 提建议（如「目前还有一个小问题…」「移动到任务栏还是有阴影」）
         if self._try_feedback_fallback(chat, payload, q, notes, seq_before, owner_at=False,
                                        boot_catchup=boot_catchup, msg_ts=msg_ts):
             return
 
-        # ③ 普通聊浮屿（非提问、非反馈）：必须真的提到浮屿相关词，且不主动对看不清的截图硬插话
         if not fuyu_mentioned or ("[图片]" in payload.get("text", "") and "（图片内容：" not in payload.get("text", "")):
             return
         chat_pct = self.cfg.get("fuyu_chat_pct")
@@ -522,10 +733,11 @@ class AssistMixin:
             return
         if random.random() * 100 >= chat_pct:
             return
-        hits_header = "\n\n（相关浮屿资料，仅作事实参考，不要照本宣科）\n" if hits else ""
-        hits_body = knowledge.render(hits[:2]) if hits else ""
-        tail = "\n\n（群里在聊浮屿，没直接 @ 你；像熟人一样自然搭一两句短话即可，不要用客服腔，没看到的内容不要编）"
-        payload["text"] = _fit_append(payload["text"], hits_header, hits_body, tail)
+        blocks: list[str] = []
+        if hits:
+            blocks.append("相关浮屿资料（仅作事实参考，不要照本宣科）：\n" + knowledge.render(hits[:2]))
+        blocks.append("群里在聊浮屿，没直接 @ 你；像熟人一样自然搭一两句短话即可，不要用客服腔，没看到的内容不要编。")
+        append_context(payload, *blocks)
         payload["at_me"] = True
         self._mark_fuyu_proactive(chat)
         log.info("产品助手 %s：浮屿话题主动插话（未 @，概率 %d%%）", self.name_of(chat), chat_pct)

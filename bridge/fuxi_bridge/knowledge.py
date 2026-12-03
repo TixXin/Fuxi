@@ -38,10 +38,23 @@ DIRS = ("", "docs", "docs/features", "docs/releases")
 CHUNK = 700
 SYNC_EVERY = 6 * 3600
 # 问句里常见、但区分不了内容的二元组
-STOP = set("怎么 什么 可以 浮屿 一下 这个 那个 能不 不能 为什 么能 么办 怎样 如何 有没 没有 请问 是不 不是 我的 你们 "
-           "一个 现在 还是 就是 的话 吗？ 了吗 么样 在哪 哪里 知道 问一 问下 支持 功能 设置".split())
+STOP = set("怎么 什么 可以 浮屿 浮汐 fuxi 一下 这个 那个 能不 不能 为什 么能 么办 怎样 如何 有没 没有 请问 是不 不是 我的 你们 "
+           "一个 现在 还是 就是 的话 吗？ 了吗 么样 在哪 哪里 知道 问一 问下 支持 功能 设置 谢谢 感谢 多谢 哈哈 好的 收到".split())
 NOISE = re.compile(r"怎么用|怎么样|怎么办|怎么|如何|为什么|为啥|能不能|可不可以|会不会|有没有|是不是|是否|请问|一下|吗|呢|吧|啊|呀|会|要|能|的")
 QUESTION = re.compile(r"[?？]|吗|怎么|如何|为什么|为啥|能不能|可不可以|有没有|哪里|在哪|怎样|咋|是否|求助|请问|什么|多久|多少|多大|哪个|哪些|几个|报错|不行|失败|打不开|闪退|没反应|崩溃|用不了")
+# 面向维护者/开发者的内部文档与章节，不应被群友问答检索到（避免泄露 /换码、发布脚本、Rust 源码路径等）
+INTERNAL_FILES = frozenset({
+    "docs/features/community.md",
+})
+INTERNAL_HEADING_RE = re.compile(
+    r"每晚自动换|换微信群二维码|手动换|community\.json|数据与实现|签名密钥|本机自动读取|"
+    r"发布一个可自动更新|撤回有问题的版本|官网镜像|国内分发|开发版|测试文件|单元测试|回归页|内部实现",
+    re.I,
+)
+INTERNAL_BODY_RE = re.compile(
+    r"FUXI_GITHUB_QR_TOKEN|/换码\b|pnpm release|keychainService|src-tauri/src/|"
+    r"tests/unit/|tests/regression/|TAURI_UPDATER_ENDPOINTS|make-latest-json|security add-generic-password",
+)
 # 群友口语问法 → 文档里的规范词；既用于 BM25 扩展召回，也用于覆盖率计算（命中任一同义词即视为覆盖该口语概念）
 SYNONYMS: tuple[tuple[re.Pattern, tuple[str, ...]], ...] = (
     (re.compile(r"已损坏|损毁|打不开|无法打开|拦住|拦截|信任|验签|废纸篓"),
@@ -68,6 +81,14 @@ SYNONYMS: tuple[tuple[re.Pattern, tuple[str, ...]], ...] = (
      ("Linux", "Windows", "macOS")),
     (re.compile(r"卸载|删掉|删除软件"),
      ("卸载", "废纸篓")),
+    (re.compile(r"消息内容|消息详情|显示内容|不显示内容|只显示通知|横幅|推送内容"),
+     ("消息摘要", "显示联系人和消息摘要", "通知", "微信")),
+    (re.compile(r"自动收缩|自动缩起|自动隐藏|自己缩|收起来"),
+     ("贴边隐藏", "闲置时贴边隐藏", "收起")),
+    (re.compile(r"插件开发|调试插件|开发者调试|写插件"),
+     ("插件", "参与贡献", "插件市场")),
+    (re.compile(r"代理|proxy|pac|公司网|连不上", re.I),
+     ("代理", "网络代理", "系统代理")),
 )
 MAX_FAQS = 200
 
@@ -81,15 +102,27 @@ def _version_key(name: str) -> tuple:
 
 
 def pick(paths: list[str]) -> list[str]:
-    """仓库文件列表里挑出要进知识库的。"""
-    out = [p for p in paths if p in ("README.md", "docs/privacy.md", "docs/faq.md", "docs/FAQ.md")
-           or re.fullmatch(r"docs/features/[\w.-]+\.md", p)]
+    """仓库文件列表里挑出要进知识库的（排除面向维护者的内部文档）。"""
+    out = [p for p in paths if p not in INTERNAL_FILES and (
+           p in ("README.md", "docs/privacy.md", "docs/faq.md", "docs/FAQ.md")
+           or re.fullmatch(r"docs/features/[\w.-]+\.md", p))]
     rel = {p: _version_key(p.rsplit("/", 1)[1]) for p in paths if re.fullmatch(r"docs/releases/v[\w.-]+\.md", p)}
     rel = {p: k for p, k in rel.items() if k}
     stable = [k for k in rel.values() if k[3] == 10 ** 6]
     top = max(stable) if stable else ()
     keep = [p for p, k in rel.items() if k[3] == 10 ** 6 or k > top]
     return out + sorted(keep, key=lambda p: rel[p], reverse=True)
+
+
+def is_internal_chunk(path: str, title: str, text: str) -> bool:
+    """判断段落是否属于开发者/维护者内部运维说明（不应给终端用户群检索）。"""
+    if path in INTERNAL_FILES:
+        return True
+    if INTERNAL_HEADING_RE.search(title or ""):
+        return True
+    if INTERNAL_BODY_RE.search(text or ""):
+        return True
+    return False
 
 
 def latest_stable(paths: list[str]) -> str:
@@ -117,6 +150,8 @@ class Chunk:
 
 
 def chunk_file(path: str, md: str, about: bool = False) -> list[Chunk]:
+    if path in INTERNAL_FILES:
+        return []
     name = path.rsplit("/", 1)[-1]
     release = name if path.startswith("docs/releases/") else ""
     if release:
@@ -134,12 +169,17 @@ def chunk_file(path: str, md: str, about: bool = False) -> list[Chunk]:
             a = re.search(r"^## 关于这个版本\s*$(.*?)(?=^## |\Z)", md, flags=re.M | re.S)
             if a:
                 out += _split(path, f"{release[:-3]} 下载、安装和升级", _clean(a.group(1)))
-        return out
+        return [c for c in out if not is_internal_chunk(c.source, c.title, c.text)]
     out: list[Chunk] = []
     doc_title = ""
     title, buf = "", []
+    in_fence = False
     for line in md.split("\n"):
-        h = re.match(r"^(#{1,3})\s+(.*)", line)
+        if re.match(r"^\s*(?:```|~~~)", line):
+            in_fence = not in_fence
+            buf.append(line)
+            continue
+        h = None if in_fence else re.match(r"^(#{1,3})\s+(.*)", line)
         if h:
             if buf:
                 out += _split(path, title or doc_title or name, _clean("\n".join(buf)))
@@ -156,7 +196,7 @@ def chunk_file(path: str, md: str, about: bool = False) -> list[Chunk]:
         buf.append(line)
     if buf:
         out += _split(path, title or doc_title or name, _clean("\n".join(buf)))
-    return out
+    return [c for c in out if not is_internal_chunk(c.source, c.title, c.text)]
 
 
 def _release_items(path: str, version: str, body: str) -> list[Chunk]:
@@ -483,6 +523,57 @@ class Knowledge:
         out, used = [], 0
         for s, c in passed:
             if len(out) >= k or s < top * 0.45 or used + len(c.text) > budget:
+                continue
+            out.append(c)
+            used += len(c.text)
+        return out
+
+    def catalog(self, max_items: int = 45) -> list[tuple[str, str]]:
+        """紧凑的用户文档目录 [(key, 展示标题与子标题摘要)]，供轻量模型按主题挑文档（补足 BM25 漏召回）。"""
+        chunks = getattr(getattr(self, "index", None), "chunks", None) or []
+        if not chunks:
+            return []
+        items: list[tuple[str, str]] = []
+        by_src: dict[str, list[str]] = {}
+        for i, c in enumerate(chunks):
+            if c.source == "local/faq":
+                items.append((f"chunk:{i}", c.title))
+            elif c.source.startswith("docs/releases/"):
+                continue   # 版本更新条数多，交给 BM25 / fuyu_notes，不占目录名额
+            else:
+                by_src.setdefault(c.source, []).append(c.title)
+        for src, titles in by_src.items():
+            uniq = list(dict.fromkeys(titles))
+            head = uniq[0].split(" › ", 1)[0]
+            subs = [t.split(" › ", 1)[1] for t in uniq if " › " in t][:5]
+            label = f"{head}（{' / '.join(subs)}）" if subs else head
+            items.append((f"src:{src}", label))
+        return items[:max_items]
+
+    def fetch_catalog_keys(self, keys: list[str], query: str = "", budget: int = 1200, k: int = 3) -> list[Chunk]:
+        """根据 catalog 返回的 key 取出最相关的段落（同文件多段时按 query BM25 排前几段）。"""
+        chunks = getattr(getattr(self, "index", None), "chunks", None) or []
+        picked: list[Chunk] = []
+        q_toks = set(tokens(expand(clean(query)))) if query else set()
+        for key in dict.fromkeys(keys):
+            if key.startswith("chunk:"):
+                try:
+                    idx = int(key.split(":", 1)[1])
+                    if 0 <= idx < len(chunks):
+                        picked.append(chunks[idx])
+                except ValueError:
+                    continue
+            elif key.startswith("src:"):
+                src = key.split(":", 1)[1]
+                group = [c for c in chunks if c.source == src]
+                if not group:
+                    continue
+                if q_toks and len(group) > 2:
+                    group.sort(key=lambda c: len(q_toks & set(tokens(c.title + "\n" + c.text))), reverse=True)
+                picked.extend(group[:2])
+        out, used = [], 0
+        for c in picked:
+            if len(out) >= k or used + len(c.text) > budget:
                 continue
             out.append(c)
             used += len(c.text)

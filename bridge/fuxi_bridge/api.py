@@ -345,6 +345,14 @@ def serve(bridge: "Bridge") -> None:
                 except ValueError as e:
                     return self._json(404, {"ok": False, "error": str(e)})
                 return self._json(200, {"ok": True, "queued": n})
+            if path == "/autopilot/beta":
+                body = self._body()
+                if body is None:
+                    return
+                try:
+                    return self._json(200, {"ok": True, **bridge.autopilot.beta(body)})
+                except ValueError as e:
+                    return self._json(400, {"ok": False, "error": str(e)})
             m_ap = re.fullmatch(r"/feedback/(\d+)/(autopilot|issue)", path)
             if m_ap:
                 body = self._body() if int(self.headers.get("Content-Length") or 0) > 0 else {}

@@ -91,9 +91,13 @@ ITEMS: list[Item] = [
          "反馈群里有人追问自己这么多天内报过的反馈（「修好了吗」「还是这样」）时，没 @ 也按反馈记录答进度，"
          "并把追问挂到原条目上（已处理过的改成待复核）；0 = 关闭", min=0, max=90),
     Item("autopilot_mode", "自动驾驶", "choice", "triage",
-         "Mac 上的 fuxi-autopilot 用 agy 分诊新反馈并私聊你结论；「分诊并自动出 PR」时规则放行的低风险问题直接修、开 draft PR。"
-         "不合并、不发版；Mac 没装守护进程时什么也不发生",
-         {"off": "关闭", "triage": "只分诊", "pr": "分诊并自动出 PR"}),
+         "Mac 上的 fuxi-autopilot 用 agy 分诊新反馈并私聊你结论；「分诊并自动出 PR」时规则放行的低风险问题直接修、开 PR；"
+         "「自动合并」再对这些开 GitHub 自动合并（CI 全过才合）；「自动发 beta」再每天按时发 beta（只发 beta，不发正式版）。"
+         "Mac 没装守护进程时什么也不发生",
+         {"off": "关闭", "triage": "只分诊", "pr": "分诊并自动出 PR", "merge": "自动出 PR 并自动合并",
+          "beta": "自动合并并自动发 beta"}),
+    Item("autopilot_beta_time", "自动beta时间", "text", "21:00",
+         "自动驾驶模式为「自动合并并自动发 beta」时，每天几点检查要不要发 beta（只在有自动驾驶合并的修复、且 main 上没有别的待发改动时发）；空 = 不发"),
     Item("autopilot_daily_cap", "自动修复上限", "int", 3, "自动驾驶每天最多开工修几条（含你 /做 批准的）", min=0, max=20),
     Item("autopilot_deny_paths", "自动修复禁区", "list",
          [".github/", "scripts/release/", "src-tauri/capabilities/", "src-tauri/tauri.conf.json", "package.json",
@@ -210,7 +214,7 @@ def parse(item: Item, raw) -> object:
     s = str(raw).strip()
     if s.lower() in _EMPTY:
         return ""
-    if item.key in ("digest_time", "group_summary_time") and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", s):
+    if item.key in ("digest_time", "group_summary_time", "autopilot_beta_time") and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", s):
         raise ValueError(f"{item.label} 格式：12:00")
     if item.key == "agent_token_expires" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         raise ValueError(f"{item.label} 格式：2027-11-24")

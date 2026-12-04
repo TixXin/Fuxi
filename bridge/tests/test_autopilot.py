@@ -160,6 +160,90 @@ class OutboxTest(unittest.TestCase):
         self.assertEqual(b.feedback.get(51)["autopilot"]["outbox"], [])
 
 
+class MergeTest(unittest.TestCase):
+    def pr_item(self, b, auto=True):
+        b.autopilot.record(51, {"event": "start", "branch": "autopilot/fb-51"}, now=NOW)
+        b.autopilot.record(51, {"event": "pr", "pr": 1440, "url": "https://x/1440", "auto_merge": auto,
+                                "why_manual": "" if auto else "这条是你批准的方案，要你看过再合"}, now=NOW)
+
+    def test_merge_and_beta_modes_also_fix(self):
+        b = FakeBridge([item(autopilot={"gate": "auto_fix", "stage": "triaged"})])
+        for mode in ("merge", "beta"):
+            b.cfg.set("autopilot_mode", mode)
+            self.assertEqual([r["id"] for r in b.autopilot.queue(NOW)["work"]], [51])
+
+    def test_pr_text_says_whether_auto_merge_is_on(self):
+        b = FakeBridge([item()])
+        self.pr_item(b, auto=True)
+        self.assertIn("已开自动合并", b.sent[-1])
+        b2 = FakeBridge([item()])
+        self.pr_item(b2, auto=False)
+        self.assertIn("回「合并」", b2.sent[-1])
+        self.assertIn("要你看过再合", b2.sent[-1])
+
+    def test_watch_then_merged_marks_fixed(self):
+        b = FakeBridge([item()])
+        b.cfg.set("autopilot_mode", "beta")
+        self.pr_item(b)
+        q = b.autopilot.queue(NOW + 60)
+        self.assertEqual(q["watch"], [{"id": 51, "pr": 1440, "auto_merge": True, "ci_failed": False}])
+        b.autopilot.record(51, {"event": "merged", "sha": "abc123"}, now=NOW + 600)
+        it = b.feedback.get(51)
+        self.assertEqual(it["status"], "fixed")
+        self.assertEqual(it["agent_pr"], 1440)
+        self.assertIn("随下一班 beta", b.sent[-1])
+        q = b.autopilot.queue(NOW + 700)
+        self.assertEqual(q["watch"], [])
+        self.assertEqual(q["merged"][0]["sha"], "abc123")
+        self.assertIn("已经合并", b.autopilot.approve("51"))
+        self.assertIn("已合并、等发版：FB-51→#1440", b.autopilot.status(NOW + 700))
+
+    def test_ci_failed_reported_once_and_closed_reopens(self):
+        b = FakeBridge([item()])
+        self.pr_item(b)
+        b.autopilot.record(51, {"event": "ci_failed", "checks": "rust-windows"}, now=NOW + 60)
+        self.assertIn("CI 没过：rust-windows", b.sent[-1])
+        self.assertTrue(b.autopilot.queue(NOW + 120)["watch"][0]["ci_failed"])
+        b.autopilot.record(51, {"event": "closed"}, now=NOW + 200)
+        self.assertEqual(b.feedback.get(51)["status"], "new")
+        self.assertIn("被关掉了", b.sent[-1])
+        self.assertEqual(b.autopilot.queue(NOW + 300)["watch"], [])
+
+
+class BetaTest(unittest.TestCase):
+    def test_due_only_in_beta_mode_after_the_time_once_a_day(self):
+        b = FakeBridge([item()])
+        evening = NOW + 9 * 3600 + 5 * 60          # 21:05
+        self.assertFalse(b.autopilot.queue(evening)["beta_due"], "不是 beta 模式")
+        b.cfg.set("autopilot_mode", "beta")
+        self.assertFalse(b.autopilot.queue(NOW)["beta_due"], "12:00 还没到 21:00")
+        self.assertTrue(b.autopilot.queue(evening)["beta_due"])
+        b.autopilot.beta({"event": "skipped", "text": "没有新修复"}, now=evening)
+        self.assertFalse(b.autopilot.queue(evening + 60)["beta_due"], "今天已经决定过了")
+        self.assertEqual(b.sent, [], "没修复的不发就不打扰")
+        self.assertTrue(b.autopilot.queue(evening + 86400)["beta_due"], "第二天再来")
+
+    def test_skip_with_reason_and_release_marks_items(self):
+        b = FakeBridge([item()])
+        b.cfg.set("autopilot_mode", "beta")
+        b.autopilot.beta({"event": "skipped", "tell": True, "text": "main 上有 3 个你的提交"}, now=NOW)
+        self.assertIn("今天的自动 beta 不发：main 上有 3 个你的提交", b.sent[-1])
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.3", "items": [51]}, now=NOW + 60)
+        self.assertEqual(b.feedback.get(51)["autopilot"]["released_in"], "v0.3.16-beta.3")
+        self.assertIn("自动 beta v0.3.16-beta.3 已发布，带上了 FB-51", b.sent[-1])
+        self.assertIn("上一班", b.autopilot.status(NOW + 60))
+        b.autopilot.beta({"event": "failed", "tag": "v0.3.16-beta.4", "text": "冒烟测试没过"}, now=NOW + 120)
+        self.assertIn("没发成：冒烟测试没过", b.sent[-1])
+        with self.assertRaises(ValueError):
+            b.autopilot.beta({"event": "publish"})
+
+    def test_beta_time_setting_is_validated(self):
+        b = FakeBridge([item()])
+        with self.assertRaises(ValueError):
+            b.cfg.set("autopilot_beta_time", "晚上九点")
+        b.cfg.set("autopilot_beta_time", "22:30")
+
+
 class CommandTest(unittest.TestCase):
     def test_approve_and_reject(self):
         b = FakeBridge([item()])

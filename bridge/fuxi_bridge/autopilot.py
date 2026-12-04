@@ -6,8 +6,9 @@
   这里  把结果存到条目的 autopilot 字段（fuxi-fb show、/fb N 看得到），按 owner_notify_hours 私聊主人；
         主人用 /做 N、/别做 N 对「先问你」的方案拍板，/autopilot 看状态、暂停、换模式。
 
-模式（设置「自动驾驶」）：off 关；triage 只分诊、私聊报告；pr 规则放行的直接修并出 draft PR。
-不管哪个模式都不合并、不发版。
+模式（设置「自动驾驶」）：off 关；triage 只分诊、私聊报告；pr 规则放行的直接修并出 draft PR；
+merge 再对闸门放行的那些开 GitHub 自动合并（CI 全过才合，不绕过检查）；beta 再每天按时自动发 beta。
+你 /做 批准的「先问你」那类只出 PR，合并仍要你回「合并」。
 """
 
 from __future__ import annotations
@@ -26,7 +27,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("fuxi.autopilot")
 
-MODES = {"off": "关闭", "triage": "只分诊", "pr": "分诊并自动出 PR"}
+MODES = {"off": "关闭", "triage": "只分诊", "pr": "分诊并自动出 PR", "merge": "自动出 PR 并自动合并",
+         "beta": "自动合并并自动发 beta"}
+FIXING = ("pr", "merge", "beta")     # 这些模式下闸门放行的会自动开工
+WATCH_DAYS = 14
 DECISIONS = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要群友补信息", "reply": "回复就行",
              "ignore": "不用处理"}
 LEVELS = {"low": "低", "medium": "中", "high": "高"}
@@ -71,7 +75,7 @@ class Autopilot:
         self.b = bridge
         self.path = path
         self._lock = threading.Lock()
-        self._sending: set[int] = set()
+        self._sending: set[str] = set()
         self.sync_send = False     # 测试里同步发
         self.meta = self._load()
 
@@ -132,11 +136,11 @@ class Autopilot:
             return False
         if ap.get("stage") == "running":
             return now - (ap.get("started_at") or 0) > STALE_RUN_SEC
-        if ap.get("stage") in ("pr", "stuck"):
+        if ap.get("stage") in ("pr", "stuck", "merged", "closed"):
             return False
         if ap.get("go"):
             return True
-        return self.mode() == "pr" and ap.get("gate") == "auto_fix" and it.get("status") in ("new", "known", "reopened")
+        return self.mode() in FIXING and ap.get("gate") == "auto_fix" and it.get("status") in ("new", "known", "reopened")
 
     def queue(self, now: float | None = None) -> dict:
         from .handlers import _feedback_row
@@ -155,7 +159,59 @@ class Autopilot:
         return {"mode": mode, "daily_cap": cap, "started_today": self.started_today(now),
                 "deny_paths": list(self.b.cfg.get("autopilot_deny_paths") or []),
                 "repo": self.b.cfg.get("knowledge_repo") or getattr(self.b.fuyu, "repo", "") or "TixXin/Fuyu",
-                "triage": triage[:5], "work": work[:3]}
+                "triage": triage[:5], "work": work[:3], "beta_due": self.beta_due(now),
+                "watch": [{"id": it["id"], "pr": self.ap(it)["pr"], "auto_merge": bool(self.ap(it).get("auto_merge")),
+                           "ci_failed": bool(self.ap(it).get("ci_failed_at"))}
+                          for it in f.items if self.ap(it).get("stage") == "pr" and self.ap(it).get("pr")
+                          and (self.ap(it).get("finished_at") or 0) > now - WATCH_DAYS * 86400],
+                "merged": [{"id": it["id"], "pr": self.ap(it).get("pr"), "sha": self.ap(it).get("merge_sha", ""),
+                            "title": it.get("title", "")}
+                           for it in f.items if self.ap(it).get("stage") == "merged"]}
+
+    # ---- beta 车次 ----
+    def beta_due(self, now: float | None = None) -> bool:
+        """beta 模式下，每天到了「自动 beta 时间」（桥接所在时区）且今天还没发车 / 没决定不发。"""
+        now = now or time.time()
+        if self.mode() != "beta":
+            return False
+        at = (self.b.cfg.get("autopilot_beta_time") or "").strip()
+        if not at:
+            return False
+        lt = time.localtime(now)
+        h, m = (int(x) for x in at.split(":"))
+        return (lt.tm_hour, lt.tm_min) >= (h, m) and self.meta.get("beta_day") != time.strftime("%Y-%m-%d", lt)
+
+    def beta(self, body: dict, now: float | None = None) -> dict:
+        """Mac 回写 beta 车次：started（今天发车）/ skipped（今天不发，原因私聊）/ released / failed。"""
+        now = now or time.time()
+        ev = str(body.get("event") or "")
+        tag = _clip(body.get("tag"), 40)
+        text = _clip(body.get("text"), 900)
+        if ev in ("started", "skipped"):
+            with self._lock:
+                self.meta["beta_day"] = time.strftime("%Y-%m-%d", time.localtime(now))
+                self.meta["beta_last"] = {"event": ev, "tag": tag, "at": now, "text": text}
+                self._save_meta()
+            if ev == "skipped" and body.get("tell"):
+                self.notice(f"🤖 今天的自动 beta 不发：{text}", now)
+        elif ev == "released":
+            ids = [int(x) for x in body.get("items") or [] if str(x).isdigit()]
+            for iid in ids:
+                if self.b.feedback.get(iid):
+                    self.record(iid, {"event": "released", "tag": tag}, now)
+            with self._lock:
+                self.meta["beta_last"] = {"event": ev, "tag": tag, "at": now, "text": text}
+                self._save_meta()
+            codes = "、".join(fb.fb_code(i) for i in ids)
+            self.notice(f"🤖 自动 beta {tag} 已发布" + (f"，带上了 {codes}" if codes else "") + (f"\n{text}" if text else ""), now)
+        elif ev == "failed":
+            with self._lock:
+                self.meta["beta_last"] = {"event": ev, "tag": tag, "at": now, "text": text}
+                self._save_meta()
+            self.notice(f"🤖 自动 beta {tag} 没发成：{text}", now)
+        else:
+            raise ValueError("event 只能是 started / skipped / released / failed")
+        return {"beta_last": self.meta.get("beta_last")}
 
     # ---- Mac 回写 ----
     def record(self, iid: int, body: dict, now: float | None = None) -> dict:
@@ -181,7 +237,8 @@ class Autopilot:
             elif ev == "pr":
                 pr = int(body.get("pr") or 0)
                 ap = self._set(it, stage="pr", pr=pr, pr_url=_clip(body.get("url"), 200), finished_at=now,
-                               review=_clip(body.get("review"), 300), tests=_clip(body.get("tests"), 300))
+                               review=_clip(body.get("review"), 300), tests=_clip(body.get("tests"), 300),
+                               auto_merge=bool(body.get("auto_merge")), why_manual=_clip(body.get("why_manual"), 200))
                 self.b.feedback.set_fields(it, agent_pr=pr, claimed_note=f"自动驾驶出了 draft PR #{pr}")
                 self._notify(it, self._pr_text(it, ap), now)
             elif ev == "stuck":
@@ -189,8 +246,23 @@ class Autopilot:
                 self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
                 self._notify(it, f"🤖 {fb.fb_code(iid)} 没修成：{ap['stuck']}\n"
                                  f"要人接手就 fuxi-fb claim {iid}，或补充说明后 /做 {iid} 再试一次。", now)
+            elif ev == "merged":
+                ap = self._set(it, stage="merged", merged_at=now, merge_sha=_clip(body.get("sha"), 64))
+                self.b.feedback.done(iid, pr=ap.get("pr"), note=f"自动驾驶 PR #{ap.get('pr')} 已合并")
+                nxt = "，会随下一班 beta 发出" if self.mode() == "beta" else "，等你发版"
+                self._notify(it, f"🤖 {fb.fb_code(iid)} 的 PR #{ap.get('pr')} 已合并{nxt}：{it.get('title', '')}", now)
+            elif ev == "closed":
+                ap = self._set(it, stage="closed", closed_at=now)
+                self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
+                self._notify(it, f"🤖 {fb.fb_code(iid)} 的 PR #{ap.get('pr')} 被关掉了，没合并。要重做回 /做 {iid}。", now)
+            elif ev == "ci_failed":
+                ap = self._set(it, ci_failed_at=now, ci_failed=_clip(body.get("checks"), 300))
+                self._notify(it, f"🤖 {fb.fb_code(iid)} 的 PR #{ap.get('pr')} CI 没过：{ap['ci_failed']}\n"
+                                 f"{ap.get('pr_url', '')}\n自动合并不会进行，要人看一下。", now)
+            elif ev == "released":
+                ap = self._set(it, stage="released", released_at=now, released_in=_clip(body.get("tag"), 40))
             else:
-                raise ValueError("event 只能是 triage / start / issue / pr / stuck")
+                raise ValueError("event 只能是 triage / start / issue / pr / stuck / merged / closed / ci_failed / released")
         if hasattr(self.b, "events"):
             self.b.events.publish("feedback", {"id": iid})
         return ap
@@ -207,39 +279,60 @@ class Autopilot:
         self._deliver(it, now)
 
     def _deliver(self, it: dict, now: float | None = None) -> None:
+        def put(box: list, sent: float | None) -> None:
+            self._set(it, outbox=box, **({"notified_at": sent} if sent else {}))
+        self._send_box(fb.fb_code(it["id"]), lambda: self.ap(it).get("outbox") or [], put, now)
+
+    def notice(self, text: str, now: float | None = None) -> None:
+        """不属于某条反馈的私聊（beta 车次），同样先进持久发件箱。"""
+        now = now or time.time()
+        with self._lock:
+            box = list(self.meta.get("outbox") or [])
+            if text not in [m["text"] for m in box]:
+                box.append({"text": text, "at": now})
+            self.meta["outbox"] = box[-10:]
+            self._save_meta()
+        self._deliver_meta(now)
+
+    def _deliver_meta(self, now: float | None = None) -> None:
+        def put(box: list, sent: float | None) -> None:
+            with self._lock:
+                self.meta["outbox"] = box
+                self._save_meta()
+        self._send_box("beta", lambda: list(self.meta.get("outbox") or []), put, now)
+
+    def _send_box(self, key: str, get, put, now: float | None = None) -> None:
         from . import outreach
         from .sending import SendJob
 
         now = now or time.time()
-        iid = it["id"]
-        if iid in self._sending or not self.ap(it).get("outbox"):
+        if key in self._sending or not get():
             return
         window = (self.b.cfg.get("owner_notify_hours") or "").strip()
         if window and not outreach.in_window(window, now):
-            for m in self.ap(it)["outbox"]:
+            for m in get():
                 self.b.notify_owner(m["text"], now)   # 时段外交给主人提醒的持久暂存，到点汇总发
-            self._set(it, outbox=[], notified_at=now)
+            put([], now)
             return
-        self._sending.add(iid)
+        self._sending.add(key)
 
         def go():
             try:
-                for m in list(self.ap(it).get("outbox") or []):
+                for m in list(get()):
                     job = self.b.send(SendJob(chat=self.b.owner_chat(), text=m["text"], source="control"))
                     if not job.ok:
-                        log.warning("自动驾驶私聊 %s 没发出去：%s（Mac 下次来领活时重试）", fb.fb_code(iid), job.error)
+                        log.warning("自动驾驶私聊（%s）没发出去：%s（Mac 下次来领活时重试）", key, job.error)
                         return
-                    rest = [x for x in self.ap(it).get("outbox") or [] if x["text"] != m["text"]]
-                    self._set(it, outbox=rest, notified_at=time.time())
+                    put([x for x in get() if x["text"] != m["text"]], time.time())
             except Exception as e:
-                log.warning("自动驾驶私聊 %s 出错：%s", fb.fb_code(iid), e)
+                log.warning("自动驾驶私聊（%s）出错：%s", key, e)
             finally:
-                self._sending.discard(iid)
+                self._sending.discard(key)
 
         if self.sync_send:
             go()
         else:
-            threading.Thread(target=go, name=f"autopilot-dm-{iid}", daemon=True).start()
+            threading.Thread(target=go, name=f"autopilot-dm-{key}", daemon=True).start()
 
     def resend_pending(self, now: float | None = None) -> int:
         now = now or time.time()
@@ -253,6 +346,10 @@ class Autopilot:
             if box and now - min(m.get("at", 0) for m in box) > 60:
                 self._deliver(it, now)
                 n += 1
+        box = self.meta.get("outbox") or []
+        if box and now - min(m.get("at", 0) for m in box) > 60:
+            self._deliver_meta(now)
+            n += 1
         return n
 
     # ---- 文案 ----
@@ -261,7 +358,7 @@ class Autopilot:
         code = fb.fb_code(it["id"])
         gate = ap.get("gate") or "propose"
         head = f"🤖 {code} 分诊：{DECISIONS.get(gate, gate)}"
-        if gate == "auto_fix" and self.mode() != "pr":
+        if gate == "auto_fix" and self.mode() not in FIXING:
             head += "（当前模式只分诊，回 /做 {0} 才开工）".format(it["id"])
         bits = [KINDS.get(t.get("kind", ""), t.get("kind", "")), f"风险{LEVELS.get(t.get('risk', ''), '?')}",
                 f"改动{SIZES.get(t.get('effort', ''), '?')}", f"把握 {int(round(t.get('confidence', 0) * 100))}%"]
@@ -286,8 +383,9 @@ class Autopilot:
             lines.append(f"群回复草稿：{t['reply_draft']}")
         if gate == "propose":
             lines.append(f"回 /做 {it['id']} 开工（可带补充说明），/别做 {it['id']} 跳过")
-        elif gate == "auto_fix" and self.mode() == "pr":
-            lines.append(f"已排队自动修，出了 draft PR 告诉你；不想修回 /别做 {it['id']}")
+        elif gate == "auto_fix" and self.mode() in FIXING:
+            tail = "，CI 过了自动合并" if self.mode() in ("merge", "beta") else ""
+            lines.append(f"已排队自动修，出了 PR 告诉你{tail}；不想修回 /别做 {it['id']}")
         return "\n".join(lines)
 
     @staticmethod
@@ -299,7 +397,10 @@ class Autopilot:
             lines.append(f"交叉审查：{ap['review']}")
         if ap.get("pr_url"):
             lines.append(ap["pr_url"])
-        lines.append("看过没问题回「合并」。")
+        if ap.get("auto_merge"):
+            lines.append("已开自动合并：CI 全过就合，合上了告诉你；不想合就在 GitHub 上关掉自动合并或关 PR。")
+        else:
+            lines.append("看过没问题回「合并」。" + (f"（没开自动合并：{ap['why_manual']}）" if ap.get("why_manual") else ""))
         return "\n".join(lines)
 
     # ---- 主人指令 ----
@@ -326,7 +427,7 @@ class Autopilot:
                     self.b.cfg.set("autopilot_mode", k)
                     return f"自动驾驶模式：{zh}"
             return "模式只能是：" + " / ".join(f"{k}（{v}）" for k, v in MODES.items())
-        return "用法：/autopilot [状态|暂停|恢复|模式 off/triage/pr]；/做 N 批准开工；/别做 N 跳过"
+        return "用法：/autopilot [状态|暂停|恢复|模式 off/triage/pr/merge/beta]；/做 N 批准开工；/别做 N 跳过"
 
     def status(self, now: float | None = None) -> str:
         now = now or time.time()
@@ -341,8 +442,10 @@ class Autopilot:
                    if self.ap(it).get("gate") == "propose" and not self.ap(it).get("go")
                    and not self.ap(it).get("rejected") and self.ap(it).get("stage") == "triaged"
                    and it.get("status") != "ignored"]
-        prs = [f"{fb.fb_code(it['id'])}→#{self.ap(it)['pr']}" for it in items
+        prs = [f"{fb.fb_code(it['id'])}→#{self.ap(it)['pr']}" + ("（自动合并中）" if self.ap(it).get("auto_merge") else "")
+               for it in items
                if self.ap(it).get("stage") == "pr" and (self.ap(it).get("finished_at") or 0) > now - 7 * 86400]
+        merged = [f"{fb.fb_code(it['id'])}→#{self.ap(it)['pr']}" for it in items if self.ap(it).get("stage") == "merged"]
         cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
         lines = [f"自动驾驶：{MODES[self.mode()]}；今天开工 {self.started_today(now)}/{cap}",
                  "近 7 天分诊：" + ("，".join(f"{DECISIONS.get(k, k)} {v}" for k, v in by_gate.items()) or "无")]
@@ -352,6 +455,14 @@ class Autopilot:
             lines.append("等你拍板：" + "、".join(waiting))
         if prs:
             lines.append("出了 PR：" + "、".join(prs))
+        if merged:
+            lines.append("已合并、等发版：" + "、".join(merged))
+        if self.mode() == "beta":
+            last = self.meta.get("beta_last") or {}
+            when = time.strftime("%m-%d %H:%M", time.localtime(last["at"])) if last.get("at") else ""
+            zh = {"started": "发车中", "skipped": "没发", "released": "已发布", "failed": "失败"}.get(last.get("event"), "")
+            lines.append(f"自动 beta：每天 {self.b.cfg.get('autopilot_beta_time') or '（没设时间）'}"
+                         + (f"；上一班 {when} {zh} {last.get('tag') or ''}".rstrip() if last else ""))
         return "\n".join(lines)
 
     def approve(self, arg: str, go: bool = True) -> str:
@@ -373,6 +484,8 @@ class Autopilot:
             return f"{fb.fb_code(iid)} 已经在修了。"
         if ap.get("stage") == "pr":
             return f"{fb.fb_code(iid)} 已经出了 draft PR #{ap.get('pr')}，要重做先在 GitHub 上关掉它。"
+        if ap.get("stage") in ("merged", "released"):
+            return f"{fb.fb_code(iid)} 的 PR #{ap.get('pr')} 已经合并了。"
         if self.mode() == "off":
             return "自动驾驶关着，先 /autopilot 恢复。"
         note = parts[1].strip() if len(parts) > 1 else ""

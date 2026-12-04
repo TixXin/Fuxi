@@ -41,6 +41,14 @@ STALE_RUN_SEC = 3 * 3600   # 开工 3 小时没回写，当作 Mac 那边断了�
 TEXT_LIMIT = 600
 
 
+def _dur(sec: int) -> str:
+    if sec % 3600 == 0:
+        return f"{sec // 3600} 小时"
+    if sec % 60 == 0:
+        return f"{sec // 60} 分钟"
+    return f"{sec} 秒"
+
+
 def _clip(v, n: int = TEXT_LIMIT) -> str:
     s = str(v or "").strip()
     return s if len(s) <= n else s[: n - 1] + "…"
@@ -147,14 +155,15 @@ class Autopilot:
         now = now or time.time()
         mode = self.mode()
         f = self.b.feedback
+        try:
+            self.resend_pending(now)
+            self.auto_go(now)
+        except Exception as e:
+            log.warning("自动驾驶补发私聊 / 自动开工失败：%s", e)
         triage, work = [], []
         if mode != "off":
             triage = [_feedback_row(f, it, quote_limit=12) for it in f.items if self._needs_triage(it, now)]
             work = [_feedback_row(f, it, quote_limit=12) for it in f.items if self._wants_work(it, now)]
-        try:
-            self.resend_pending(now)
-        except Exception as e:
-            log.warning("自动驾驶补发私聊失败：%s", e)
         cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
         return {"mode": mode, "daily_cap": cap, "started_today": self.started_today(now),
                 "deny_paths": list(self.b.cfg.get("autopilot_deny_paths") or []),
@@ -279,8 +288,11 @@ class Autopilot:
         self._deliver(it, now)
 
     def _deliver(self, it: dict, now: float | None = None) -> None:
-        def put(box: list, sent: float | None) -> None:
-            self._set(it, outbox=box, **({"notified_at": sent} if sent else {}))
+        def put(box: list, sent: float | None, queued: bool = False) -> None:
+            if queued:   # 时段外只是进了主人提醒暂存，人还没看到：到点发出后才开始算「自动开工等待」
+                self._set(it, outbox=box, card_queued_at=sent)
+            else:
+                self._set(it, outbox=box, **({"notified_at": sent} if sent else {}))
         self._send_box(fb.fb_code(it["id"]), lambda: self.ap(it).get("outbox") or [], put, now)
 
     def notice(self, text: str, now: float | None = None) -> None:
@@ -295,7 +307,7 @@ class Autopilot:
         self._deliver_meta(now)
 
     def _deliver_meta(self, now: float | None = None) -> None:
-        def put(box: list, sent: float | None) -> None:
+        def put(box: list, sent: float | None, queued: bool = False) -> None:
             with self._lock:
                 self.meta["outbox"] = box
                 self._save_meta()
@@ -312,7 +324,7 @@ class Autopilot:
         if window and not outreach.in_window(window, now):
             for m in get():
                 self.b.notify_owner(m["text"], now)   # 时段外交给主人提醒的持久暂存，到点汇总发
-            put([], now)
+            put([], now, queued=True)
             return
         self._sending.add(key)
 
@@ -323,7 +335,7 @@ class Autopilot:
                     if not job.ok:
                         log.warning("自动驾驶私聊（%s）没发出去：%s（Mac 下次来领活时重试）", key, job.error)
                         return
-                    put([x for x in get() if x["text"] != m["text"]], time.time())
+                    put([x for x in get() if x["text"] != m["text"]], now)
             except Exception as e:
                 log.warning("自动驾驶私聊（%s）出错：%s", key, e)
             finally:
@@ -340,7 +352,7 @@ class Autopilot:
         for it in self.b.feedback.items:
             ap = self.ap(it)
             if (ap.get("stage") == "triaged" and not ap.get("notified_at") and not ap.get("outbox")
-                    and (ap.get("triaged_at") or 0) > now - 86400):
+                    and not ap.get("card_queued_at") and (ap.get("triaged_at") or 0) > now - 86400):
                 self._set(it, outbox=[{"text": self.card(it, ap), "at": now}])   # 发件箱上线前分诊、没送达的
             box = self.ap(it).get("outbox") or []
             if box and now - min(m.get("at", 0) for m in box) > 60:
@@ -352,14 +364,61 @@ class Autopilot:
             n += 1
         return n
 
+    # ---- 没回复就自动开工 ----
+    def auto_go_wait(self) -> int:
+        try:
+            return max(0, int(self.b.cfg.get("autopilot_auto_go") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def seen_at(self, it: dict, now: float) -> float:
+        """卡片真正到主人微信的时间；时段外暂存的，进入通知时段后才算送到。"""
+        from . import outreach
+        ap = self.ap(it)
+        if ap.get("notified_at"):
+            return ap["notified_at"]
+        if ap.get("card_queued_at"):
+            window = (self.b.cfg.get("owner_notify_hours") or "").strip()
+            if not window or outreach.in_window(window, now):
+                self._set(it, notified_at=now)
+                return now
+        return 0
+
+    def auto_go(self, now: float | None = None) -> list[int]:
+        """「先问你」（和只分诊模式下的「直接修」）卡片送到后等够「自动开工等待」秒没回复，按分诊推荐方案开工。"""
+        now = now or time.time()
+        wait = self.auto_go_wait()
+        if not wait or self.mode() == "off":
+            return []
+        started = []
+        for it in self.b.feedback.items:
+            ap = self.ap(it)
+            if (ap.get("stage") != "triaged" or ap.get("go") or ap.get("rejected")
+                    or ap.get("gate") not in ("auto_fix", "propose")
+                    or it.get("status") not in ("new", "known", "reopened")):
+                continue
+            if ap.get("gate") == "auto_fix" and self.mode() in FIXING:
+                continue   # 本来就会自动修
+            seen = self.seen_at(it, now)
+            if not seen or now - seen < wait:
+                continue
+            self._set(it, go=True, auto_go=True, stage="approved",
+                      note=ap.get("note") or "主人没回复，按分诊推荐的方案做；要取舍的地方选最稳妥、改动最小的，并在提交说明里写清选了什么")
+            self._notify(it, f"🤖 {fb.fb_code(it['id'])} 等了 {_dur(wait)}没回复，按推荐方案开工了：{it.get('title', '')}\n"
+                             f"不想做回 /别做 {it['id']}（正在跑的这一轮会做完，不会自动合并）", now)
+            started.append(it["id"])
+        return started
+
     # ---- 文案 ----
     def card(self, it: dict, ap: dict) -> str:
         t = ap.get("triage") or {}
         code = fb.fb_code(it["id"])
         gate = ap.get("gate") or "propose"
         head = f"🤖 {code} 分诊：{DECISIONS.get(gate, gate)}"
+        wait = self.auto_go_wait()
+        later = f"，{_dur(wait)}没回复就按推荐方案自动开工" if wait else ""
         if gate == "auto_fix" and self.mode() not in FIXING:
-            head += "（当前模式只分诊，回 /做 {0} 才开工）".format(it["id"])
+            head += f"（当前模式只分诊，回 /做 {it['id']} 开工{later}）"
         bits = [KINDS.get(t.get("kind", ""), t.get("kind", "")), f"风险{LEVELS.get(t.get('risk', ''), '?')}",
                 f"改动{SIZES.get(t.get('effort', ''), '?')}", f"把握 {int(round(t.get('confidence', 0) * 100))}%"]
         if t.get("product_call"):
@@ -382,7 +441,7 @@ class Autopilot:
         if t.get("reply_draft") and gate in ("reply", "needs_info"):
             lines.append(f"群回复草稿：{t['reply_draft']}")
         if gate == "propose":
-            lines.append(f"回 /做 {it['id']} 开工（可带补充说明），/别做 {it['id']} 跳过")
+            lines.append(f"回 /做 {it['id']} 开工（可带补充说明），/别做 {it['id']} 跳过" + later)
         elif gate == "auto_fix" and self.mode() in FIXING:
             tail = "，CI 过了自动合并" if self.mode() in ("merge", "beta") else ""
             lines.append(f"已排队自动修，出了 PR 告诉你{tail}；不想修回 /别做 {it['id']}")

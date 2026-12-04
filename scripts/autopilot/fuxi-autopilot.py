@@ -211,6 +211,19 @@ def git(*args: str, cwd: str = PUSH_CLONE, logf: str | None = None, timeout: flo
     return run(["git", *args], cwd=cwd, logf=logf, timeout=timeout)
 
 
+def ensure_keychain(logf: str | None = None) -> None:
+    """测试里 Playwright 会以隔离用户开 Chrome；它没有登录钥匙串时 macOS 会在你屏幕上弹「找不到钥匙串」。
+    sudo -u 下解不开钥匙串（会话不对），所以每次修复前删掉重建：刚建好的是解锁的，设成不自动锁。里面没有值钱的东西。"""
+    k = f"{AUTO_HOME}/Library/Keychains/login.keychain-db"
+    as_auto(["security", "delete-keychain", k], timeout=30, logf=logf)
+    for args in (["create-keychain", "-p", "fuxiauto-test", k], ["set-keychain-settings", k],
+                 ["default-keychain", "-d", "user", "-s", k], ["list-keychains", "-d", "user", "-s", k]):
+        rc, out = as_auto(["security", *args], timeout=30, logf=logf)
+        if rc != 0:
+            log(f"给 {AUTO_USER} 建钥匙串失败（{args[0]}）：{out.strip()[-120:]}；测试时可能弹钥匙串对话框，点取消即可")
+            return
+
+
 def on_ac_power() -> bool:
     rc, out = run(["pmset", "-g", "batt"], timeout=10)
     return rc != 0 or "AC Power" in out
@@ -703,6 +716,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
         with open(os.path.join(inbox, "triage.json"), "w", encoding="utf-8") as f:
             json.dump(t, f, ensure_ascii=False, indent=1)
         os.chmod(os.path.join(inbox, "triage.json"), 0o644)
+        ensure_keychain(logf)
         log(f"issue #{issue}，准备工作区 {branch}")
         wt = auto_checkout(f"fb-{n}", branch, logf)
         log("装依赖（pnpm install）")

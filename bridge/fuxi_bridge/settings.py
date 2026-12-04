@@ -98,6 +98,9 @@ ITEMS: list[Item] = [
           "beta": "自动合并并自动发 beta"}),
     Item("autopilot_beta_time", "自动beta时间", "text", "21:00",
          "自动驾驶模式为「自动合并并自动发 beta」时，每天几点检查要不要发 beta（只在有自动驾驶合并的修复、且 main 上没有别的待发改动时发）；空 = 不发"),
+    Item("autopilot_auto_go", "自动开工等待", "int", 60,
+         "自动驾驶发给你的「先问你」卡片（和只分诊模式下的「直接修」）送到后，多少秒没回复就按分诊推荐的方案自动开工；"
+         "这类出了 PR 也不自动合并。夜里暂存的卡片从早上发出时算起；0 = 关闭，一直等你回", min=0, max=86400),
     Item("autopilot_daily_cap", "自动修复上限", "int", 3, "自动驾驶每天最多开工修几条（含你 /做 批准的）", min=0, max=20),
     Item("autopilot_deny_paths", "自动修复禁区", "list",
          [".github/", "scripts/release/", "src-tauri/capabilities/", "src-tauri/tauri.conf.json", "package.json",

@@ -95,7 +95,7 @@ class RecordTest(unittest.TestCase):
         b = FakeBridge([item()])
         b.autopilot.record(51, {"event": "triage", "triage": {**TRIAGE, "decision": "auto_fix"}, "gate": "auto_fix"},
                            now=NOW)
-        self.assertIn("回 /做 51 才开工", b.sent[-1])
+        self.assertIn("回 /做 51 开工，1 分钟没回复就按推荐方案自动开工", b.sent[-1])
         self.assertEqual(b.autopilot.queue(NOW)["work"], [])
         b.cfg.set("autopilot_mode", "pr")
         self.assertEqual([r["id"] for r in b.autopilot.queue(NOW)["work"]], [51])
@@ -127,6 +127,7 @@ class RecordTest(unittest.TestCase):
 class OutboxTest(unittest.TestCase):
     def test_failed_send_is_kept_and_retried_when_mac_polls(self):
         b = FakeBridge([item()])
+        b.cfg.set("autopilot_auto_go", 0)
         b.send_ok = False
         b.autopilot.record(51, {"event": "triage", "triage": TRIAGE, "gate": "propose"}, now=NOW)
         self.assertEqual(b.sent, [])
@@ -145,6 +146,7 @@ class OutboxTest(unittest.TestCase):
     def test_card_triaged_before_outbox_existed_is_resent_once(self):
         it = item(autopilot={"stage": "triaged", "gate": "propose", "triage": TRIAGE, "triaged_at": NOW - 600})
         b = FakeBridge([it])
+        b.cfg.set("autopilot_auto_go", 0)
         b.autopilot.queue(NOW)
         self.assertEqual(b.sent, [])
         b.autopilot.queue(NOW + 120)
@@ -242,6 +244,65 @@ class BetaTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             b.cfg.set("autopilot_beta_time", "晚上九点")
         b.cfg.set("autopilot_beta_time", "22:30")
+
+
+class AutoGoTest(unittest.TestCase):
+    def triaged(self, b, gate="propose", now=NOW):
+        b.autopilot.record(51, {"event": "triage", "triage": TRIAGE, "gate": gate}, now=now)
+
+    def test_unanswered_card_starts_after_a_minute(self):
+        b = FakeBridge([item()])
+        self.triaged(b)
+        self.assertIn("1 分钟没回复就按推荐方案自动开工", b.sent[-1])
+        self.assertEqual(b.autopilot.queue(NOW + 30)["work"], [], "还没到 1 分钟")
+        q = b.autopilot.queue(NOW + 61)
+        self.assertEqual([r["id"] for r in q["work"]], [51])
+        ap = b.feedback.get(51)["autopilot"]
+        self.assertTrue(ap["auto_go"])
+        self.assertIn("按分诊推荐的方案做", ap["note"])
+        self.assertIn("等了 1 分钟没回复，按推荐方案开工了", b.sent[-1])
+        b.autopilot.queue(NOW + 120)
+        self.assertEqual(sum("开工了" in t for t in b.sent), 1, "只通知一次")
+
+    def test_reply_wins(self):
+        b = FakeBridge([item()])
+        self.triaged(b)
+        b.autopilot.approve("51", go=False)
+        self.assertEqual(b.autopilot.queue(NOW + 120)["work"], [])
+        b2 = FakeBridge([item()])
+        self.triaged(b2)
+        b2.autopilot.approve("51 用系统色", go=True)
+        b2.autopilot.queue(NOW + 120)
+        self.assertEqual(b2.feedback.get(51)["autopilot"]["note"], "用系统色")
+        self.assertFalse(b2.feedback.get(51)["autopilot"].get("auto_go"))
+
+    def test_not_for_reply_or_needs_info_and_off_when_zero(self):
+        b = FakeBridge([item()])
+        self.triaged(b, gate="reply")
+        self.assertEqual(b.autopilot.queue(NOW + 600)["work"], [])
+        b2 = FakeBridge([item()])
+        b2.cfg.set("autopilot_auto_go", 0)
+        self.triaged(b2)
+        self.assertNotIn("自动开工", b2.sent[-1])
+        self.assertEqual(b2.autopilot.queue(NOW + 600)["work"], [])
+
+    def test_triage_mode_auto_fix_also_starts(self):
+        b = FakeBridge([item()])
+        self.triaged(b, gate="auto_fix")
+        self.assertIn("1 分钟没回复就按推荐方案自动开工", b.sent[-1])
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 90)["work"]], [51])
+
+    def test_night_card_counts_from_when_it_goes_out(self):
+        b = FakeBridge([item()])
+        b.cfg.set("owner_notify_hours", "09:00-10:00")
+        self.triaged(b)                                     # 12:00，时段外：进暂存
+        ap = b.feedback.get(51)["autopilot"]
+        self.assertTrue(ap["card_queued_at"])
+        self.assertFalse(ap.get("notified_at"))
+        self.assertEqual(b.autopilot.queue(NOW + 3600)["work"], [], "人还没看到")
+        morning = NOW + 21 * 3600 + 5 * 60                  # 第二天 09:05
+        self.assertEqual(b.autopilot.queue(morning)["work"], [], "刚发出去，开始计时")
+        self.assertEqual([r["id"] for r in b.autopilot.queue(morning + 61)["work"]], [51])
 
 
 class CommandTest(unittest.TestCase):

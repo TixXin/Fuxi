@@ -75,6 +75,12 @@ if [ ! -x "/Users/${AUTO}/.cargo/bin/cargo" ]; then
   echo "装了 rustup"
 fi
 as_auto sh -c 'printf "%s\n" "export PATH=\"\$HOME/.local/bin:\$HOME/.cargo/bin:/opt/homebrew/bin:\$PATH\"" > "$HOME/.zprofile"'
+K="/Users/${AUTO}/Library/Keychains/login.keychain-db"
+as_auto security delete-keychain "${K}" 2>/dev/null || true
+as_auto security create-keychain -p fuxiauto-test "${K}"
+as_auto security set-keychain-settings "${K}"
+as_auto security default-keychain -d user -s "${K}"
+as_auto security list-keychains -d user -s "${K}"
 as_auto git config --global user.name "Fuxi Autopilot"
 as_auto git config --global user.email "autopilot@fuxi.invalid"
 

@@ -188,7 +188,7 @@ class MergeTest(unittest.TestCase):
         b.cfg.set("autopilot_mode", "beta")
         self.pr_item(b)
         q = b.autopilot.queue(NOW + 60)
-        self.assertEqual(q["watch"], [{"id": 51, "pr": 1440, "auto_merge": True, "ci_failed": False}])
+        self.assertEqual(q["watch"], [{"id": 51, "pr": 1440, "auto_merge": True, "ci_failed": False, "merge_go": False}])
         b.autopilot.record(51, {"event": "merged", "sha": "abc123"}, now=NOW + 600)
         it = b.feedback.get(51)
         self.assertEqual(it["status"], "fixed")
@@ -303,6 +303,58 @@ class AutoGoTest(unittest.TestCase):
         morning = NOW + 21 * 3600 + 5 * 60                  # 第二天 09:05
         self.assertEqual(b.autopilot.queue(morning)["work"], [], "刚发出去，开始计时")
         self.assertEqual([r["id"] for r in b.autopilot.queue(morning + 61)["work"]], [51])
+
+
+class SilenceMergeTest(unittest.TestCase):
+    def pr(self, b, auto=False, now=NOW):
+        b.autopilot.record(51, {"event": "start", "branch": "autopilot/fb-51"}, now=now)
+        b.autopilot.record(51, {"event": "pr", "pr": 1454, "url": "https://x/1454", "auto_merge": auto,
+                                "why_manual": "" if auto else "这条是你批准的方案，要你看过再合"}, now=now)
+
+    def watch(self, b, now):
+        return b.autopilot.queue(now)["watch"][0]
+
+    def test_unanswered_pr_notice_turns_on_auto_merge(self):
+        b = FakeBridge([item()])
+        self.pr(b)
+        self.assertIn("1 分钟没回复就开自动合并（CI 全过才合）；不想合回 /别合 51", b.sent[-1])
+        self.assertFalse(self.watch(b, NOW + 30)["merge_go"])
+        self.assertTrue(self.watch(b, NOW + 61)["merge_go"])
+        b.autopilot.record(51, {"event": "auto_merge_on"}, now=NOW + 90)
+        w = self.watch(b, NOW + 120)
+        self.assertTrue(w["auto_merge"])
+        self.assertFalse(w["merge_go"])
+        self.assertIn("开了自动合并", b.sent[-1])
+
+    def test_hold_and_reject_stop_it(self):
+        b = FakeBridge([item()])
+        self.pr(b)
+        self.assertIn("不自动合并", b.autopilot.hold_merge("51"))
+        self.assertFalse(self.watch(b, NOW + 120)["merge_go"])
+        b2 = FakeBridge([item()])
+        self.pr(b2)
+        b2.autopilot.approve("51", go=False)
+        self.assertFalse(self.watch(b2, NOW + 120)["merge_go"])
+        self.assertIn("现在没有等合并的 PR", FakeBridge([item()]).autopilot.hold_merge("51"))
+        self.assertIn("/别合", control.COMMANDS)
+
+    def test_already_auto_merging_or_disabled(self):
+        b = FakeBridge([item()])
+        self.pr(b, auto=True)
+        self.assertNotIn("/别合", b.sent[-1])
+        self.assertFalse(self.watch(b, NOW + 120)["merge_go"])
+        b2 = FakeBridge([item()])
+        b2.cfg.set("autopilot_merge_wait", 0)
+        self.pr(b2)
+        self.assertFalse(self.watch(b2, NOW + 600)["merge_go"])
+
+    def test_failure_reported_and_not_retried(self):
+        b = FakeBridge([item()])
+        self.pr(b)
+        self.watch(b, NOW + 61)
+        b.autopilot.record(51, {"event": "auto_merge_failed", "error": "仓库没开自动合并"}, now=NOW + 70)
+        self.assertIn("没开成自动合并：仓库没开自动合并", b.sent[-1])
+        self.assertFalse(self.watch(b, NOW + 300)["merge_go"])
 
 
 class CommandTest(unittest.TestCase):

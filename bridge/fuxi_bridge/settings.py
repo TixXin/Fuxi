@@ -101,6 +101,9 @@ ITEMS: list[Item] = [
     Item("autopilot_auto_go", "自动开工等待", "int", 60,
          "自动驾驶发给你的「先问你」卡片（和只分诊模式下的「直接修」）送到后，多少秒没回复就按分诊推荐的方案自动开工；"
          "这类出了 PR 也不自动合并。夜里暂存的卡片从早上发出时算起；0 = 关闭，一直等你回", min=0, max=86400),
+    Item("autopilot_merge_wait", "自动合并等待", "int", 60,
+         "自动驾驶的 PR 要你回「合并」时，通知送到后多少秒没回复就开 GitHub 自动合并（CI 全过才合，不绕过检查）；"
+         "回 /别合 编号 可拦下；0 = 关闭，一直等你回", min=0, max=86400),
     Item("autopilot_daily_cap", "自动修复上限", "int", 3, "自动驾驶每天最多开工修几条（含你 /做 批准的）", min=0, max=20),
     Item("autopilot_deny_paths", "自动修复禁区", "list",
          [".github/", "scripts/release/", "src-tauri/capabilities/", "src-tauri/tauri.conf.json", "package.json",

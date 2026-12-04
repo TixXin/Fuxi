@@ -158,6 +158,7 @@ class Autopilot:
         try:
             self.resend_pending(now)
             self.auto_go(now)
+            self.silence_merge(now)
         except Exception as e:
             log.warning("自动驾驶补发私聊 / 自动开工失败：%s", e)
         triage, work = [], []
@@ -170,7 +171,8 @@ class Autopilot:
                 "repo": self.b.cfg.get("knowledge_repo") or getattr(self.b.fuyu, "repo", "") or "TixXin/Fuyu",
                 "triage": triage[:5], "work": work[:3], "beta_due": self.beta_due(now),
                 "watch": [{"id": it["id"], "pr": self.ap(it)["pr"], "auto_merge": bool(self.ap(it).get("auto_merge")),
-                           "ci_failed": bool(self.ap(it).get("ci_failed_at"))}
+                           "ci_failed": bool(self.ap(it).get("ci_failed_at")),
+                           "merge_go": bool(self.ap(it).get("merge_go"))}
                           for it in f.items if self.ap(it).get("stage") == "pr" and self.ap(it).get("pr")
                           and (self.ap(it).get("finished_at") or 0) > now - WATCH_DAYS * 86400],
                 "merged": [{"id": it["id"], "pr": self.ap(it).get("pr"), "sha": self.ap(it).get("merge_sha", ""),
@@ -247,9 +249,19 @@ class Autopilot:
                 pr = int(body.get("pr") or 0)
                 ap = self._set(it, stage="pr", pr=pr, pr_url=_clip(body.get("url"), 200), finished_at=now,
                                review=_clip(body.get("review"), 300), tests=_clip(body.get("tests"), 300),
-                               auto_merge=bool(body.get("auto_merge")), why_manual=_clip(body.get("why_manual"), 200))
+                               auto_merge=bool(body.get("auto_merge")), why_manual=_clip(body.get("why_manual"), 200),
+                               silence_merge=not body.get("auto_merge") and self.merge_wait() > 0,
+                               merge_go=False, merge_hold=False)
                 self.b.feedback.set_fields(it, agent_pr=pr, claimed_note=f"自动驾驶出了 draft PR #{pr}")
                 self._notify(it, self._pr_text(it, ap), now)
+            elif ev == "auto_merge_on":
+                ap = self._set(it, auto_merge=True, merge_go=False, auto_merge_at=now)
+                self._notify(it, f"🤖 {fb.fb_code(iid)} 的 PR #{ap.get('pr')} 等了 {_dur(self.merge_wait())}没回复，"
+                                 f"开了自动合并：CI 全过就合，合上了告诉你。", now)
+            elif ev == "auto_merge_failed":
+                ap = self._set(it, merge_go=False, merge_hold=True, auto_merge_error=_clip(body.get("error"), 300))
+                self._notify(it, f"🤖 {fb.fb_code(iid)} 的 PR #{ap.get('pr')} 没开成自动合并：{ap['auto_merge_error']}\n"
+                                 f"{ap.get('pr_url', '')}\n要合就回「合并」。", now)
             elif ev == "stuck":
                 ap = self._set(it, stage="stuck", finished_at=now, stuck=_clip(body.get("reason"), 400))
                 self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
@@ -271,7 +283,7 @@ class Autopilot:
             elif ev == "released":
                 ap = self._set(it, stage="released", released_at=now, released_in=_clip(body.get("tag"), 40))
             else:
-                raise ValueError("event 只能是 triage / start / issue / pr / stuck / merged / closed / ci_failed / released")
+                raise ValueError("event 只能是 triage / start / issue / pr / auto_merge_on / auto_merge_failed / stuck / merged / closed / ci_failed / released")
         if hasattr(self.b, "events"):
             self.b.events.publish("feedback", {"id": iid})
         return ap
@@ -364,6 +376,48 @@ class Autopilot:
             n += 1
         return n
 
+    # ---- PR 通知没回复就自动合并 ----
+    def merge_wait(self) -> int:
+        try:
+            return max(0, int(self.b.cfg.get("autopilot_merge_wait") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def silence_merge(self, now: float | None = None) -> list[int]:
+        """要你回「合并」的 PR 通知送到后等够「自动合并等待」秒没回复：叫 Mac 开 GitHub 自动合并（CI 全过才合）。"""
+        now = now or time.time()
+        wait = self.merge_wait()
+        if not wait or self.mode() == "off":
+            return []
+        due = []
+        for it in self.b.feedback.items:
+            ap = self.ap(it)
+            if (ap.get("stage") != "pr" or not ap.get("silence_merge") or ap.get("auto_merge") or ap.get("merge_go")
+                    or ap.get("merge_hold") or ap.get("rejected") or ap.get("outbox")):
+                continue
+            seen = self.seen_at(it, now)
+            if not seen or seen < (ap.get("finished_at") or 0) or now - seen < wait:
+                continue
+            self._set(it, merge_go=True)
+            due.append(it["id"])
+        return due
+
+    def hold_merge(self, arg: str) -> str:
+        parts = arg.strip().split()
+        iid = fb.parse_fb_id(parts[0]) if parts else None
+        if iid is None:
+            return "用法：/别合 51（或 FB-51）"
+        it = self.b.feedback.get(iid)
+        if not it:
+            return f"没有 {fb.fb_code(iid)}"
+        ap = self.ap(it)
+        if ap.get("stage") != "pr":
+            return f"{fb.fb_code(iid)} 现在没有等合并的 PR。"
+        self._set(it, merge_hold=True, merge_go=False)
+        if ap.get("auto_merge"):
+            return f"{fb.fb_code(iid)} 的 PR #{ap.get('pr')} 已经开了自动合并，要停就在 GitHub 上关掉自动合并。"
+        return f"好，{fb.fb_code(iid)} 的 PR #{ap.get('pr')} 不自动合并，等你回「合并」。"
+
     # ---- 没回复就自动开工 ----
     def auto_go_wait(self) -> int:
         try:
@@ -447,8 +501,7 @@ class Autopilot:
             lines.append(f"已排队自动修，出了 PR 告诉你{tail}；不想修回 /别做 {it['id']}")
         return "\n".join(lines)
 
-    @staticmethod
-    def _pr_text(it: dict, ap: dict) -> str:
+    def _pr_text(self, it: dict, ap: dict) -> str:
         lines = [f"🤖 {fb.fb_code(it['id'])} 出了 draft PR #{ap.get('pr')}：{it.get('title', '')}"]
         if ap.get("tests"):
             lines.append(f"自测：{ap['tests']}")
@@ -460,6 +513,8 @@ class Autopilot:
             lines.append("已开自动合并：CI 全过就合，合上了告诉你；不想合就在 GitHub 上关掉自动合并或关 PR。")
         else:
             lines.append("看过没问题回「合并」。" + (f"（没开自动合并：{ap['why_manual']}）" if ap.get("why_manual") else ""))
+            if ap.get("silence_merge"):
+                lines.append(f"{_dur(self.merge_wait())}没回复就开自动合并（CI 全过才合）；不想合回 /别合 {it['id']}")
         return "\n".join(lines)
 
     # ---- 主人指令 ----
@@ -535,7 +590,7 @@ class Autopilot:
             return f"没有 {fb.fb_code(iid)}"
         ap = self.ap(it)
         if not go:
-            self._set(it, go=False, rejected=True)
+            self._set(it, go=False, rejected=True, merge_hold=True, merge_go=False)
             return f"{fb.fb_code(iid)} 不自动处理了。" + ("（正在跑的这一轮会做完）" if ap.get("stage") == "running" else "")
         if it.get("status") == "ignored":
             return f"{fb.fb_code(iid)} 已忽略，先 fuxi-fb unignore {iid}。"

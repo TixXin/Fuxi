@@ -685,6 +685,13 @@ def watch_prs(q: dict) -> None:
         elif d.get("state") == "CLOSED":
             post_event(w["id"], "closed")
             log(f"FB-{w['id']} 的 PR #{w['pr']} 被关了")
+        elif w.get("merge_go") and not w.get("auto_merge"):
+            log(f"FB-{w['id']} 的 PR #{w['pr']} 通知后没等到回复，开自动合并（CI 全过才合）")
+            err = enable_auto_merge(w["pr"], os.path.join(LOGS, f"fb-{w['id']}-merge.log"))
+            if err:
+                post_event(w["id"], "auto_merge_failed", error=err)
+            else:
+                post_event(w["id"], "auto_merge_on")
         elif not w.get("ci_failed"):
             bad = [c.get("name") or c.get("context") or "?" for c in d.get("statusCheckRollup") or []
                    if (c.get("conclusion") or c.get("state") or "").upper() in BAD_CHECKS]

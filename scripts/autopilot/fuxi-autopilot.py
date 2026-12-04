@@ -315,8 +315,8 @@ def repo_context(repo: str, n: int, logf: str) -> str:
     return "\n".join(parts)
 
 
-def auto_checkout(name: str, branch: str | None, logf: str) -> str:
-    """在隔离用户的克隆里准备工作区：分诊用 detached，修复用新分支。"""
+def auto_checkout(name: str, branch: str | None, logf: str, from_remote: bool = False) -> str:
+    """在隔离用户的克隆里准备工作区：分诊用 detached，修复用新分支；from_remote 时接着 GitHub 上这个分支继续（修 CI）。"""
     wt = os.path.join(AUTO_WT, name)
     if not os.path.isdir(os.path.join(AUTO_CLONE, ".git")):
         rc, out = as_auto(["git", "clone", "--filter=blob:none", f"https://github.com/{REPO}.git", AUTO_CLONE],
@@ -326,10 +326,17 @@ def auto_checkout(name: str, branch: str | None, logf: str) -> str:
     rc, out = as_auto(["git", "fetch", "-q", "origin", "main"], cwd=AUTO_CLONE, timeout=600, logf=logf)
     if rc != 0:
         raise RuntimeError(f"fetch 失败：{out[-300:]}")
+    base = "origin/main"
+    if branch and from_remote:
+        rc, out = as_auto(["git", "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                          cwd=AUTO_CLONE, timeout=600, logf=logf)
+        if rc != 0:
+            raise RuntimeError(f"拉 PR 分支失败：{out[-300:]}")
+        base = f"origin/{branch}"
     as_auto(["git", "worktree", "remove", "--force", wt], cwd=AUTO_CLONE, logf=logf)
     as_auto(["git", "worktree", "prune"], cwd=AUTO_CLONE, logf=logf)
     if branch:
-        args = ["git", "worktree", "add", "-q", "-B", branch, wt, "origin/main"]
+        args = ["git", "worktree", "add", "-q", "-B", branch, wt, base]
     else:
         args = ["git", "worktree", "add", "-q", "--detach", wt, "origin/main"]
     rc, out = as_auto(args, cwd=AUTO_CLONE, logf=logf)
@@ -545,7 +552,13 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
                        gate="propose", model=TRIAGE_MODEL)
         return None
     g, why = gate(t, q.get("deny_paths") or [])
-    post_event(n, "triage", triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL)
+    decided = None
+    if g == "propose" and q.get("mode") != "off":
+        decided = decide("start", {"feedback": {"title": it.get("title"), "detail": it.get("detail"),
+                                                "quotes": [strip_names(x) for x in it.get("quotes") or []][-6:],
+                                                "count": it.get("count")},
+                                   "triage": t, "rules_held_back": why}, logf)
+    post_event(n, "triage", triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL, decided=decided or {})
     log(f"FB-{n} 分诊：{t.get('decision')} → {g} {why}")
     zh = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要群友补信息", "reply": "回复就行", "ignore": "不用处理"}
     log(f"结论：{zh.get(g, g)}" + (f"（规则拦下：{'；'.join(why)}）" if why else "") + f"。{t.get('reason', '')[:200]}")
@@ -611,18 +624,17 @@ def diff_facts(branch: str) -> tuple[list[str], int, str]:
     return [x for x in names.splitlines() if x.strip()], sum(nums), msgs + "\n\n" + diff
 
 
-def review(it: dict, t: dict, tests: str, diff: str, logf: str) -> dict:
+def claude_json(prompt: str, body: str, schema_file: str, logf: str, timeout: int = 900) -> dict | None:
+    """Claude 无工具、不连 MCP，只读标准输入里的文字给结构化结论：审查和决策都用它，最坏只是结论错，做不了事。"""
     d = os.path.join(WORK, "review")
     os.makedirs(d, exist_ok=True)
-    with open(os.path.join(SRC_DIR, "review.schema.json"), encoding="utf-8") as f:
+    with open(os.path.join(SRC_DIR, schema_file), encoding="utf-8") as f:
         schema = f.read()
-    body = (f"# 反馈与分诊\n{json.dumps({'title': it.get('title'), 'detail': it.get('detail'), 'triage': t}, ensure_ascii=False)}"
-            f"\n\n# 自测\n{tests[-1500:]}\n\n# 提交说明与 diff\n{diff[:150000]}")
-    args = ["claude", "-p", render("review.md", repo=REPO), "--tools", "", "--strict-mcp-config",
-            "--disable-slash-commands", "--no-session-persistence", "--output-format", "json", "--json-schema", schema]
+    args = ["claude", "-p", prompt, "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
+            "--no-session-persistence", "--output-format", "json", "--json-schema", schema]
     if REVIEW_MODEL:
         args += ["--model", REVIEW_MODEL]
-    rc, out = run(args, cwd=d, stdin=body, timeout=900, logf=logf)
+    rc, out = run(args, cwd=d, stdin=body, timeout=timeout, logf=logf)
     start = out.find("{")
     try:
         res = json.loads(out[start:]) if start >= 0 else {}
@@ -635,25 +647,48 @@ def review(it: dict, t: dict, tests: str, diff: str, logf: str) -> dict:
             v = json.loads(m.group(0)) if m else None
         except ValueError:
             v = None
-    if not isinstance(v, dict) or v.get("verdict") not in ("approve", "request_changes", "reject"):
-        raise Stuck(f"交叉审查没给出结论（rc={rc}）")
+    return v if isinstance(v, dict) else None
+
+
+def review(it: dict, t: dict, tests: str, diff: str, logf: str) -> dict:
+    body = (f"# 反馈与分诊\n{json.dumps({'title': it.get('title'), 'detail': it.get('detail'), 'triage': t}, ensure_ascii=False)}"
+            f"\n\n# 自测\n{tests[-1500:]}\n\n# 提交说明与 diff\n{diff[:150000]}")
+    v = claude_json(render("review.md", repo=REPO), body, "review.schema.json", logf)
+    if not v or v.get("verdict") not in ("approve", "request_changes", "reject"):
+        raise Stuck("交叉审查没给出结论")
     return v
 
 
-def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, rv: dict) -> list[str]:
-    """自动合并要全部满足；返回不满足的理由（空 = 可以开自动合并）。"""
-    why = []
+ALLOWED = {"start": ("go", "skip", "hold"), "merge": ("merge", "hold"), "ci": ("rerun", "fix", "give_up")}
+
+
+def decide(kind: str, material: dict, logf: str) -> dict | None:
+    """决策 agent（替主人拍板）：start 要不要开工、merge 要不要合、ci 重跑还是改代码。失败返回 None，退回原来的规则。"""
+    log(f"决策 agent 判断：{kind}")
+    v = claude_json(render("decide.md", repo=REPO, kind=kind), json.dumps(material, ensure_ascii=False)[:120000],
+                    "decide.schema.json", logf, timeout=600)
+    if not v or v.get("verdict") not in ALLOWED[kind]:
+        log(f"决策 agent 没给出有效结论（{kind}），按原规则走")
+        return None
+    log(f"决策：{v['verdict']}。{v.get('reason', '')}" + (f" 方案：{v['choice']}" if v.get("choice") else ""))
+    return v
+
+
+def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, rv: dict) -> tuple[list[str], list[str]]:
+    """自动合并的条件。返回 (硬条件不满足的理由, 软条件不满足的理由)：硬的谁也不能越过；
+    软的（不是规则放行的、改动偏大、要真机确认）交给决策 agent 拍板。"""
+    hard, soft = [], []
     if q.get("mode") not in ("merge", "beta"):
-        why.append("当前模式不自动合并")
-    if (it.get("autopilot") or {}).get("gate") != "auto_fix":
-        why.append("这条是你批准的方案，要你看过再合")
-    if lines > AUTO_MERGE_LINES or len(files) > AUTO_MERGE_FILES:
-        why.append(f"改动 {len(files)} 个文件 {lines} 行，超过自动合并上限")
-    if re.search(r"^Manual check:", text, re.M):
-        why.append("提交里写了要真机确认")
+        hard.append("当前模式不自动合并")
     if rv.get("suspicious") or rv.get("verdict") != "approve":
-        why.append("交叉审查没有干净通过")
-    return why
+        hard.append("交叉审查没有干净通过")
+    if (it.get("autopilot") or {}).get("gate") != "auto_fix":
+        soft.append("不是规则直接放行的那类")
+    if lines > AUTO_MERGE_LINES or len(files) > AUTO_MERGE_FILES:
+        soft.append(f"改动 {len(files)} 个文件 {lines} 行，超过自动合并上限")
+    if re.search(r"^Manual check:", text, re.M):
+        soft.append("提交里写了要真机确认")
+    return hard, soft
 
 
 def enable_auto_merge(pr: int, logf: str) -> str:
@@ -693,11 +728,132 @@ def watch_prs(q: dict) -> None:
             else:
                 post_event(w["id"], "auto_merge_on")
         elif not w.get("ci_failed"):
-            bad = [c.get("name") or c.get("context") or "?" for c in d.get("statusCheckRollup") or []
+            checks = d.get("statusCheckRollup") or []
+            pending = [c for c in checks if (c.get("status") or "COMPLETED").upper() != "COMPLETED"
+                       or (c.get("state") or "").upper() == "PENDING"]
+            bad = [c.get("name") or c.get("context") or "?" for c in checks
                    if (c.get("conclusion") or c.get("state") or "").upper() in BAD_CHECKS]
-            if bad:
+            if bad and not pending:   # 全跑完再报：重跑要整个 run 结束，决策 agent 也要看到全部失败
                 post_event(w["id"], "ci_failed", checks="、".join(bad[:5]))
                 log(f"FB-{w['id']} 的 PR #{w['pr']} CI 没过：{bad}")
+
+
+def failed_jobs(pr: int) -> list[dict]:
+    rc, out = run(["gh", "pr", "view", str(pr), "-R", REPO, "--json", "statusCheckRollup"], timeout=60)
+    if rc != 0:
+        return []
+    jobs = []
+    for c in (json.loads(out or "{}").get("statusCheckRollup") or []):
+        if (c.get("conclusion") or c.get("state") or "").upper() not in BAD_CHECKS:
+            continue
+        url = c.get("detailsUrl") or c.get("targetUrl") or ""
+        run_id = re.search(r"/runs/(\d+)", url)
+        job_id = re.search(r"/job/(\d+)", url)
+        jobs.append({"name": c.get("name") or c.get("context") or "?", "run": run_id.group(1) if run_id else "",
+                     "job": job_id.group(1) if job_id else ""})
+    return jobs
+
+
+def job_log(job: str, lines: int = 120) -> str:
+    if not job:
+        return "（没有日志地址）"
+    rc, out = run(["gh", "api", f"repos/{REPO}/actions/jobs/{job}/logs"], timeout=120)
+    if rc != 0:
+        return f"（取日志失败：{out.strip()[-150:]}）"
+    text = [re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ", "", x) for x in out.splitlines()]
+    text = [x for x in text if x.strip() and not x.startswith(("##[group]", "##[endgroup]"))]
+    return "\n".join(text[-lines:])
+
+
+def ci_fix(it: dict, q: dict, st: dict) -> None:
+    with_live(f"浮汐自动驾驶 · 修 CI FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-ci", it["id"], _ci_fix, it, q, st)
+
+
+def _ci_fix(it: dict, q: dict, st: dict) -> None:
+    n = it["id"]
+    ap = it.get("autopilot") or {}
+    pr, branch = ap.get("pr"), f"autopilot/fb-{n}"
+    logf = os.path.join(LOGS, f"fb-{n}-ci-{time.strftime('%m%d%H%M')}.log")
+    jobs = failed_jobs(pr)
+    post_event(n, "ci_fix_start")
+    if not jobs:
+        post_event(n, "ci_rerun", reason="现在没有失败的检查了（可能已经有人重跑过）")
+        return
+    logs = {j["name"]: job_log(j["job"]) for j in jobs[:4]}
+    log(f"PR #{pr} 没过的检查：{'、'.join(logs)}")
+    t = ap.get("triage") or {}
+    d = decide("ci", {"pr": pr, "round": int(ap.get("ci_rounds") or 0) + 1, "max_rounds": 2,
+                      "feedback": it.get("title"), "triage_summary": t.get("summary"), "planned_files": t.get("files"),
+                      "failed_checks": logs}, logf)
+    verdict = (d or {}).get("verdict") or ("rerun" if not ap.get("ci_rounds") else "give_up")
+    reason = (d or {}).get("reason") or "决策 agent 没给结论，按默认处理"
+    try:
+        if verdict == "rerun":
+            runs = sorted({j["run"] for j in jobs if j["run"]})
+            errs = []
+            for r in runs:
+                rc, out = run(["gh", "run", "rerun", r, "-R", REPO, "--failed"], timeout=120, logf=logf)
+                if rc != 0:
+                    errs.append(out.strip()[-150:])
+            if errs:
+                raise Stuck("重跑失败：" + "；".join(errs))
+            post_event(n, "ci_rerun", reason=f"重跑 {'、'.join(logs)}：{reason}")
+        elif verdict == "fix":
+            repair_ci(it, q, t, branch, logs, d, logf)
+            post_event(n, "ci_fix_pushed", reason=reason)
+        else:
+            post_event(n, "ci_gave_up", reason=reason)
+    except Stuck as e:
+        log(f"FB-{n} 修 CI 没成：{e}")
+        post_event(n, "ci_gave_up", reason=str(e))
+    except Exception as e:
+        log(f"FB-{n} 修 CI 出错：{e}")
+        post_event(n, "ci_gave_up", reason=f"自动驾驶出错：{str(e)[:300]}")
+
+
+def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | None, logf: str) -> None:
+    n = it["id"]
+    issue = (it.get("autopilot") or {}).get("issue") or it.get("issue") or 0
+    ensure_keychain(logf)
+    inbox = prepare_inbox(it, q["repo"], logf)
+    with open(os.path.join(inbox, "triage.json"), "w", encoding="utf-8") as f:
+        json.dump(t, f, ensure_ascii=False, indent=1)
+    os.chmod(os.path.join(inbox, "triage.json"), 0o644)
+    log(f"接着 GitHub 上的 {branch} 修")
+    wt = auto_checkout(f"fb-{n}", branch, logf, from_remote=True)
+    rc, out = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800, logf=logf,
+                      on_line=live_line)
+    if rc != 0:
+        raise Stuck(f"pnpm install 失败：{out[-200:]}")
+    _, before = as_auto(["git", "rev-parse", "HEAD"], cwd=wt)
+    extra = ("## 这次是修 PR 的 CI：已有的修改都在当前分支上，只修 CI 报的问题\n\n"
+             + (f"决策 agent 的判断：{d.get('reason')}\n\n" if d else "")
+             + "".join(f"### {name}\n```\n{text[-3000:]}\n```\n" for name, text in logs.items())
+             + "\n提交信息写 `fix(ci): ...`，正文说明修了什么；**不要**再写 Release note 行（第一个提交已经写过）。"
+             + "这台机器是 macOS，Windows 专属的失败没法在本地复现，就按日志推断改。")
+    log(f"agy 按 CI 日志修（{IMPL_MODEL}）")
+    implement_round(it, q, t, wt, inbox, issue, extra, logf)
+    rc, new = as_auto(["git", "rev-list", "--count", f"{before.strip()}..HEAD"], cwd=wt, logf=logf)
+    if rc != 0 or not new.strip().isdigit() or int(new.strip()) == 0:
+        raise Stuck(notes_of(wt) or "agent 没有提交新的修改")
+    log("跑测试：pnpm test:changed --since origin/main")
+    tests_ok, tests = run_tests(wt, logf)
+    if not tests_ok:
+        raise Stuck("修完 CI 后本地 pnpm test:changed 没过")
+    fetch_bundle(n, wt, branch, logf)
+    files, lines, diff = diff_facts(branch)
+    bad = hits_deny(files, q.get("deny_paths") or [])
+    if bad:
+        raise Stuck("改到了禁区：" + "、".join(bad[:5]))
+    log(f"交叉审查：Claude 读 diff（{len(files)} 个文件，{lines} 行）")
+    rv = review(it, t, tests, diff, logf)
+    log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
+    if rv.get("suspicious") or rv["verdict"] != "approve":
+        raise Stuck(f"修 CI 后交叉审查没通过：{rv.get('summary')}")
+    rc, out = git("push", "-q", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
+    if rc != 0:
+        raise Stuck(f"推送失败（分支可能被别人改过）：{out[-200:]}")
+    log(f"已推到 {branch}，CI 会重跑")
 
 
 def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list[str], lines: int) -> str:
@@ -798,7 +954,15 @@ def _work(it: dict, q: dict, st: dict) -> None:
             raise Stuck(f"开 PR 失败：{out[-200:]}")
         pr = int(m.group(1))
         url = out.strip().splitlines()[-1]
-        why = merge_blockers(q, it, files, lines, diff, rv)
+        hard, soft = merge_blockers(q, it, files, lines, diff, rv)
+        why = hard + soft
+        dm = None
+        if not hard and soft:
+            dm = decide("merge", {"feedback": {"title": it.get("title"), "detail": it.get("detail")}, "triage": t,
+                                  "review": rv, "tests": "通过" if tests_ok else "未通过", "files": files,
+                                  "lines": lines, "why_not_automatic": soft, "commits_and_diff": diff[:60000]}, logf)
+            if dm and dm["verdict"] == "merge":
+                why = []
         if not why:
             log("满足自动合并条件：转正式并开 GitHub 自动合并（CI 全过才合）")
             err = enable_auto_merge(pr, logf)
@@ -807,7 +971,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
         if why:
             log("不自动合并：" + "；".join(why))
         post_event(n, "pr", pr=pr, url=url, review=f"{rv['verdict']}，{rv.get('summary')}",
-                   tests="通过" if tests_ok else "未通过", auto_merge=not why, why_manual="；".join(why))
+                   tests="通过" if tests_ok else "未通过", auto_merge=not why, why_manual="；".join(why),
+                   decided_merge=(dm or {}).get("verdict", ""), decided_reason=(dm or {}).get("reason", ""))
         log(f"FB-{n} → PR #{m.group(1)}")
     except Stuck as e:
         log(f"FB-{n} 没修成：{e}")
@@ -848,6 +1013,10 @@ def tick(st: dict) -> None:
         return
     if q["triage"]:
         triage(q["triage"][0], q, st)
+        return
+    ci = [x for x in q["work"] if (x.get("autopilot") or {}).get("stage") == "pr"]
+    if ci:   # 修 CI 不占每天的开工名额
+        ci_fix(ci[0], q, st)
         return
     if q["started_today"] >= q["daily_cap"]:
         return

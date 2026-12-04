@@ -357,6 +357,75 @@ class SilenceMergeTest(unittest.TestCase):
         self.assertFalse(self.watch(b, NOW + 300)["merge_go"])
 
 
+class DeciderTest(unittest.TestCase):
+    def triaged(self, b, verdict, choice=""):
+        b.autopilot.record(51, {"event": "triage", "triage": TRIAGE, "gate": "propose",
+                                "decided": {"verdict": verdict, "reason": "小改动，跟主题走", "choice": choice}}, now=NOW)
+
+    def test_go_starts_now_with_the_chosen_option(self):
+        b = FakeBridge([item()])
+        self.triaged(b, "go", "只改岛屿右键菜单，托盘卡片不动")
+        self.assertIn("🧠 决策 agent：开工。小改动，跟主题走", b.sent[-1])
+        self.assertIn("选的方案：只改岛屿右键菜单", b.sent[-1])
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 1)["work"]], [51])
+        self.assertEqual(b.feedback.get(51)["autopilot"]["note"], "只改岛屿右键菜单，托盘卡片不动")
+
+    def test_skip_and_hold(self):
+        b = FakeBridge([item()])
+        self.triaged(b, "skip")
+        self.assertIn("不做了", b.sent[-1])
+        self.assertEqual(b.autopilot.queue(NOW + 600)["work"], [])
+        b2 = FakeBridge([item()])
+        self.triaged(b2, "hold")
+        self.assertIn("这条要你定", b2.sent[-1])
+        self.assertNotIn("自动开工", b2.sent[-1])
+        self.assertEqual(b2.autopilot.queue(NOW + 600)["work"], [], "hold 不走 1 分钟自动开工")
+        b2.autopilot.approve("51")
+        self.assertEqual([r["id"] for r in b2.autopilot.queue(NOW + 601)["work"]], [51])
+
+    def test_merge_hold_blocks_silence_merge(self):
+        b = FakeBridge([item()])
+        b.autopilot.record(51, {"event": "pr", "pr": 1454, "auto_merge": False, "decided_merge": "hold",
+                                "decided_reason": "改动超出反馈范围"}, now=NOW)
+        self.assertIn("🧠 决策 agent：要你定。改动超出反馈范围", b.sent[-1])
+        self.assertNotIn("/别合", b.sent[-1])
+        self.assertFalse(b.autopilot.queue(NOW + 300)["watch"][0]["merge_go"])
+
+
+class CiRepairTest(unittest.TestCase):
+    def pr(self, b):
+        b.autopilot.record(51, {"event": "pr", "pr": 1454, "auto_merge": True}, now=NOW)
+
+    def test_failure_queues_a_repair_and_rounds_are_capped(self):
+        b = FakeBridge([item()])
+        self.pr(b)
+        b.autopilot.record(51, {"event": "ci_failed", "checks": "regression (2/3)"}, now=NOW + 60)
+        self.assertIn("Mac 自动处理第 1 轮", b.sent[-1])
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 70)["work"]], [51])
+        b.autopilot.record(51, {"event": "ci_fix_start"}, now=NOW + 80)
+        self.assertEqual(b.autopilot.queue(NOW + 90)["work"], [], "在修就不再派")
+        b.autopilot.record(51, {"event": "ci_rerun", "reason": "浏览器没启动，和改动无关"}, now=NOW + 100)
+        self.assertIn("CI 第 1 轮：重跑了失败的任务", b.sent[-1])
+        self.assertFalse(b.autopilot.queue(NOW + 110)["watch"][0]["ci_failed"], "清掉后才能再报")
+        b.autopilot.record(51, {"event": "ci_failed", "checks": "frontend"}, now=NOW + 200)
+        b.autopilot.record(51, {"event": "ci_fix_start"}, now=NOW + 210)
+        b.autopilot.record(51, {"event": "ci_fix_pushed", "reason": "快照跟着改"}, now=NOW + 220)
+        self.assertIn("CI 第 2 轮：改了代码推到同一个 PR", b.sent[-1])
+        b.autopilot.record(51, {"event": "ci_failed", "checks": "frontend"}, now=NOW + 300)
+        self.assertIn("已经自动处理 2 轮还没过", b.sent[-1])
+        self.assertEqual(b.autopilot.queue(NOW + 310)["work"], [])
+
+    def test_gave_up_and_stale_fix_is_picked_again(self):
+        b = FakeBridge([item()])
+        self.pr(b)
+        b.autopilot.record(51, {"event": "ci_failed", "checks": "rust"}, now=NOW)
+        b.autopilot.record(51, {"event": "ci_fix_start"}, now=NOW + 10)
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 4 * 3600)["work"]], [51], "修到一半断了")
+        b.autopilot.record(51, {"event": "ci_gave_up", "reason": "方案本身不对"}, now=NOW + 4 * 3600)
+        self.assertIn("CI 不自动修了：方案本身不对", b.sent[-1])
+        self.assertEqual(b.autopilot.queue(NOW + 5 * 3600)["work"], [])
+
+
 class CommandTest(unittest.TestCase):
     def test_approve_and_reject(self):
         b = FakeBridge([item()])

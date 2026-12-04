@@ -11,6 +11,9 @@
   fuxi-autopilot.py run          前台循环（launchd 调用）
   fuxi-autopilot.py once         只跑一轮
   fuxi-autopilot.py triage N     立刻分诊 FB-N（不看模式，结果照常私聊主人）
+  fuxi-autopilot.py dryfix N     演练修复 FB-N：装依赖、agy 改代码、测试、审查都真跑，但不开 issue / 推送 / 开 PR
+  fuxi-autopilot.py beta [--force]   演练 beta 车次：判断要不要发、改版本号、写说明、提交，不推送（--force 不管有没有修复都走一遍）
+  fuxi-autopilot.py beta --now   现在就按规则发一班 beta（不等时间，真发）
   fuxi-autopilot.py install      装成 launchd 常驻任务 com.fuxi.autopilot（先跑 setup-user.sh）
   fuxi-autopilot.py uninstall    卸载
   fuxi-autopilot.py status       自检：隧道、隔离用户、agy 登录与额度
@@ -60,6 +63,8 @@ REVIEW_MODEL = os.environ.get("AUTOPILOT_REVIEW_MODEL", "")
 POLL_SEC = 120
 MIN_GEMINI_PCT = 20
 MAX_DIFF_LINES = 600
+AUTO_MERGE_LINES = 300
+AUTO_MERGE_FILES = 8
 TRIAGE_TIMEOUT = 20 * 60
 IMPL_TIMEOUT = 45 * 60
 TEST_TIMEOUT = 40 * 60
@@ -132,7 +137,13 @@ def api(method: str, path: str, body: dict | None = None, timeout: float = 60, r
     return res
 
 
+DRY = False   # dryfix：整条修复流程照跑，但不开 issue、不推送、不开 PR、不回写 bridge
+
+
 def post_event(n: int, event: str, **kw) -> None:
+    if DRY:
+        log(f"（演练）跳过回写 {event}")
+        return
     api("POST", f"/feedback/{n}/autopilot", {"event": event, **kw})
 
 
@@ -441,11 +452,28 @@ def gate(t: dict, deny: list[str]) -> tuple[str, list[str]]:
 
 
 # ---------- 分诊 ----------
-def with_live(title: str, slug: str, fn, *args):
-    """一个任务一个实时窗口；嵌套调用（修复前先补分诊）共用外层窗口。"""
+def item_lock(n):
+    """同一条反馈同时只许一个任务（守护进程、手动 triage、dryfix）；拿不到返回 None。
+    2026-12-04 演练和主人 /做 批准的正式修复撞在同一个工作区上。"""
+    os.makedirs(WORK, exist_ok=True)
+    fh = open(os.path.join(WORK, f"fb-{n}.lock"), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def with_live(title: str, slug: str, key, fn, *args):
+    """一个任务一个实时窗口；嵌套调用（修复前先补分诊）共用外层窗口。key 是锁名（反馈编号或 "beta"）。"""
     global CUR_LIVE
     if CUR_LIVE is not None:
         return fn(*args)
+    lock = item_lock(key)
+    if lock is None:
+        log(f"{key} 已有别的任务在跑，这次跳过")
+        return None
     CUR_LIVE = Live(title, slug)
     end = "任务结束"
     try:
@@ -456,11 +484,12 @@ def with_live(title: str, slug: str, fn, *args):
     finally:
         live, CUR_LIVE = CUR_LIVE, None
         live.close(end)
+        lock.close()
 
 
 def triage(it: dict, q: dict, st: dict) -> dict | None:
     return with_live(f"浮汐自动驾驶 · 分诊 FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-triage",
-                     _triage, it, q, st)
+                     it["id"], _triage, it, q, st)
 
 
 def _triage(it: dict, q: dict, st: dict) -> dict | None:
@@ -585,6 +614,59 @@ def review(it: dict, t: dict, tests: str, diff: str, logf: str) -> dict:
     return v
 
 
+def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, rv: dict) -> list[str]:
+    """自动合并要全部满足；返回不满足的理由（空 = 可以开自动合并）。"""
+    why = []
+    if q.get("mode") not in ("merge", "beta"):
+        why.append("当前模式不自动合并")
+    if (it.get("autopilot") or {}).get("gate") != "auto_fix":
+        why.append("这条是你批准的方案，要你看过再合")
+    if lines > AUTO_MERGE_LINES or len(files) > AUTO_MERGE_FILES:
+        why.append(f"改动 {len(files)} 个文件 {lines} 行，超过自动合并上限")
+    if re.search(r"^Manual check:", text, re.M):
+        why.append("提交里写了要真机确认")
+    if rv.get("suspicious") or rv.get("verdict") != "approve":
+        why.append("交叉审查没有干净通过")
+    return why
+
+
+def enable_auto_merge(pr: int, logf: str) -> str:
+    """转正式并开 GitHub 自动合并（CI 全过才合，不用 --admin）；返回失败原因，成功返回空。"""
+    rc, out = run(["gh", "pr", "ready", str(pr), "-R", REPO], timeout=120, logf=logf)
+    if rc != 0:
+        return f"转正式失败：{out.strip()[-150:]}"
+    rc, out = run(["gh", "pr", "merge", str(pr), "-R", REPO, "--auto", "--squash"], timeout=120, logf=logf)
+    return "" if rc == 0 else f"开自动合并失败：{out.strip()[-150:]}"
+
+
+BAD_CHECKS = ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE")
+
+
+def watch_prs(q: dict) -> None:
+    """跟进自动驾驶开的 PR：合上了、被关了、CI 没过各回写一次。"""
+    for w in q.get("watch") or []:
+        rc, out = run(["gh", "pr", "view", str(w["pr"]), "-R", REPO, "--json", "state,mergeCommit,statusCheckRollup"],
+                      timeout=60)
+        if rc != 0:
+            continue
+        try:
+            d = json.loads(out)
+        except ValueError:
+            continue
+        if d.get("state") == "MERGED":
+            post_event(w["id"], "merged", sha=(d.get("mergeCommit") or {}).get("oid", ""))
+            log(f"FB-{w['id']} 的 PR #{w['pr']} 已合并")
+        elif d.get("state") == "CLOSED":
+            post_event(w["id"], "closed")
+            log(f"FB-{w['id']} 的 PR #{w['pr']} 被关了")
+        elif not w.get("ci_failed"):
+            bad = [c.get("name") or c.get("context") or "?" for c in d.get("statusCheckRollup") or []
+                   if (c.get("conclusion") or c.get("state") or "").upper() in BAD_CHECKS]
+            if bad:
+                post_event(w["id"], "ci_failed", checks="、".join(bad[:5]))
+                log(f"FB-{w['id']} 的 PR #{w['pr']} CI 没过：{bad}")
+
+
 def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list[str], lines: int) -> str:
     plan = "\n".join(f"- {p}" for p in t.get("plan") or [])
     probs = "\n".join(f"- {p}" for p in rv.get("problems") or []) or "- 无"
@@ -598,7 +680,7 @@ def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list
 
 
 def work(it: dict, q: dict, st: dict) -> None:
-    with_live(f"浮汐自动驾驶 · 修复 FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-fix", _work, it, q, st)
+    with_live(f"浮汐自动驾驶 · 修复 FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-fix", it["id"], _work, it, q, st)
 
 
 def _work(it: dict, q: dict, st: dict) -> None:
@@ -613,8 +695,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
     log(f"FB-{n} 开工 → {branch}")
     post_event(n, "start", branch=branch)
     try:
-        issue = it.get("issue") or api("POST", f"/feedback/{n}/issue", {}).get("issue")
-        if not issue:
+        issue = it.get("issue") or (0 if DRY else api("POST", f"/feedback/{n}/issue", {}).get("issue"))
+        if not issue and not DRY:
             raise Stuck("开 issue 失败")
         post_event(n, "issue", issue=issue)
         inbox = prepare_inbox(it, q["repo"], logf)
@@ -660,6 +742,9 @@ def _work(it: dict, q: dict, st: dict) -> None:
             break
         if rv.get("verdict") != "approve":
             raise Stuck(f"两轮后审查仍要求修改：{rv.get('summary')}")
+        if DRY:
+            log(f"（演练）到此为止：分支 {branch} 在 {PUSH_CLONE}，{len(files)} 个文件 {lines} 行，没推送、没开 PR")
+            return
         log("推分支、开 draft PR")
         rc, out = git("push", "-q", "-f", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
         if rc != 0:
@@ -677,8 +762,18 @@ def _work(it: dict, q: dict, st: dict) -> None:
         m = re.search(r"/pull/(\d+)", out)
         if rc != 0 or not m:
             raise Stuck(f"开 PR 失败：{out[-200:]}")
-        post_event(n, "pr", pr=int(m.group(1)), url=out.strip().splitlines()[-1],
-                   review=f"{rv['verdict']}，{rv.get('summary')}", tests="通过" if tests_ok else "未通过")
+        pr = int(m.group(1))
+        url = out.strip().splitlines()[-1]
+        why = merge_blockers(q, it, files, lines, diff, rv)
+        if not why:
+            log("满足自动合并条件：转正式并开 GitHub 自动合并（CI 全过才合）")
+            err = enable_auto_merge(pr, logf)
+            if err:
+                why = [err]
+        if why:
+            log("不自动合并：" + "；".join(why))
+        post_event(n, "pr", pr=pr, url=url, review=f"{rv['verdict']}，{rv.get('summary')}",
+                   tests="通过" if tests_ok else "未通过", auto_merge=not why, why_manual="；".join(why))
         log(f"FB-{n} → PR #{m.group(1)}")
     except Stuck as e:
         log(f"FB-{n} 没修成：{e}")
@@ -686,6 +781,13 @@ def _work(it: dict, q: dict, st: dict) -> None:
     except Exception as e:
         log(f"FB-{n} 出错：{e}")
         post_event(n, "stuck", reason=f"自动驾驶出错：{str(e)[:300]}")
+
+
+# ---------- beta 车次 ----------
+def beta(q: dict, dry: bool = False, force: bool = False) -> None:
+    import beta_train
+    title = "浮汐自动驾驶 · " + ("演练 beta 车次" if dry else "自动 beta 车次")
+    with_live(title, "beta", "beta", beta_train.run_train, sys.modules[__name__], q, dry, force)
 
 
 # ---------- 循环 ----------
@@ -696,6 +798,11 @@ def tick(st: dict) -> None:
     global REPO
     q = api("GET", "/autopilot")
     REPO = q.get("repo") or REPO
+    if q.get("watch"):
+        watch_prs(q)
+    if q.get("beta_due"):
+        beta(q)
+        return
     if q["mode"] == "off" or not (q["triage"] or q["work"]):
         return
     pct = gemini_pct()
@@ -812,6 +919,19 @@ if __name__ == "__main__":
         main_loop(once=True)
     elif cmd == "triage" and len(sys.argv) > 2:
         triage_now(int(re.sub(r"\D", "", sys.argv[2])))
+    elif cmd == "dryfix" and len(sys.argv) > 2:
+        DRY = True
+        n = int(re.sub(r"\D", "", sys.argv[2]))
+        q = api("GET", "/autopilot")
+        REPO = q.get("repo") or REPO
+        work(api("GET", f"/feedback/{n}")["item"], q, load_state())
+    elif cmd == "beta":
+        q = api("GET", "/autopilot")
+        REPO = q.get("repo") or REPO
+        if "--now" in sys.argv:
+            beta(q)
+        else:
+            beta(q, dry=True, force="--force" in sys.argv)
     elif cmd == "install":
         install()
     elif cmd == "uninstall":

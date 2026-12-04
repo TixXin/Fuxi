@@ -108,18 +108,30 @@ Rust 构建重：只在接电源时跑（`pmset -g batt`），同一时间只跑
 
 ### ⑥ 合并闸门
 
-自动 squash 合并要同时满足：② 的全部条件、CI 全绿、⑤ `approve`、diff ≤ 300 行 / ≤ 8 个文件、没有 `Manual check:`。
-其余走现有私聊「合并」流程。合并统一用 `FUXI_GITHUB_QR_TOKEN` 那一套「GitHub 说能合才合」，不用管理员绕过 CI。
+已实现（模式 `merge` / `beta`）。开 PR 后满足以下全部条件，守护进程 `gh pr ready` 再 `gh pr merge --auto --squash`
+（GitHub 等必需检查全过才合，不用 `--admin`）：模式是 merge/beta、闸门结论是 `auto_fix`（你 `/做` 批准的「先问你」不自动合，
+那类涉及取舍，要你看过）、⑤ `approve` 且不可疑、diff ≤ 300 行 / ≤ 8 个文件、提交里没有 `Manual check:`。
+其余照旧私聊「合并」。守护进程每轮跟进开着的自动驾驶 PR：合上了 → 条目记为已处理、私聊；被关了 → 退回、私聊；
+CI 没过 → 私聊一次。
 
 ### ⑦ beta 车次
 
 - 不是一个修复发一个 beta。每天一班（默认 21:00，settings 可调），自上个 tag 以来有已合并的 autopilot PR 才发。
 - **主人定：完全自动**，到点就发，只事后私聊通知。这改了 `fuyu-release` skill「说明写好后必须先停下问用户」的规则，
   做 D 阶段时要同步改那个 skill，只对自动驾驶的 beta 车次放开，人工发版仍要先问。
-- 执行：确定性脚本在 `../Fuyu-release` 走 `release:version → 说明（拼 Release note 行）→ release:share → release:open → mq:wait → release`，
-  只发 beta 通道，**永远不发正式版**。发版锁：已有 `pnpm release` 在跑、或有人工开的发版 PR 时跳过本班。
-  `release:open` 前要按 skill 关掉其他 PR 的自动合并，发完恢复。
-- 失败（CI、冒烟测试）停在草稿，私聊主人，不重试。
+- 已实现：`scripts/autopilot/beta_train.py`，模式 `beta` 时 bridge 在 `autopilot_beta_time` 后把 `beta_due` 置真，一天一次。
+- **只发自动驾驶的修复**：上个 tag 以来 main 上的提交必须全是自动驾驶 squash 合并的（bridge 记的 merge sha）、只改文档的或发版提交；
+  有你自己没发的改动就不发，私聊列出这些提交（你发版时会一起带上）。没有新修复就安静跳过。
+- **说明只取 Release note 行**，任何一行含链接、图片、HTML 或超过 240 字都不发：说明会进所有 beta 用户的更新提示，
+  而这些行是模型写的。
+- 执行目录是 `~/.fuxi-autopilot/release`（推送用克隆的 detached worktree；launchd 读不了 `~/Desktop`，也不和你的 `../Fuyu-release` 抢）。
+  顺序：`release:version` → 去掉草稿标记和提交列表 → `release:share --no-open` → `test:regression version-history --update-snapshots`
+  → 只许版本号 / 说明 / 索引 / 快照进提交 → `chore(release): <版本>` → 暂停其他 PR 的自动合并 → `release:open` → 等合并（90 分钟上限）
+  → 恢复自动合并 → `pnpm release`（日志要有 `Published`）。用 `zsh -c` 跑，带上 `~/.zshenv` 里的 `FUYU_BOT_INBOX` / `FUYU_FUXI`。
+- 只发 beta，**永远不发正式版**。已有发版 PR 开着或本机有 `pnpm release` 在跑就跳过本班。失败私聊主人，不重试。
+- 演练：`fuxi-autopilot.py beta [--force]` 走到本地提交为止，不推送；`beta --now` 不等时间按规则真发一班。
+- 2026-12-04 演练到本地提交：生成的提交和人工发版一样（四处版本号、说明、version-history 快照）。push 之后的半段（开 PR、`pnpm release`）
+  第一次真发时才会跑到。
 
 ### ⑧ 回群与观察
 
@@ -143,17 +155,14 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 
 ## 五、配置（`/state/settings.json`，不加 env）
 
-| 键 | 默认 | 说明 |
-|---|---|---|
-已上线（A+B）：
+已上线：
 
 | 键（遥控里的名字） | 默认 | 说明 |
 |---|---|---|
-| `autopilot_mode`（自动驾驶） | `triage` | `off` 关 / `triage` 只分诊、私聊报告 / `pr` 闸门放行的直接修并出 draft PR |
+| `autopilot_mode`（自动驾驶） | `triage` | `off` 关 / `triage` 只分诊、私聊报告 / `pr` 闸门放行的直接修并出 draft PR / `merge` 再开自动合并 / `beta` 再每天自动发 beta |
+| `autopilot_beta_time`（自动beta时间） | `21:00` | beta 模式下每天几点检查要不要发（桥接时区） |
 | `autopilot_daily_cap`（自动修复上限） | 3 | 每天最多开工几条（含 `/做` 批准的） |
 | `autopilot_deny_paths`（自动修复禁区） | `.github/`、`scripts/release/`、capabilities、`tauri.conf.json`、依赖清单、`updater`、`plugin_kernel/` | 分诊涉及或 diff 碰到就不自动修 |
-
-C/D 阶段再加：`merge`、`beta` 两档模式，`autopilot_beta_time`（默认 21:00）。
 
 模型不进 settings（Mac 端部署项）：环境变量 `AUTOPILOT_TRIAGE_MODEL`（默认 `gemini-4-neon-high`）、
 `AUTOPILOT_IMPL_MODEL`（默认 `gemini-4-carbon-high`）、`AUTOPILOT_REVIEW_MODEL`（空 = claude 默认模型）。
@@ -170,10 +179,10 @@ C/D 阶段再加：`merge`、`beta` 两档模式，`autopilot_beta_time`（默�
 
 | 阶段 | 做什么 | 上线条件 |
 |---|---|---|
-| A 影子分诊 | ①②，只私聊报告「我会怎么做」，不动代码 | 无 |
-| B 自动出 PR | ③④⑤，只出 draft PR，合并仍靠私聊「合并」 | A 跑 1–2 周，主人认同率 ≥ 80% |
-| C 自动合并 | ⑥ | B 的 PR 主人基本不改就合 |
-| D 自动 beta | ⑦⑧ | C 稳定，且主人同意改「发版前必须先问」的规则 |
+| A 影子分诊 | ①②，只私聊报告「我会怎么做」，不动代码 | ✅ 已上线（模式 triage） |
+| B 自动出 PR | ③④⑤，只出 draft PR，合并仍靠私聊「合并」 | ✅ 已实现（模式 pr）；2026-12-04 FB-51 经 `/做` 跑第一条 |
+| C 自动合并 | ⑥ | ✅ 已实现（模式 merge），没开；建议 B 出的 PR 你基本不改就合了再开 |
+| D 自动 beta | ⑦（⑧ 回群还没做） | ✅ 已实现（模式 beta），没开；主人已同意完全自动 |
 
 ## 八、文件
 

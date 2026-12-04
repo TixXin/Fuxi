@@ -938,6 +938,10 @@ class Feedback:
                  self._agent_line(it)]
         if it["quotes"]:
             lines.append("原话：\n" + "\n".join("  " + q for q in it["quotes"][-5:]))
+        tri = (it.get("autopilot") or {}).get("triage") or {}
+        if tri:
+            lines.append(f"自动驾驶分诊：{it['autopilot'].get('gate', '')}；{tri.get('root_cause') or tri.get('reason') or ''}")
+            lines += [f"  {i}. {p}" for i, p in enumerate(tri.get("plan") or [], 1)]
         return "\n".join(x for x in lines if x)
 
     def _agent_line(self, it: dict) -> str:

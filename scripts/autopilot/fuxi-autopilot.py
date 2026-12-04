@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""浮汐反馈自动驾驶（Mac 守护进程）。设计见 docs/feedback-autopilot.md。
+
+  1. 轮询 bridge GET /autopilot（经 com.fuxi.agent 维持的 SSH 隧道），领要分诊 / 要修的反馈；
+  2. 分诊：在隔离用户 fuxiauto 下用 `agy --sandbox` 只读分析 → 规则闸门 → 回写 bridge，bridge 私聊主人；
+  3. 修复（模式 pr 且闸门放行，或主人 /做 N）：fuxiauto 的独立克隆里 agy 改代码并本地提交，fuxiauto 跑测试；
+     本用户只从 git bundle 取提交（不在 agent 的仓库里跑 git），查禁区和改动量，Claude 无工具交叉审查，
+     通过才推分支、开 draft PR；不合并、不发版。
+
+用法：
+  fuxi-autopilot.py run          前台循环（launchd 调用）
+  fuxi-autopilot.py once         只跑一轮
+  fuxi-autopilot.py triage N     立刻分诊 FB-N（不看模式，结果照常私聊主人）
+  fuxi-autopilot.py install      装成 launchd 常驻任务 com.fuxi.autopilot（先跑 setup-user.sh）
+  fuxi-autopilot.py uninstall    卸载
+  fuxi-autopilot.py status       自检：隧道、隔离用户、agy 登录与额度
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+HOME = os.path.expanduser("~")
+SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+WORK = os.environ.get("AUTOPILOT_HOME", os.path.join(HOME, ".fuxi-autopilot"))
+LOGS = os.path.join(WORK, "logs")
+PUSH_CLONE = os.path.join(WORK, "Fuyu")
+STATE = os.path.join(WORK, "state.json")
+AGENT_ENV = os.path.join(HOME, ".fuxi-agent", ".env")
+PLIST = os.path.join(HOME, "Library", "LaunchAgents", "com.fuxi.autopilot.plist")
+
+AUTO_USER = os.environ.get("AUTOPILOT_USER", "fuxiauto")
+AUTO_HOME = f"/Users/{AUTO_USER}"
+SHARED = os.environ.get("AUTOPILOT_SHARED", "/Users/Shared/fuxi-autopilot")
+INBOX = os.path.join(SHARED, "in")
+AUTO_WORK = os.path.join(SHARED, "work")
+AUTO_CLONE = os.path.join(AUTO_WORK, "Fuyu")
+AUTO_WT = os.path.join(AUTO_WORK, "wt")
+AUTO_OUT = os.path.join(AUTO_WORK, "out")
+AUTO_PATH = f"{AUTO_HOME}/.local/bin:{AUTO_HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+PATH = f"{HOME}/.local/bin:{HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+os.environ["PATH"] = PATH
+
+TRIAGE_MODEL = os.environ.get("AUTOPILOT_TRIAGE_MODEL", "gemini-4-neon-high")
+IMPL_MODEL = os.environ.get("AUTOPILOT_IMPL_MODEL", "gemini-4-carbon-high")
+REVIEW_MODEL = os.environ.get("AUTOPILOT_REVIEW_MODEL", "")
+POLL_SEC = 120
+MIN_GEMINI_PCT = 20
+MAX_DIFF_LINES = 600
+TRIAGE_TIMEOUT = 20 * 60
+IMPL_TIMEOUT = 45 * 60
+TEST_TIMEOUT = 40 * 60
+NAME_PREFIX = re.compile(r"^(\d{1,2}:\d{2})\s*[^：:]{1,24}[：:]")
+
+
+def log(msg: str) -> None:
+    print(f"{time.strftime('%F %T')} [autopilot] {msg}", flush=True)
+
+
+# ---------- 配置与状态 ----------
+def load_env() -> dict:
+    env = {}
+    try:
+        with open(AGENT_ENV, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    env.update({k: v for k, v in os.environ.items() if k.startswith(("FUXI_", "AUTOPILOT_"))})
+    return env
+
+
+ENV = load_env()
+BASE = (ENV.get("FUXI_REMOTE_URL") or f"http://127.0.0.1:{ENV.get('FUXI_LOCAL_PORT', '18790')}").rstrip("/")
+TOKEN = ENV.get("FUXI_API_TOKEN", "")
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st: dict) -> None:
+    os.makedirs(WORK, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE)
+
+
+# ---------- bridge API ----------
+def api(method: str, path: str, body: dict | None = None, timeout: float = 60, raw: bool = False):
+    data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method,
+                                 headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        payload = r.read()
+    if raw:
+        return payload
+    res = json.loads(payload or b"{}")
+    if not res.get("ok", True):
+        raise RuntimeError(res.get("error") or "bridge 返回失败")
+    return res
+
+
+def post_event(n: int, event: str, **kw) -> None:
+    api("POST", f"/feedback/{n}/autopilot", {"event": event, **kw})
+
+
+# ---------- 进程 ----------
+def run(args: list[str], cwd: str | None = None, timeout: float = 600, logf: str | None = None,
+        stdin: str | None = None, env: dict | None = None) -> tuple[int, str]:
+    p = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         start_new_session=True, env=env)
+    try:
+        out, _ = p.communicate(stdin.encode() if stdin is not None else None, timeout=timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGTERM)
+        try:
+            out, _ = p.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            out, _ = p.communicate()
+        rc = 124
+    text = (out or b"").decode("utf-8", "replace")
+    if logf:
+        with open(logf, "a", encoding="utf-8") as f:
+            f.write(f"\n$ {' '.join(a if len(a) < 200 else a[:200] + '…' for a in args)}  (rc={rc})\n{text}\n")
+    return rc, text
+
+
+def as_auto(args: list[str], cwd: str | None = None, **kw) -> tuple[int, str]:
+    """在隔离用户下跑：它没有本用户的密钥、ssh、gh 登录态，也读不了 /Users/<本用户>。"""
+    head = ["sudo", "-n", "-u", AUTO_USER, "-H", "env", f"PATH={AUTO_PATH}", f"HOME={AUTO_HOME}", "CI=1",
+            "LANG=en_US.UTF-8"]
+    if cwd:
+        return run(head + ["/bin/sh", "-c", 'cd "$0" && exec "$@"', cwd] + args, **kw)
+    return run(head + args, **kw)
+
+
+def git(*args: str, cwd: str = PUSH_CLONE, logf: str | None = None, timeout: float = 300) -> tuple[int, str]:
+    return run(["git", *args], cwd=cwd, logf=logf, timeout=timeout)
+
+
+def on_ac_power() -> bool:
+    rc, out = run(["pmset", "-g", "batt"], timeout=10)
+    return rc != 0 or "AC Power" in out
+
+
+def gemini_pct() -> int | None:
+    rc, out = as_auto(["agy", "usage"], timeout=60)
+    if rc != 0:
+        return None
+    pcts = [int(m) for m in re.findall(r"Gemini Models\s+\S.*?(\d+)%", out)]
+    return min(pcts) if pcts else None
+
+
+# ---------- 材料 ----------
+def strip_names(q: str) -> str:
+    return NAME_PREFIX.sub(r"\1：", q)
+
+
+def prepare_inbox(it: dict, repo: str, logf: str) -> str:
+    n = it["id"]
+    d = os.path.join(INBOX, f"fb-{n}")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(os.path.join(d, "media"), mode=0o755)
+    ap = it.get("autopilot") or {}
+    fbj = {k: it.get(k) for k in ("code", "category_zh", "title", "detail", "platform", "count", "status", "issue",
+                                   "fixed_in", "progress")}
+    fbj["quotes"] = [strip_names(q) for q in it.get("quotes") or []]
+    fbj["owner_note"] = ap.get("note") or ""
+    with open(os.path.join(d, "feedback.json"), "w", encoding="utf-8") as f:
+        json.dump(fbj, f, ensure_ascii=False, indent=1)
+    for m in it.get("media") or []:
+        name = os.path.basename(m.get("name") or "")
+        if not name:
+            continue
+        dst = os.path.join(d, "media", name)
+        try:
+            data = api("GET", f"/feedback/{n}/media/{urllib.parse.quote(name)}", timeout=180, raw=True)
+        except Exception as e:
+            log(f"FB-{n} 附件 {name} 下载失败：{e}")
+            continue
+        with open(dst, "wb") as f:
+            f.write(data)
+        if name.endswith(".mp4") and shutil.which("ffmpeg"):
+            stem = os.path.join(d, "media", name[:-4])
+            run(["ffmpeg", "-loglevel", "error", "-i", dst, "-vf", "fps=1", "-frames:v", "20", f"{stem}_f%02d.jpg"],
+                timeout=120, logf=logf)
+            os.remove(dst)
+    with open(os.path.join(d, "context.md"), "w", encoding="utf-8") as f:
+        f.write(repo_context(repo, n, logf))
+    for root, dirs, files in os.walk(d):
+        for x in dirs:
+            os.chmod(os.path.join(root, x), 0o755)
+        for x in files:
+            os.chmod(os.path.join(root, x), 0o644)
+    return d
+
+
+def repo_context(repo: str, n: int, logf: str) -> str:
+    parts = []
+    for title, args in (
+        ("最近的版本", ["release", "list", "-R", repo, "-L", "6"]),
+        ("开着的 issue", ["issue", "list", "-R", repo, "-L", "60", "--state", "open"]),
+        ("最近关掉的 issue", ["issue", "list", "-R", repo, "-L", "40", "--state", "closed"]),
+        ("开着的 PR", ["pr", "list", "-R", repo, "-L", "40", "--state", "open"]),
+        ("最近合并的 PR", ["pr", "list", "-R", repo, "-L", "40", "--state", "merged"]),
+    ):
+        rc, out = run(["gh", *args], timeout=60, logf=logf)
+        parts.append(f"## {title}\n\n{out.strip() if rc == 0 else '（没取到）'}\n")
+    try:
+        rows = api("GET", "/feedback?days=30&ignored=1")["items"]
+        lines = [f"- {r['code']} [{r.get('status')}] {r.get('title')}" + (f" issue#{r['issue']}" if r.get("issue") else "")
+                 for r in rows if r.get("id") != n]
+        parts.append("## 近 30 天其他群反馈\n\n" + "\n".join(lines[:80]) + "\n")
+    except Exception as e:
+        parts.append(f"## 近 30 天其他群反馈\n\n（没取到：{e}）\n")
+    return "\n".join(parts)
+
+
+def auto_checkout(name: str, branch: str | None, logf: str) -> str:
+    """在隔离用户的克隆里准备工作区：分诊用 detached，修复用新分支。"""
+    wt = os.path.join(AUTO_WT, name)
+    if not os.path.isdir(os.path.join(AUTO_CLONE, ".git")):
+        rc, out = as_auto(["git", "clone", "--filter=blob:none", f"https://github.com/{REPO}.git", AUTO_CLONE],
+                          timeout=1800, logf=logf)
+        if rc != 0:
+            raise RuntimeError(f"克隆失败：{out[-300:]}")
+    rc, out = as_auto(["git", "fetch", "-q", "origin", "main"], cwd=AUTO_CLONE, timeout=600, logf=logf)
+    if rc != 0:
+        raise RuntimeError(f"fetch 失败：{out[-300:]}")
+    as_auto(["git", "worktree", "remove", "--force", wt], cwd=AUTO_CLONE, logf=logf)
+    as_auto(["git", "worktree", "prune"], cwd=AUTO_CLONE, logf=logf)
+    if branch:
+        args = ["git", "worktree", "add", "-q", "-B", branch, wt, "origin/main"]
+    else:
+        args = ["git", "worktree", "add", "-q", "--detach", wt, "origin/main"]
+    rc, out = as_auto(args, cwd=AUTO_CLONE, logf=logf)
+    if rc != 0:
+        raise RuntimeError(f"建工作区失败：{out[-300:]}")
+    return wt
+
+
+def render(name: str, **kw) -> str:
+    with open(os.path.join(SRC_DIR, "prompts", name), encoding="utf-8") as f:
+        text = f.read()
+    for k, v in kw.items():
+        text = text.replace("{" + k + "}", str(v))
+    return text
+
+
+def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, timeout: int, logf: str) -> dict:
+    args = ["agy", "-p", prompt, "--model", model, "--sandbox", "--dangerously-skip-permissions",
+            "--add-dir", inbox, "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
+    if schema:
+        dst = os.path.join(inbox, os.path.basename(schema))
+        shutil.copy(schema, dst)
+        os.chmod(dst, 0o644)
+        args += ["--json-schema", dst]
+    rc, out = as_auto(args, cwd=cwd, timeout=timeout, logf=logf)
+    start = out.find("{")
+    try:
+        res = json.loads(out[start:]) if start >= 0 else {}
+    except ValueError:
+        res = {}
+    if rc != 0 or res.get("status") not in (None, "SUCCESS"):
+        raise RuntimeError(f"agy 失败（rc={rc}）：{(res.get('response') or out)[-400:]}")
+    return res
+
+
+# ---------- 闸门 ----------
+def hits_deny(paths: list[str], deny: list[str]) -> list[str]:
+    return [p for p in paths if any(p.startswith(d) or d in p for d in deny if d)]
+
+
+def gate(t: dict, deny: list[str]) -> tuple[str, list[str]]:
+    """模型说 auto_fix 不算数：任一条不满足就降成 propose，返回 (结论, 拦下的理由)。"""
+    d = t.get("decision") or "propose"
+    if d != "auto_fix":
+        return (d if d in ("propose", "needs_info", "reply", "ignore") else "propose"), []
+    why = []
+    if float(t.get("confidence") or 0) < 0.75:
+        why.append(f"把握只有 {int(float(t.get('confidence') or 0) * 100)}%")
+    if t.get("risk") != "low":
+        why.append(f"风险{t.get('risk')}")
+    if t.get("effort") not in ("S", "M"):
+        why.append("改动大")
+    if t.get("product_call"):
+        why.append("涉及设计取舍")
+    if t.get("verifiable") != "auto":
+        why.append("要真机验证")
+    if t.get("kind") not in ("bug", "ux"):
+        why.append(f"类型是{t.get('kind')}")
+    if not t.get("valid"):
+        why.append("代码里没对上")
+    if t.get("duplicate_of") or t.get("fixed_in"):
+        why.append("可能重复或已修")
+    bad = hits_deny(t.get("files") or [], deny)
+    if bad:
+        why.append("碰到禁区 " + "、".join(bad[:3]))
+    return ("propose" if why else "auto_fix"), why
+
+
+# ---------- 分诊 ----------
+def triage(it: dict, q: dict, st: dict) -> dict | None:
+    n = it["id"]
+    logf = os.path.join(LOGS, f"fb-{n}-triage-{time.strftime('%m%d%H%M')}.log")
+    log(f"FB-{n} 开始分诊：{it.get('title')}")
+    try:
+        inbox = prepare_inbox(it, q["repo"], logf)
+        wt = auto_checkout("triage", None, logf)
+        prompt = render("triage.md", repo=q["repo"], code=it.get("code") or f"FB-{n}", inbox=inbox,
+                        deny="、".join(q.get("deny_paths") or []))
+        res = agy_json(prompt, wt, inbox, TRIAGE_MODEL, os.path.join(SRC_DIR, "triage.schema.json"),
+                       TRIAGE_TIMEOUT, logf)
+        t = res.get("structured_output") or {}
+        if not t.get("decision"):
+            raise RuntimeError("agy 没给出结构化结论")
+    except Exception as e:
+        fails = st.setdefault("triage_fail", {})
+        fails[str(n)] = fails.get(str(n), 0) + 1
+        save_state(st)
+        log(f"FB-{n} 分诊失败（第 {fails[str(n)]} 次）：{e}")
+        if fails[str(n)] >= 3:
+            post_event(n, "triage", triage={"decision": "propose", "reason": f"自动分诊连续失败：{str(e)[:200]}"},
+                       gate="propose", model=TRIAGE_MODEL)
+        return None
+    g, why = gate(t, q.get("deny_paths") or [])
+    post_event(n, "triage", triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL)
+    log(f"FB-{n} 分诊：{t.get('decision')} → {g} {why}")
+    return t
+
+
+# ---------- 修复 ----------
+class Stuck(Exception):
+    pass
+
+
+def implement_round(it: dict, q: dict, t: dict, wt: str, inbox: str, issue: int, extra: str, logf: str) -> None:
+    n = it["id"]
+    note = (it.get("autopilot") or {}).get("note") or "（无）"
+    prompt = render("implement.md", repo=q["repo"], code=f"FB-{n}", issue=issue, branch=f"autopilot/fb-{n}",
+                    inbox=inbox, note=note, deny="、".join(q.get("deny_paths") or []),
+                    title_en=t.get("title_en") or "fix: ...", release_note=t.get("release_note") or "…",
+                    release_note_en=t.get("release_note_en") or "…", extra=extra)
+    try:
+        agy_json(prompt, wt, inbox, IMPL_MODEL, None, IMPL_TIMEOUT, logf)
+    except RuntimeError as e:
+        raise Stuck(str(e)) from None
+
+
+def auto_commits(wt: str, logf: str) -> int:
+    rc, out = as_auto(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=wt, logf=logf)
+    return int(out.strip() or 0) if rc == 0 and out.strip().isdigit() else 0
+
+
+def notes_of(wt: str) -> str:
+    rc, out = as_auto(["cat", os.path.join(wt, "AUTOPILOT_NOTES.md")], timeout=30)
+    return out.strip()[:600] if rc == 0 else ""
+
+
+def run_tests(wt: str, logf: str) -> tuple[bool, str]:
+    rc, out = as_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf)
+    return rc == 0, out[-3000:]
+
+
+def fetch_bundle(n: int, wt: str, branch: str, logf: str) -> None:
+    bundle = os.path.join(AUTO_OUT, f"fb-{n}.bundle")
+    rc, out = as_auto(["git", "bundle", "create", bundle, f"origin/main..{branch}"], cwd=wt, logf=logf)
+    if rc != 0:
+        raise Stuck(f"打包提交失败：{out[-200:]}")
+    if not os.path.isdir(os.path.join(PUSH_CLONE, ".git")):
+        rc, out = run(["gh", "repo", "clone", REPO, PUSH_CLONE, "--", "--filter=blob:none"], timeout=1800, logf=logf)
+        if rc != 0:
+            raise Stuck(f"克隆推送用仓库失败：{out[-200:]}")
+    git("fetch", "-q", "origin", "main", logf=logf, timeout=600)
+    rc, out = git("fetch", "-q", "--force", bundle, f"+refs/heads/{branch}:refs/heads/{branch}", logf=logf)
+    if rc != 0:
+        raise Stuck(f"取回提交失败：{out[-200:]}")
+
+
+def diff_facts(branch: str) -> tuple[list[str], int, str]:
+    _, names = git("diff", "--name-only", f"origin/main...{branch}")
+    _, stat = git("diff", "--shortstat", f"origin/main...{branch}")
+    nums = [int(x) for x in re.findall(r"(\d+) (?:insertion|deletion)", stat)]
+    _, diff = git("diff", f"origin/main...{branch}")
+    _, msgs = git("log", "--format=%B%n----", f"origin/main..{branch}")
+    return [x for x in names.splitlines() if x.strip()], sum(nums), msgs + "\n\n" + diff
+
+
+def review(it: dict, t: dict, tests: str, diff: str, logf: str) -> dict:
+    d = os.path.join(WORK, "review")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(SRC_DIR, "review.schema.json"), encoding="utf-8") as f:
+        schema = f.read()
+    body = (f"# 反馈与分诊\n{json.dumps({'title': it.get('title'), 'detail': it.get('detail'), 'triage': t}, ensure_ascii=False)}"
+            f"\n\n# 自测\n{tests[-1500:]}\n\n# 提交说明与 diff\n{diff[:150000]}")
+    args = ["claude", "-p", render("review.md", repo=REPO), "--tools", "", "--strict-mcp-config",
+            "--disable-slash-commands", "--no-session-persistence", "--output-format", "json", "--json-schema", schema]
+    if REVIEW_MODEL:
+        args += ["--model", REVIEW_MODEL]
+    rc, out = run(args, cwd=d, stdin=body, timeout=900, logf=logf)
+    start = out.find("{")
+    try:
+        res = json.loads(out[start:]) if start >= 0 else {}
+    except ValueError:
+        res = {}
+    v = res.get("structured_output")
+    if not v and isinstance(res.get("result"), str):
+        m = re.search(r"\{.*\}", res["result"], re.S)
+        try:
+            v = json.loads(m.group(0)) if m else None
+        except ValueError:
+            v = None
+    if not isinstance(v, dict) or v.get("verdict") not in ("approve", "request_changes", "reject"):
+        raise Stuck(f"交叉审查没给出结论（rc={rc}）")
+    return v
+
+
+def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list[str], lines: int) -> str:
+    plan = "\n".join(f"- {p}" for p in t.get("plan") or [])
+    probs = "\n".join(f"- {p}" for p in rv.get("problems") or []) or "- 无"
+    return (f"## 改了什么\n\n{t.get('summary') or it.get('title')}\n\n{t.get('root_cause') or ''}\n\n{plan}\n\n"
+            f"## 关联\n\nFixes #{issue}（群反馈 FB-{it['id']}）\n\n"
+            f"## 自动驾驶\n\n本 PR 由浮汐反馈自动驾驶生成：分诊 `{TRIAGE_MODEL}`，实现 `{IMPL_MODEL}`（agy 沙盒、隔离用户），"
+            f"交叉审查 Claude（无工具）。维护者审过再合并。\n\n"
+            f"- 自测 `pnpm test:changed --since origin/main`：{'通过' if tests_ok else '未通过'}\n"
+            f"- 交叉审查：{rv.get('verdict')}，{rv.get('summary')}\n- 改动：{len(files)} 个文件，{lines} 行\n\n"
+            f"审查意见：\n{probs}\n")
+
+
+def work(it: dict, q: dict, st: dict) -> None:
+    n = it["id"]
+    branch = f"autopilot/fb-{n}"
+    logf = os.path.join(LOGS, f"fb-{n}-fix-{time.strftime('%m%d%H%M')}.log")
+    t = (it.get("autopilot") or {}).get("triage") or {}
+    if not t.get("plan"):
+        t = triage(it, q, st) or {}
+        if not t:
+            return
+    log(f"FB-{n} 开工 → {branch}")
+    post_event(n, "start", branch=branch)
+    try:
+        issue = it.get("issue") or api("POST", f"/feedback/{n}/issue", {}).get("issue")
+        if not issue:
+            raise Stuck("开 issue 失败")
+        post_event(n, "issue", issue=issue)
+        inbox = prepare_inbox(it, q["repo"], logf)
+        with open(os.path.join(inbox, "triage.json"), "w", encoding="utf-8") as f:
+            json.dump(t, f, ensure_ascii=False, indent=1)
+        os.chmod(os.path.join(inbox, "triage.json"), 0o644)
+        wt = auto_checkout(f"fb-{n}", branch, logf)
+        rc, out = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800, logf=logf)
+        if rc != 0:
+            raise Stuck(f"pnpm install 失败：{out[-200:]}")
+        extra, rv, tests_ok, tests = "", {}, False, ""
+        for rnd in (1, 2):
+            implement_round(it, q, t, wt, inbox, issue, extra, logf)
+            if not auto_commits(wt, logf):
+                raise Stuck(notes_of(wt) or "agent 没有提交任何修改，也没留说明")
+            tests_ok, tests = run_tests(wt, logf)
+            if not tests_ok:
+                if rnd == 1:
+                    extra = f"## 上一轮的测试没过，先修好\n\n```\n{tests[-2500:]}\n```"
+                    continue
+                raise Stuck("两轮后 pnpm test:changed 仍未通过")
+            fetch_bundle(n, wt, branch, logf)
+            files, lines, diff = diff_facts(branch)
+            bad = hits_deny(files, q.get("deny_paths") or [])
+            if bad:
+                raise Stuck("改到了禁区：" + "、".join(bad[:5]))
+            if lines > MAX_DIFF_LINES:
+                raise Stuck(f"改动 {lines} 行，超过 {MAX_DIFF_LINES} 行上限")
+            rv = review(it, t, tests, diff, logf)
+            if rv.get("suspicious") or rv["verdict"] == "reject":
+                raise Stuck(f"交叉审查拒绝：{rv.get('summary')}")
+            if rv["verdict"] == "request_changes" and rnd == 1:
+                extra = "## 审查意见，逐条处理后再提交\n\n" + "\n".join(f"- {p}" for p in rv.get("problems") or [])
+                continue
+            break
+        if rv.get("verdict") != "approve":
+            raise Stuck(f"两轮后审查仍要求修改：{rv.get('summary')}")
+        rc, out = git("push", "-q", "-f", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
+        if rc != 0:
+            raise Stuck(f"推送失败：{out[-200:]}")
+        _, title = git("log", "--reverse", "--format=%s", f"origin/main..{branch}")
+        title = (title.splitlines() or [t.get("title_en") or f"fix: group feedback FB-{n}"])[0][:120]
+        bodyf = os.path.join(LOGS, f"fb-{n}-pr.md")
+        with open(bodyf, "w", encoding="utf-8") as f:
+            f.write(pr_body(it, t, issue, tests_ok, rv, files, lines))
+        run(["gh", "label", "create", "autopilot", "-R", REPO, "--color", "5319e7",
+             "--description", "浮汐反馈自动驾驶生成"], timeout=60)
+        rc, out = run(["gh", "pr", "create", "-R", REPO, "--draft", "--base", "main", "--head", branch,
+                       "--title", title, "--body-file", bodyf, "--label", "autopilot", "--label", "from-wechat"],
+                      timeout=120, logf=logf)
+        m = re.search(r"/pull/(\d+)", out)
+        if rc != 0 or not m:
+            raise Stuck(f"开 PR 失败：{out[-200:]}")
+        post_event(n, "pr", pr=int(m.group(1)), url=out.strip().splitlines()[-1],
+                   review=f"{rv['verdict']}，{rv.get('summary')}", tests="通过" if tests_ok else "未通过")
+        log(f"FB-{n} → PR #{m.group(1)}")
+    except Stuck as e:
+        log(f"FB-{n} 没修成：{e}")
+        post_event(n, "stuck", reason=str(e))
+    except Exception as e:
+        log(f"FB-{n} 出错：{e}")
+        post_event(n, "stuck", reason=f"自动驾驶出错：{str(e)[:300]}")
+
+
+# ---------- 循环 ----------
+REPO = "TixXin/Fuyu"
+
+
+def tick(st: dict) -> None:
+    global REPO
+    q = api("GET", "/autopilot")
+    REPO = q.get("repo") or REPO
+    if q["mode"] == "off" or not (q["triage"] or q["work"]):
+        return
+    pct = gemini_pct()
+    if pct is None:
+        log(f"{AUTO_USER} 下 agy usage 失败（没登录？跑 status 自检）")
+        return
+    if pct < MIN_GEMINI_PCT:
+        log(f"agy Gemini 额度只剩 {pct}%，暂停")
+        return
+    if q["triage"]:
+        triage(q["triage"][0], q, st)
+        return
+    if q["started_today"] >= q["daily_cap"]:
+        return
+    if not on_ac_power():
+        log("没接电源，修复先等等")
+        return
+    work(q["work"][0], q, st)
+
+
+def main_loop(once: bool = False) -> None:
+    os.makedirs(LOGS, exist_ok=True)
+    lock = open(os.path.join(WORK, "autopilot.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("已有一个 autopilot 在跑")
+        return
+    if not TOKEN:
+        log(f"{AGENT_ENV} 里没有 FUXI_API_TOKEN")
+        return
+    log(f"启动：{BASE}，隔离用户 {AUTO_USER}，分诊 {TRIAGE_MODEL}，实现 {IMPL_MODEL}")
+    while True:
+        st = load_state()
+        try:
+            tick(st)
+        except Exception as e:
+            log(f"本轮出错：{e}")
+        if once:
+            return
+        time.sleep(POLL_SEC)
+
+
+def triage_now(n: int) -> None:
+    global REPO
+    q = api("GET", "/autopilot")
+    REPO = q.get("repo") or REPO
+    it = api("GET", f"/feedback/{n}")["item"]
+    triage(it, q, load_state())
+
+
+def status() -> None:
+    print("bridge:", end=" ")
+    try:
+        q = api("GET", "/autopilot", timeout=8)
+        print(f"模式 {q['mode']}，待分诊 {len(q['triage'])}，待修 {len(q['work'])}，今天开工 {q['started_today']}/{q['daily_cap']}")
+    except Exception as e:
+        print(f"连不上 {BASE}（{e}）")
+    rc, out = run(["id", AUTO_USER], timeout=10)
+    print(f"隔离用户：{out.strip() if rc == 0 else '不存在，先 sudo scripts/autopilot/setup-user.sh'}")
+    if rc == 0:
+        if "(staff)" in out:
+            print("⚠️ 隔离用户在 staff 组里，能读到你主目录下 staff 可读的文件")
+        ok, _ = as_auto(["true"], timeout=10)
+        if ok != 0:
+            print("❌ 不能免密 sudo -u 到隔离用户（/etc/sudoers.d/fuxi-autopilot）")
+        else:
+            rc2, _ = as_auto(["ls", HOME], timeout=10)
+            print("隔离检查：" + ("✅ 读不到你的主目录" if rc2 != 0 else "❌ 隔离用户能读你的主目录！"))
+            rc2, out2 = as_auto(["agy", "usage"], timeout=60)
+            print("agy：" + (out2.strip() if rc2 == 0 else f"不可用（{out2.strip()[-200:]}）"))
+    print("launchd：" + ("运行中" if run(["launchctl", "list", "com.fuxi.autopilot"], timeout=10)[0] == 0 else "未安装"))
+
+
+def install() -> None:
+    dst = os.path.join(WORK, "bin")
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(SRC_DIR, dst)
+    os.makedirs(LOGS, exist_ok=True)
+    py = "/opt/homebrew/bin/python3" if os.path.exists("/opt/homebrew/bin/python3") else "/usr/bin/python3"
+    os.makedirs(os.path.dirname(PLIST), exist_ok=True)
+    with open(PLIST, "w", encoding="utf-8") as f:
+        f.write(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.fuxi.autopilot</string>
+  <key>ProgramArguments</key><array><string>{py}</string><string>{dst}/fuxi-autopilot.py</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>{LOGS}/autopilot.log</string>
+  <key>StandardErrorPath</key><string>{LOGS}/autopilot.log</string>
+</dict></plist>
+""")
+    uid = os.getuid()
+    run(["launchctl", "bootout", f"gui/{uid}", PLIST], timeout=30)
+    rc, out = run(["launchctl", "bootstrap", f"gui/{uid}", PLIST], timeout=30)
+    print("已安装 com.fuxi.autopilot（日志 " + os.path.join(LOGS, "autopilot.log") + "）" if rc == 0 else f"安装失败：{out}")
+    print("改了脚本或提示词要重新 install（launchd 读不了 ~/Desktop，跑的是拷到 ~/.fuxi-autopilot/bin 的副本）。")
+
+
+def uninstall() -> None:
+    run(["launchctl", "bootout", f"gui/{os.getuid()}", PLIST], timeout=30)
+    if os.path.exists(PLIST):
+        os.remove(PLIST)
+    print(f"已卸载（{WORK} 和 {SHARED} 保留）")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "run":
+        main_loop()
+    elif cmd == "once":
+        main_loop(once=True)
+    elif cmd == "triage" and len(sys.argv) > 2:
+        triage_now(int(re.sub(r"\D", "", sys.argv[2])))
+    elif cmd == "install":
+        install()
+    elif cmd == "uninstall":
+        uninstall()
+    elif cmd == "status":
+        status()
+    else:
+        print(__doc__)
+        sys.exit(2)

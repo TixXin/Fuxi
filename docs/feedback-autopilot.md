@@ -1,0 +1,203 @@
+# 反馈自动驾驶（autopilot）设计
+
+> 2026-12-04 起草；同日主人拍板：beta 完全自动（D 阶段）、agy Gemini 写 + Claude 审、单独 macOS 用户隔离、先上线 A+B。目标：群里新出一条反馈（FB-N）后，Mac 本机用 `agy` 自动审查、分析，由 agent 判断要不要处理；
+> 要处理就自动修、自动提 PR，攒够了自动发浮屿 beta。是 [feedback-loop.md](feedback-loop.md)（F1–F3）的下一步：
+> 把现在要主人手动下的 `/修 N` 换成「agent 先判断，规则兜底」。
+
+## 一、和现有链路的关系
+
+| 已有 | 复用方式 |
+|---|---|
+| bridge 每小时归类 → `/state/feedback.json`（FB-N、状态、原话、附件） | autopilot 的输入；通过已有 SSH 隧道 `127.0.0.1:18790` 读 `GET /feedback` |
+| `fuxi-fb claim/done`（`in_progress` / `fixed`） | 认领防撞车（和本地开发会话、`/修` 互斥）；结单后照常在正式版发布时回群 @ 反馈人 |
+| `issues.py` 脱敏开 issue（`from-wechat`） | 不在 Mac 上另写脱敏，调 bridge 开 issue |
+| `fix-local.sh`：独立克隆 `~/.fuxi-fix/Fuyu` + worktree + draft PR + `claude-stuck` | 修复阶段沿用它的目录、分支、标签约定 |
+| `prmerge.py`：私聊「合并」→ 预览 → CI 过了 squash | 不满足自动合并条件时退回这条路 |
+| 浮屿 `pnpm release:open` / `pnpm release`（`fuyu-release` skill） | beta 发版由确定性脚本调用，不让 LLM 跑 |
+| `com.fuxi.agent`（launchd，维持隧道） | autopilot 作为同目录下的第二个 launchd 任务，共用隧道和 `.env` |
+
+## 二、全流程
+
+```mermaid
+flowchart TD
+  A[群反馈 → bridge 归类出 FB-N<br/>status=new / reopened] --> B[Mac autopilot 轮询<br/>认领 FB-N]
+  B --> C[① 分诊 agy 只读<br/>Gemini 4 Neon High<br/>读反馈+截图+仓库+issue/PR/release]
+  C --> D{② 规则闸门<br/>代码判断，不是模型}
+  D -->|reply / dup / 已修| R[私聊主人 + 可选群回复草稿<br/>状态 answered/known]
+  D -->|needs_info| Q[私聊主人：建议群里追问的话]
+  D -->|propose| P[私聊主人方案卡片<br/>回「做 N」才进 ③]
+  D -->|auto_fix| E[③ 实现 agy 写模式<br/>沙盒 worktree，无密钥]
+  P -->|做 N| E
+  E --> F[④ 自测<br/>test:changed / check / cargo / 回归截图]
+  F -->|挂| S[claude-stuck + 说明，私聊主人]
+  F -->|过| G[⑤ 交叉审查<br/>另一模型只读审 diff]
+  G --> H[draft PR → ready<br/>Fixes #issue + Release note 行]
+  H --> I{⑥ 合并闸门}
+  I -->|低风险+CI 绿+审查通过| J[自动 squash 合并]
+  I -->|否则| K[私聊「合并」流程 prmerge]
+  J --> L[⑦ beta 车次<br/>每天一班，攒批发]
+  K --> L
+  L --> M[私聊预览 + 否决窗口]
+  M -->|没否决/确认| N[pnpm release:open → release<br/>beta 通道]
+  N --> O[⑧ 回群：对反馈人说<br/>测试版 vX 已修，可切 beta 试]
+  O --> W[观察 48h：同一 FB 被追问「还是不行」<br/>→ reopened，该领域暂停自动合并]
+```
+
+## 三、各阶段要点
+
+### ① 分诊（agy，只读）
+
+- 命令：`agy -p <固定模板> --model gemini-4-neon-high --sandbox --output-format json --json-schema <triage.schema.json> --add-dir <只读工作区>`。
+  走 Gemini 额度（周额度充足）；Claude 额度留给实现阶段。
+- 输入：反馈标题、摘要、原话（包在 `BEGIN UNTRUSTED USER QUOTES` 里）、附件（截图原图、视频抽帧 1fps）、
+  `origin/main` 的只读检出、最近 5 个 release 说明、开着的 issue/PR 列表、`docs/tasks`。
+- 输出（JSON schema 强制）：
+
+| 字段 | 说明 |
+|---|---|
+| `kind` | bug / ux / feature / question / noise |
+| `valid` | 能否在代码里对上（找到相关文件 + 原因假设） |
+| `duplicate_of` / `fixed_in` | 已有 issue/PR/FB 或已修版本 |
+| `area` | 涉及模块、文件清单、平台（Win/Mac/双端） |
+| `severity` / `reach` | 影响多大、多少人会遇到（提及次数、追问次数作参考） |
+| `effort` | S（< 50 行）/ M（< 300 行）/ L |
+| `risk` | low / medium / high + 理由 |
+| `product_call` | 是否涉及取舍（设计风格、默认值、新功能方向）——涉及就不能自动做 |
+| `verifiable` | 能否被自动测试 / 回归截图验证；需要真机（Windows、托盘、多屏）就写 `manual` |
+| `decision` | `auto_fix` / `propose` / `needs_info` / `reply` / `ignore` |
+| `confidence` | 0–1 |
+| `plan` | 修改步骤、验收标准、要跑的测试、`Release note` 中英文草稿 |
+| `reply_draft` | 给群里的一句话（不承诺时间） |
+
+- 结果回写 bridge：`POST /feedback/N/autopilot`（event=triage），存到条目的 `autopilot` 字段，`/反馈 N` 和 `fuxi-fb show` 能看到。
+
+### ② 规则闸门（确定性代码）
+
+模型说 `auto_fix` 不算数，以下**全部满足**才自动进 ③，否则降级为 `propose`：
+
+- `confidence ≥ 0.75`，`risk = low`，`effort ∈ {S, M}`，`product_call = false`，`verifiable ≠ manual`；
+- 类别是 bug 或明确的小 ux 问题（建议类只在「加开关 / 改文案 / 改默认」这种可逆小改时放行）；
+- `area` 不碰禁区：`updater`、签名、`scripts/release/**`、`.github/**`、权限 / capabilities、插件内核安全边界、
+  数据迁移、`package.json` 依赖变更（禁区清单放 settings，可调）；
+- 当天自动修复数未超上限（默认 3），同一模块 48h 内没有被 reopened 过；
+- 没有人工会话已认领（`in_progress`）、没有开着的同主题 PR；
+- `agy usage` 剩余额度高于阈值（Gemini 周额度 > 20%、实现用的池 > 15%）。
+
+例：FB-51「右键菜单风格不搭、没有暗黑模式」→ `kind=ux`，`product_call=true`（菜单视觉风格要主人定）→ `propose`。
+FB-49「待办每日重复失效」这种有明确预期行为、能写单测的 → `auto_fix`。
+
+### ③ 实现（agy，写模式，隔离）
+
+- 工作区：沿用 `~/.fuxi-fix/Fuyu` 克隆，`git worktree add ~/.fuxi-fix/worktrees/fb-<N> -b autopilot/fb-<N> origin/main`。
+  不碰主工作区（浮屿 AGENTS.md 规定主工作区不开 worktree、不切分支；独立克隆不受影响）。
+- 命令：`agy -p <模板 + 分诊 plan> --mode auto --sandbox`，模型可选（见「待定」）。agent **只改文件和本地 commit**，
+  不给 push / gh 写权限；推分支、开 PR 由守护进程在 agent 退出后做。
+- 遵守浮屿规则：不写注释、单文件行数上限、提交正文带 `Release note:` / `Release note (en):`、需要真机的写 `Manual check:`。
+- 超时 40 分钟；超时或放弃写 `AUTOPILOT_NOTES.md` 说明卡在哪。
+
+### ④ 自测
+
+守护进程（不是 agent）在 worktree 里跑：`pnpm test:changed`，按改动范围补 `pnpm check`、`pnpm heavy -- cargo test`、
+`pnpm test:regression <相关页>`。改了界面的，把回归页前后截图贴进 PR。挂了允许 agent 修一轮，再挂就 `claude-stuck`。
+Rust 构建重：只在接电源时跑（`pmset -g batt`），同一时间只跑一个任务。
+
+### ⑤ 交叉审查
+
+换一个模型只读审 diff（写的是 Gemini 就让 Claude 审，反之亦然），对照分诊的验收标准，输出 `approve / request_changes / reject`
+和理由；`request_changes` 回 ③ 改一轮。审查结论贴进 PR 正文。
+
+### ⑥ 合并闸门
+
+自动 squash 合并要同时满足：② 的全部条件、CI 全绿、⑤ `approve`、diff ≤ 300 行 / ≤ 8 个文件、没有 `Manual check:`。
+其余走现有私聊「合并」流程。合并统一用 `FUXI_GITHUB_QR_TOKEN` 那一套「GitHub 说能合才合」，不用管理员绕过 CI。
+
+### ⑦ beta 车次
+
+- 不是一个修复发一个 beta。每天一班（默认 21:00，settings 可调），自上个 tag 以来有已合并的 autopilot PR 才发。
+- **主人定：完全自动**，到点就发，只事后私聊通知。这改了 `fuyu-release` skill「说明写好后必须先停下问用户」的规则，
+  做 D 阶段时要同步改那个 skill，只对自动驾驶的 beta 车次放开，人工发版仍要先问。
+- 执行：确定性脚本在 `../Fuyu-release` 走 `release:version → 说明（拼 Release note 行）→ release:share → release:open → mq:wait → release`，
+  只发 beta 通道，**永远不发正式版**。发版锁：已有 `pnpm release` 在跑、或有人工开的发版 PR 时跳过本班。
+  `release:open` 前要按 skill 关掉其他 PR 的自动合并，发完恢复。
+- 失败（CI、冒烟测试）停在草稿，私聊主人，不重试。
+
+### ⑧ 回群与观察
+
+- beta 发出后在群里回反馈人：「测试版 v0.3.16-beta.3 修了这个，设置里切到测试通道可以先试」（受「浮屿动态」设置控制，可先预览）。
+  正式版发布时的 @ 通知照旧。
+- 48 小时内同一 FB 被追问说「还是不行」→ 已有的 `reopened` 机制触发；autopilot 把这个模块记一次失败，48h 内不再自动合并，
+  严重的私聊主人建议撤回（按 `updater.md`「撤回有问题的版本」，撤回本身要主人动手）。
+
+## 四、安全（最重要）
+
+群是公开的，原话会进到能改代码的 agent。而这台 Mac 上有 **updater 签名私钥**（`~/.tauri/fuyu/updater.key`）、
+gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就能给所有浮屿用户推恶意更新。所以：
+
+1. **agent 碰不到密钥**：分诊和实现都用 `agy --sandbox`；更稳的做法是给 autopilot 单独建一个 macOS 用户（或容器），
+   这个用户没有 `~/.tauri`、`~/.ssh`、gh token，只能读写自己的克隆。推送、开 PR、合并、发版都由主用户下的守护进程做。
+2. **LLM 不做发布动作**：push、PR、merge、release 全是守护进程里的确定性代码，参数来自校验过的 JSON，不来自模型的自由文本。
+3. **禁区路径**：diff 碰到 `.github/`、`scripts/release/`、updater、capabilities 就直接拒绝自动合并（不只是不自动修）。
+4. 原话只作问题描述，模板固定；分诊输出里的 `plan` 再喂给实现 agent 前去掉 URL 和命令行片段。
+5. 公开仓库：issue / PR 正文沿用 `issues.py` 的脱敏；截图原图不上传（只贴回归页截图）。
+6. 总开关：settings `autopilot.mode`，私聊 `/autopilot 暂停` 立即生效（正在跑的任务做完当前步就停）。
+
+## 五、配置（`/state/settings.json`，不加 env）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+已上线（A+B）：
+
+| 键（遥控里的名字） | 默认 | 说明 |
+|---|---|---|
+| `autopilot_mode`（自动驾驶） | `triage` | `off` 关 / `triage` 只分诊、私聊报告 / `pr` 闸门放行的直接修并出 draft PR |
+| `autopilot_daily_cap`（自动修复上限） | 3 | 每天最多开工几条（含 `/做` 批准的） |
+| `autopilot_deny_paths`（自动修复禁区） | `.github/`、`scripts/release/`、capabilities、`tauri.conf.json`、依赖清单、`updater`、`plugin_kernel/` | 分诊涉及或 diff 碰到就不自动修 |
+
+C/D 阶段再加：`merge`、`beta` 两档模式，`autopilot_beta_time`（默认 21:00）。
+
+模型不进 settings（Mac 端部署项）：环境变量 `AUTOPILOT_TRIAGE_MODEL`（默认 `gemini-4-neon-high`）、
+`AUTOPILOT_IMPL_MODEL`（默认 `gemini-4-carbon-high`）、`AUTOPILOT_REVIEW_MODEL`（空 = claude 默认模型）。
+隧道和 API 口令沿用 `~/.fuxi-agent/.env`。
+
+## 六、主人能做什么（私聊）
+
+- `/autopilot`（`/自动驾驶`）：模式、今天开工几条、近 7 天分诊结论分布、在修、等你拍板、出了 PR 的。
+- `/做 51 [补充说明]` / `/别做 51`：对 `propose` 的方案拍板（补充说明会交给实现 agent）。
+- `/autopilot 暂停|恢复|模式 pr`；`fuxi-fb show 51` 的 `autopilot` 字段有完整分诊结果。
+- 每条分诊结果一张卡片（批量，遵守 `owner_notify_hours`）：结论、理由、方案一句话、预计改动量。
+
+## 七、分阶段上线
+
+| 阶段 | 做什么 | 上线条件 |
+|---|---|---|
+| A 影子分诊 | ①②，只私聊报告「我会怎么做」，不动代码 | 无 |
+| B 自动出 PR | ③④⑤，只出 draft PR，合并仍靠私聊「合并」 | A 跑 1–2 周，主人认同率 ≥ 80% |
+| C 自动合并 | ⑥ | B 的 PR 主人基本不改就合 |
+| D 自动 beta | ⑦⑧ | C 稳定，且主人同意改「发版前必须先问」的规则 |
+
+## 八、文件
+
+| 文件 | 内容 |
+|---|---|
+| `scripts/autopilot/fuxi-autopilot.py` | Mac 守护进程：轮询、分诊、闸门、修复、测试、bundle 取回、审查、推分支开 draft PR；`install` 装 launchd |
+| `scripts/autopilot/setup-user.sh` | 一次性 sudo：建 `fuxiauto` 用户和组、sudoers、共享目录、给它装 agy 和 rustup |
+| `scripts/autopilot/{triage,review}.schema.json`、`prompts/*.md` | 结构化输出 schema 与固定模板 |
+| `bridge/fuxi_bridge/autopilot.py` | `GET /autopilot`（领活）、`POST /feedback/N/autopilot`（回写 triage/start/issue/pr/stuck）、`POST /feedback/N/issue`（脱敏开 issue，不附图），私聊卡片，`/autopilot` `/做` `/别做` |
+| `~/.fuxi-autopilot/` | 日志（每条反馈每一步一份）、推送用克隆、分诊失败计数 |
+| `/Users/Shared/fuxi-autopilot/` | `in/fb-N`（你写它读：反馈、截图、上下文）、`work/`（它写你读：克隆、工作区、bundle） |
+
+## 九、安装
+
+1. 部署 bridge（带上 `autopilot.py`）。
+2. `sudo scripts/autopilot/setup-user.sh`，然后 `sudo -u fuxiauto -i agy` 登录一次。
+3. `python3 scripts/autopilot/fuxi-autopilot.py status`：隧道、隔离（读不到主目录）、agy 额度都要正常。
+4. `python3 scripts/autopilot/fuxi-autopilot.py triage 51` 手动试一条，看私聊卡片。
+5. `python3 scripts/autopilot/fuxi-autopilot.py install` 常驻；要自动出 PR 时 `/autopilot 模式 pr`。
+
+## 十、实现要点（踩坑记录）
+
+- `agy --sandbox` 实测：读不到 `~/.ssh`、写不了工作区外、没有网络（所以 `pnpm install` 由守护进程在沙盒外先跑）。
+  沙盒加独立用户是两层；独立用户不能在 staff 组，否则能读主目录里 staff 可读的文件（主目录是 750 + staff）。
+- 主用户**从不在 agent 的仓库里跑 git**（仓库配置可被 agent 改，如 `core.fsmonitor` 能执行命令），只 `git fetch` 它打的 bundle。
+- 交叉审查用 `claude -p --tools "" --strict-mcp-config`，diff 从 stdin 进，审查者没有任何工具，最坏只会给出错误结论。
+- `agy -p --output-format json --json-schema` 的结果在 `structured_output` 字段。

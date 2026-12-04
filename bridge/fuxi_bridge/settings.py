@@ -90,6 +90,15 @@ ITEMS: list[Item] = [
     Item("feedback_followup_days", "反馈追问天数", "int", 14,
          "反馈群里有人追问自己这么多天内报过的反馈（「修好了吗」「还是这样」）时，没 @ 也按反馈记录答进度，"
          "并把追问挂到原条目上（已处理过的改成待复核）；0 = 关闭", min=0, max=90),
+    Item("autopilot_mode", "自动驾驶", "choice", "triage",
+         "Mac 上的 fuxi-autopilot 用 agy 分诊新反馈并私聊你结论；「分诊并自动出 PR」时规则放行的低风险问题直接修、开 draft PR。"
+         "不合并、不发版；Mac 没装守护进程时什么也不发生",
+         {"off": "关闭", "triage": "只分诊", "pr": "分诊并自动出 PR"}),
+    Item("autopilot_daily_cap", "自动修复上限", "int", 3, "自动驾驶每天最多开工修几条（含你 /做 批准的）", min=0, max=20),
+    Item("autopilot_deny_paths", "自动修复禁区", "list",
+         [".github/", "scripts/release/", "src-tauri/capabilities/", "src-tauri/tauri.conf.json", "package.json",
+          "pnpm-lock.yaml", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "updater", "plugin_kernel/"],
+         "自动驾驶分诊涉及、或改动碰到这些路径（前缀或包含）就不自动修，改成先问你"),
     Item("digest_time", "反馈摘要时间", "text", "12:00", "每天几点私聊主人发反馈摘要（过去 24 小时）；空 = 不发"),
     Item("group_summary_time", "群小结时间", "text", "20:00", "每天几点在反馈群发当天的反馈小结（不带人名，没有反馈不发）；空 = 不发"),
     Item("outreach", "群营业", "bool", True, "在反馈群里：新人进群欢迎、冷场时每天说一句、修好后 @ 反馈人"),

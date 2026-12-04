@@ -21,6 +21,8 @@
   /fix /修 编号 [参数]      预览开 issue 并派修；参数支持 cloud|mac|win、fg|bg、noimg 及补充说明；
                            确认回 /fix 编号 y（如 /fix 1 mac fg → /fix 1 y 在 Mac 弹 Ghostty 前台修）
   /issue /开issue 编号      只开 issue 不派代理（支持 noimg 与补充说明，确认回 /issue 编号 y）
+  /autopilot /自动驾驶      反馈自动驾驶状态；/autopilot 暂停|恢复|模式 off/triage/pr
+  /做 编号 [补充说明]        批准自动驾驶修这条（分诊结论是「先问你」时用）；/别做 编号 不自动处理
   /outreach /营业          群营业状态；/outreach idle 试写；/outreach welcome；/outreach fix v0.3.14
   /fuyu /浮屿              浮屿版本与动态；/fuyu 1244 查进度；/fuyu search 问题；/fuyu sync
   /cron /定时              等发的定时消息；/cron cancel 编号 取消
@@ -398,6 +400,15 @@ class Control:
     def open_issue(self, arg: str) -> str:
         return self.b.fixflow.handle(arg, fix=False)
 
+    def autopilot(self, arg: str) -> str:
+        return self.b.autopilot.command(arg)
+
+    def autopilot_go(self, arg: str) -> str:
+        return self.b.autopilot.approve(arg, go=True)
+
+    def autopilot_no(self, arg: str) -> str:
+        return self.b.autopilot.approve(arg, go=False)
+
     def ignore(self, arg: str) -> str:
         from . import feedback as fb_mod
         iid = fb_mod.parse_fb_id(arg)
@@ -551,6 +562,8 @@ COMMANDS = {
     "/忽略": "ignore", "/ignore": "ignore",
     "/修": "fix", "/fix": "fix",
     "/开issue": "open_issue", "/issue": "open_issue",
+    "/自动驾驶": "autopilot", "/autopilot": "autopilot",
+    "/做": "autopilot_go", "/别做": "autopilot_no",
     "/营业": "outreach", "/outreach": "outreach",
     "/定时": "scheduled", "/cron": "scheduled", "/sched": "scheduled",
     "/换码": "group_qr", "/qr": "group_qr",

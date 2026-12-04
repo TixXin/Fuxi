@@ -410,7 +410,8 @@ def _feedback_row(fb, it: dict, quote_limit: int = 5) -> dict:
                "media": [{"name": fn, "kind": k} for fn, _, k in files],
                "media_summary": media_summary([fn for fn, _, _ in files]),
                "progress": progress,
-               "agent": fb._agent_line(it)})
+               "agent": fb._agent_line(it),
+               "autopilot": it.get("autopilot") or {}})
 
 
 # ---- 群反馈 ----
@@ -463,6 +464,23 @@ def feedback_done(b: "Bridge", iid: int, body: dict) -> dict:
     if hasattr(b, "events"):
         b.events.publish("feedback", {"id": iid})
     return _feedback_row(fb, it, quote_limit=20)
+
+
+def feedback_autopilot(b: "Bridge", iid: int, act: str, body: dict) -> dict:
+    """Mac 自动驾驶回写：act=autopilot 记一步（triage/start/issue/pr/stuck）；act=issue 脱敏开 issue（不派代理、不附截图）。"""
+    it = b.feedback.get(iid)
+    if not it:
+        raise HandlerError(f"没有 #{iid}", 404)
+    if act == "issue":
+        if not it.get("issue"):
+            msg = b.fixflow._do(it, str(body.get("note") or "")[:300], fix=False, include_images=False)
+            if not it.get("issue"):
+                raise HandlerError(msg, 502)
+        return {"issue": it["issue"]}
+    try:
+        return {"autopilot": b.autopilot.record(iid, body)}
+    except (KeyError, ValueError) as e:
+        raise HandlerError(str(e), 400) from None
 
 
 def feedback_ignore(b: "Bridge", iid: int, on: bool = True) -> dict:

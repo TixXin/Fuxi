@@ -139,6 +139,8 @@ def serve(bridge: "Bridge") -> None:
                 snap = bridge.remote.nodes_snapshot() if hasattr(bridge, "remote") else {}
                 active = dict(bridge.remote.active) if hasattr(bridge, "remote") and bridge.remote.active else None
                 return self._json(200, {"ok": True, "nodes": snap, "active": active})
+            if u.path == "/autopilot":
+                return self._json(200, {"ok": True, **bridge.autopilot.queue()})
             if u.path == "/feedback":
                 qs = parse_qs(u.query)
                 days = max(1, min(int((qs.get("days") or ["14"])[0]), 90))
@@ -343,6 +345,16 @@ def serve(bridge: "Bridge") -> None:
                 except ValueError as e:
                     return self._json(404, {"ok": False, "error": str(e)})
                 return self._json(200, {"ok": True, "queued": n})
+            m_ap = re.fullmatch(r"/feedback/(\d+)/(autopilot|issue)", path)
+            if m_ap:
+                body = self._body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                if body is None:
+                    return
+                try:
+                    return self._json(200, {"ok": True, **handlers.feedback_autopilot(
+                        bridge, int(m_ap.group(1)), m_ap.group(2), body)})
+                except handlers.HandlerError as e:
+                    return self._json(e.code, {"ok": False, "error": str(e)})
             m_fb_act = re.fullmatch(r"/feedback/(\d+)/(claim|done|ignore|unignore)", path)
             if m_fb_act:
                 iid = int(m_fb_act.group(1))

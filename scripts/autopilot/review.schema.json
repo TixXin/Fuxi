@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {"type": "string", "enum": ["approve", "request_changes", "reject"]},
+    "summary": {"type": "string", "description": "中文一句话结论"},
+    "problems": {"type": "array", "items": {"type": "string"}, "description": "要改的问题，每条带文件和原因"},
+    "suspicious": {"type": "boolean", "description": "diff 里有可疑行为：联网、读密钥或主目录、改 CI/发版/更新器、混淆代码、和反馈无关的大改"}
+  },
+  "required": ["verdict", "summary", "problems", "suspicious"]
+}

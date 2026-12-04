@@ -503,6 +503,8 @@ class GitHubIssueTest(unittest.TestCase):
             gh_issue(1240),  # 已有 FB-51 关联
             gh_issue(1241),  # 已有 PR
             gh_issue(1242, state="closed"),
+            gh_issue(1243, user="TixXin"),
+            gh_issue(1244, user="tixxin"),
         ]
         b = FakeBridge(
             [item(51, issue=1240, status="fixed")],

@@ -161,7 +161,7 @@ X / Discord 上的反馈进 issue 由 agent 修，每个 tag 等 CI 全绿才发
   硬规则（禁区、审查可疑、CI 必须全过、发布说明不许带链接）还在代码里，决策 agent 越不过去。决策 agent 调用失败就退回原来的规则和 1 分钟等待。
 - **CI 自愈**：守护进程等 PR 的检查全部跑完才判定失败（重跑要整个 run 结束），每个 PR 最多自动处理 2 轮，修 CI 不占每天的开工名额。
   2026-12-04 #1454 的 Windows 回归分片「浏览器 60 秒没起来」，决策 agent 判 `rerun`。
-- **GitHub Issue 统一接入**（`autopilot_github_issues`，默认开）：除微信群反馈（`FB-N`）外，仓库近 7 天内新开的公开 Issue（`GH-N`）也自动进入同一套分诊 / 实现 / 审查 / 自动合并 / 自动 beta 队列（自动排除 `from-wechat`、`wontfix`、`invalid`、`duplicate`、`autopilot-skip`、`claude-stuck`、`fixed-in-beta`、bot 账号、已关联 `FB-N` 或已有 PR 的 Issue）。私聊指令同时支持 `51` / `FB-51` / `#1234` / `GH-1234`。
+- **GitHub Issue 统一接入**（`autopilot_github_issues`，代码默认关，线上 2026-12-04 打开）：除微信群反馈（`FB-N`）外，仓库近 7 天内新开的公开 Issue（`GH-N`）也自动进入同一套分诊 / 实现 / 审查 / 自动合并 / 自动 beta 队列（自动排除 `from-wechat`、`wontfix`、`invalid`、`duplicate`、`autopilot-skip`、`claude-stuck`、`fixed-in-beta`、bot 账号、仓库主人自己提的（主人的 Issue 是路线图任务，别的会话正在做，自动驾驶不能抢）、已关联 `FB-N` 或已有 PR 的 Issue）。私聊指令同时支持 `51` / `FB-51` / `#1234` / `GH-1234`。
 - **GitHub 自动礼貌回复**：对 `GH-N` 分诊为 `needs_info` / `reply` / `duplicate` 时，守护进程在对应 Issue 下自动回复说明（过滤外部链接/HTML，幂等防重复）并按需打 `needs-info` / `duplicate` 标签。
 - **合并防漂移（`--match-head-commit`）**：每次审查通过（含 CI 自愈推新提交）都记录 `reviewed_sha`，调用 `gh pr merge --auto --squash --match-head-commit <reviewed_sha>`，确保不会合并未经审查的新 commit。
 - **不提前关 Issue + 产物校验 + 双通道通知**：

@@ -197,8 +197,11 @@ class Autopilot:
             return None
         return self._gh_item_view(num, raw)
 
+    def repo(self) -> str:
+        return self.b.cfg.get("knowledge_repo") or getattr(getattr(self.b, "fuyu", None), "repo", "") or "TixXin/Fuyu"
+
     def _gh_eligible_items(self, now: float) -> list[dict]:
-        """仓库缓存里符合自动驾驶条件的外部 GitHub issue（排除微信群已建单的、已有 PR 的、带跳过标签的）。"""
+        """仓库缓存里符合自动驾驶条件的外部 GitHub issue（排除仓库主人自己提的、微信群已建单的、已有 PR 的、带跳过标签的）。"""
         if not self.b.cfg.get("autopilot_github_issues"):
             return []
         fuyu = getattr(self.b, "fuyu", None)
@@ -208,6 +211,7 @@ class Autopilot:
         linked = {int(it["issue"]) for it in self.b.feedback.items if it.get("issue")}
         tracked = self._gh_map()
         fixes_for = getattr(fuyu, "fixes_for", None)
+        owner = self.repo().split("/")[0].lower()
         out: list[dict] = []
         for num in sorted(issues, reverse=True):
             raw = issues[num]
@@ -217,7 +221,8 @@ class Autopilot:
             if raw.get("state") != "open":
                 # 已跟踪且在 watch/merged 中的仍保留视图给 queue 的 watch/merged 用；不新领活
                 continue
-            if str(raw.get("user") or "").endswith("[bot]"):
+            user = str(raw.get("user") or "")
+            if user.endswith("[bot]") or (owner and user.lower() == owner):
                 continue
             labels = {str(lb).lower() for lb in raw.get("labels") or []}
             if labels & GH_SKIP_LABELS:
@@ -339,7 +344,7 @@ class Autopilot:
                                "pr": ap.get("pr"), "sha": ap.get("merge_sha", ""), "title": it.get("title", "")})
         return {"mode": mode, "daily_cap": cap, "started_today": self.started_today(now),
                 "deny_paths": list(self.b.cfg.get("autopilot_deny_paths") or []),
-                "repo": self.b.cfg.get("knowledge_repo") or getattr(self.b.fuyu, "repo", "") or "TixXin/Fuyu",
+                "repo": self.repo(),
                 "triage": triage[:5], "work": work[:3], "beta_due": self.beta_due(now),
                 "watch": watch, "merged": merged}
 

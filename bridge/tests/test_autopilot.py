@@ -29,10 +29,22 @@ class FakeBridge:
         self.sent = []
         self.fuyu = type("F", (), {"repo": "TixXin/Fuyu"})()
         self.autopilot = ap_mod.Autopilot(self, os.path.join(d, "autopilot.json"))
+        self.autopilot.sync_send = True
+        self.send_ok = True
 
-    def notify_owner(self, text):
+    def notify_owner(self, text, now=None):
         self.sent.append(text)
         return True
+
+    def owner_chat(self):
+        return "wxid_me"
+
+    def send(self, job):
+        job.ok = self.send_ok
+        job.error = "" if self.send_ok else "微信掉线"
+        if self.send_ok:
+            self.sent.append(job.text)
+        return job
 
 
 TRIAGE = {"kind": "ux", "decision": "propose", "risk": "low", "effort": "S", "confidence": 0.8,
@@ -110,6 +122,42 @@ class RecordTest(unittest.TestCase):
     def test_unknown_event(self):
         with self.assertRaises(ValueError):
             FakeBridge([item()]).autopilot.record(51, {"event": "merge"})
+
+
+class OutboxTest(unittest.TestCase):
+    def test_failed_send_is_kept_and_retried_when_mac_polls(self):
+        b = FakeBridge([item()])
+        b.send_ok = False
+        b.autopilot.record(51, {"event": "triage", "triage": TRIAGE, "gate": "propose"}, now=NOW)
+        self.assertEqual(b.sent, [])
+        self.assertEqual(len(b.feedback.get(51)["autopilot"]["outbox"]), 1)
+        b.send_ok = True
+        b.autopilot.queue(NOW + 30)
+        self.assertEqual(b.sent, [], "60 秒内不急着补发")
+        b.autopilot.queue(NOW + 120)
+        self.assertIn("FB-51 分诊：先问你", b.sent[-1])
+        ap = b.feedback.get(51)["autopilot"]
+        self.assertEqual(ap["outbox"], [])
+        self.assertTrue(ap["notified_at"])
+        b.autopilot.queue(NOW + 300)
+        self.assertEqual(len(b.sent), 1, "送达后不重发")
+
+    def test_card_triaged_before_outbox_existed_is_resent_once(self):
+        it = item(autopilot={"stage": "triaged", "gate": "propose", "triage": TRIAGE, "triaged_at": NOW - 600})
+        b = FakeBridge([it])
+        b.autopilot.queue(NOW)
+        self.assertEqual(b.sent, [])
+        b.autopilot.queue(NOW + 120)
+        self.assertEqual(len(b.sent), 1)
+        b.autopilot.queue(NOW + 400)
+        self.assertEqual(len(b.sent), 1)
+
+    def test_outside_notify_hours_goes_to_the_owner_queue(self):
+        b = FakeBridge([item()])
+        b.cfg.set("owner_notify_hours", "09:00-10:00")
+        b.autopilot.record(51, {"event": "stuck", "reason": "复现不了"}, now=NOW)
+        self.assertIn("没修成", b.sent[-1])
+        self.assertEqual(b.feedback.get(51)["autopilot"]["outbox"], [])
 
 
 class CommandTest(unittest.TestCase):

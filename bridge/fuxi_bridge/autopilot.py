@@ -71,6 +71,8 @@ class Autopilot:
         self.b = bridge
         self.path = path
         self._lock = threading.Lock()
+        self._sending: set[int] = set()
+        self.sync_send = False     # 测试里同步发
         self.meta = self._load()
 
     # ---- 状态 ----
@@ -145,6 +147,10 @@ class Autopilot:
         if mode != "off":
             triage = [_feedback_row(f, it, quote_limit=12) for it in f.items if self._needs_triage(it, now)]
             work = [_feedback_row(f, it, quote_limit=12) for it in f.items if self._wants_work(it, now)]
+        try:
+            self.resend_pending(now)
+        except Exception as e:
+            log.warning("自动驾驶补发私聊失败：%s", e)
         cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
         return {"mode": mode, "daily_cap": cap, "started_today": self.started_today(now),
                 "deny_paths": list(self.b.cfg.get("autopilot_deny_paths") or []),
@@ -166,7 +172,7 @@ class Autopilot:
                 why = [_clip(x, 120) for x in (body.get("gate_why") or [])[:6]]
                 ap = self._set(it, triage=t, gate=gate, gate_why=why, triaged_at=now, stage="triaged",
                                model=_clip(body.get("model"), 60))
-                self._notify(self.card(it, ap))
+                self._notify(it, self.card(it, ap), now)
             elif ev == "start":
                 ap = self._set(it, stage="running", started_at=now, branch=_clip(body.get("branch"), 120), go=False)
                 self.b.feedback.claim(iid, by="autopilot", branch=ap["branch"], note="自动驾驶在修")
@@ -177,23 +183,77 @@ class Autopilot:
                 ap = self._set(it, stage="pr", pr=pr, pr_url=_clip(body.get("url"), 200), finished_at=now,
                                review=_clip(body.get("review"), 300), tests=_clip(body.get("tests"), 300))
                 self.b.feedback.set_fields(it, agent_pr=pr, claimed_note=f"自动驾驶出了 draft PR #{pr}")
-                self._notify(self._pr_text(it, ap))
+                self._notify(it, self._pr_text(it, ap), now)
             elif ev == "stuck":
                 ap = self._set(it, stage="stuck", finished_at=now, stuck=_clip(body.get("reason"), 400))
                 self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
-                self._notify(f"🤖 {fb.fb_code(iid)} 没修成：{ap['stuck']}\n"
-                             f"要人接手就 fuxi-fb claim {iid}，或补充说明后 /做 {iid} 再试一次。")
+                self._notify(it, f"🤖 {fb.fb_code(iid)} 没修成：{ap['stuck']}\n"
+                                 f"要人接手就 fuxi-fb claim {iid}，或补充说明后 /做 {iid} 再试一次。", now)
             else:
                 raise ValueError("event 只能是 triage / start / issue / pr / stuck")
         if hasattr(self.b, "events"):
             self.b.events.publish("feedback", {"id": iid})
         return ap
 
-    def _notify(self, text: str) -> None:
-        try:
-            self.b.notify_owner(text)
-        except Exception as e:
-            log.warning("自动驾驶私聊主人失败：%s", e)
+    # ---- 私聊主人（持久发件箱）----
+    # 先记进条目的 autopilot.outbox 再发，微信确认发出才删；桥接重启、发送失败都不会丢，
+    # Mac 每 2 分钟来领活时（queue）顺手补发。2026-12-04 FB-51 的卡片就是刚交给发送线程桥接就被重新部署，丢了。
+    def _notify(self, it: dict, text: str, now: float | None = None) -> None:
+        now = now or time.time()
+        box = list(self.ap(it).get("outbox") or [])
+        if text not in [m["text"] for m in box]:
+            box.append({"text": text, "at": now})
+        self._set(it, outbox=box[-5:])
+        self._deliver(it, now)
+
+    def _deliver(self, it: dict, now: float | None = None) -> None:
+        from . import outreach
+        from .sending import SendJob
+
+        now = now or time.time()
+        iid = it["id"]
+        if iid in self._sending or not self.ap(it).get("outbox"):
+            return
+        window = (self.b.cfg.get("owner_notify_hours") or "").strip()
+        if window and not outreach.in_window(window, now):
+            for m in self.ap(it)["outbox"]:
+                self.b.notify_owner(m["text"], now)   # 时段外交给主人提醒的持久暂存，到点汇总发
+            self._set(it, outbox=[], notified_at=now)
+            return
+        self._sending.add(iid)
+
+        def go():
+            try:
+                for m in list(self.ap(it).get("outbox") or []):
+                    job = self.b.send(SendJob(chat=self.b.owner_chat(), text=m["text"], source="control"))
+                    if not job.ok:
+                        log.warning("自动驾驶私聊 %s 没发出去：%s（Mac 下次来领活时重试）", fb.fb_code(iid), job.error)
+                        return
+                    rest = [x for x in self.ap(it).get("outbox") or [] if x["text"] != m["text"]]
+                    self._set(it, outbox=rest, notified_at=time.time())
+            except Exception as e:
+                log.warning("自动驾驶私聊 %s 出错：%s", fb.fb_code(iid), e)
+            finally:
+                self._sending.discard(iid)
+
+        if self.sync_send:
+            go()
+        else:
+            threading.Thread(target=go, name=f"autopilot-dm-{iid}", daemon=True).start()
+
+    def resend_pending(self, now: float | None = None) -> int:
+        now = now or time.time()
+        n = 0
+        for it in self.b.feedback.items:
+            ap = self.ap(it)
+            if (ap.get("stage") == "triaged" and not ap.get("notified_at") and not ap.get("outbox")
+                    and (ap.get("triaged_at") or 0) > now - 86400):
+                self._set(it, outbox=[{"text": self.card(it, ap), "at": now}])   # 发件箱上线前分诊、没送达的
+            box = self.ap(it).get("outbox") or []
+            if box and now - min(m.get("at", 0) for m in box) > 60:
+                self._deliver(it, now)
+                n += 1
+        return n
 
     # ---- 文案 ----
     def card(self, it: dict, ap: dict) -> str:

@@ -238,11 +238,11 @@ class WiringTest(unittest.TestCase):
         self.b.send.assert_not_called()
 
     def test_commands(self):
-        self.b._collect([self.msg(1, "设置页一点就闪退")])
+        self.b._collect([self.msg(1, "设置页一点就闪退", ts=time.time() - 60)])
         self.assertIn("新反馈 1 条", self.c.feedback("sync"))
         self.assertIn("FB-1 [问题] 设置页闪退", self.c.feedback(""))
         self.assertIn("反馈人：小明", self.c.feedback("FB-1"))
-        self.assertIn("【今日反馈小结】", self.c.feedback("summary")) if time.strftime("%Y-%m-%d") == "2026-11-24" else None
+        self.assertIn("【今日反馈小结】", self.c.feedback("summary"))
         self.assertIn("已忽略", self.c.ignore("FB-1"))
         self.assertEqual(self.c.ignore("x"), "用法：/ignore 3（或 FB-3）")
 

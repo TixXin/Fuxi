@@ -315,8 +315,53 @@ class Announcer:
             self._after_release_sent(it)
         return it
 
+    @staticmethod
+    def _release_tag(it: dict) -> str:
+        key = str(it.get("key") or "")
+        m = re.fullmatch(r"fuyu-(v\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.]+)?)", key, re.I)
+        if m:
+            return m.group(1)
+        m = re.search(r"\b(v\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.]+)?)\b", str(it.get("text") or ""), re.I)
+        return m.group(1) if m else ""
+
+    def _sync_release_after_send(self, it: dict) -> None:
+        """同步浮屿仓库、把刚发版本的更新要点补记进内核记忆，再刷新知识库缓存。"""
+        fuyu = getattr(self.b, "fuyu", None)
+        kb = getattr(self.b, "knowledge", None)
+        memo = getattr(self.b, "memo", None)
+        if fuyu is not None and callable(getattr(fuyu, "sync", None)):
+            try:
+                log.info("发版公告后即时刷新浮屿仓库：%s", fuyu.sync())
+            except Exception as e:
+                log.debug("发版公告后刷新浮屿仓库失败：%s", e)
+        chat = str(it.get("chat_id") or "")
+        if (chat and fuyu is not None and callable(getattr(fuyu, "release_notes", None))
+                and memo is not None and callable(getattr(memo, "bot_sent", None))):
+            tag = self._release_tag(it)
+            try:
+                notes = fuyu.release_notes(tag=tag, limit=1200, fetch_missing=True)
+            except Exception as e:
+                log.debug("发版公告后获取 %s 更新要点失败：%s", tag or "最新", e)
+                notes = ""
+            if (isinstance(notes, str) and notes.strip()
+                    and "暂未找到" not in notes
+                    and "还没有同步到" not in notes
+                    and "没有填写文字说明" not in notes):
+                label = tag or "新版本"
+                body = f"（系统同步：刚才发布的 {label} 更新要点，供后续问答与记忆参考）\n{notes.strip()}"
+                try:
+                    memo.bot_sent(chat, text=body, source="api")
+                    log.info("发版公告后已把 %s 更新要点补记进内核记忆（%d 字）", label, len(body))
+                except Exception as e:
+                    log.debug("发版公告后补记内核记忆失败：%s", e)
+        if kb is not None and callable(getattr(kb, "sync", None)):
+            try:
+                log.info("发版公告后即时刷新知识库：%s", kb.sync())
+            except Exception as e:
+                log.debug("发版公告后刷新知识库失败：%s", e)
+
     def _after_release_sent(self, it: dict) -> None:
-        """发版公告成功发出后，立刻在后台刷新浮屿仓库和知识库缓存，避免下一秒被问新版本还拿旧缓存。"""
+        """发版公告成功发出后，立刻在后台刷新浮屿仓库、补记更新要点进内核记忆，并刷新知识库缓存。"""
         key = str(it.get("key") or "")
         text = str(it.get("text") or "")
         if not (key.startswith("fuyu-") or re.search(r"\bv\d+\.\d+", text, re.I)):
@@ -328,20 +373,8 @@ class Announcer:
         # 避免单元测试里 mock 对象自动启动真实后台线程或干扰断言
         if type(fuyu).__module__.startswith("unittest.mock") or type(kb).__module__.startswith("unittest.mock"):
             return
-
-        def go():
-            if fuyu is not None:
-                try:
-                    log.info("发版公告后即时刷新浮屿仓库：%s", fuyu.sync())
-                except Exception as e:
-                    log.debug("发版公告后刷新浮屿仓库失败：%s", e)
-            if kb is not None:
-                try:
-                    log.info("发版公告后即时刷新知识库：%s", kb.sync())
-                except Exception as e:
-                    log.debug("发版公告后刷新知识库失败：%s", e)
-
-        threading.Thread(target=go, name="post-announce-sync", daemon=True).start()
+        threading.Thread(target=self._sync_release_after_send, args=(dict(it),),
+                         name="post-announce-sync", daemon=True).start()
 
     # ---- 排队的：微信登回来后补发 ----
     def tick(self, now: float | None = None) -> threading.Thread | None:

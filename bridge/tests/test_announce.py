@@ -123,6 +123,53 @@ class AnnounceTest(unittest.TestCase):
         with self.assertRaises(announce.AnnounceError):
             self.a.create("k2", "g@chatroom", None, None)
 
+    def test_post_release_sync_notes_changelog_to_kernel_memory(self):
+        class FakeFuyu:
+            def __init__(self):
+                self.synced = 0
+                self.asked = []
+
+            def sync(self):
+                self.synced += 1
+                return "ok"
+
+            def release_notes(self, tag="", limit=1200, fetch_missing=True):
+                self.asked.append((tag, limit, fetch_missing))
+                return "【浮屿 v0.3.16-beta.2（测试版，2026-12-04 发布）】\n## 更新内容\n- 插件开发调试日志与重新加载"
+
+        class FakeKB:
+            def __init__(self):
+                self.synced = 0
+
+            def sync(self):
+                self.synced += 1
+                return "kb ok"
+
+        class FakeMemo:
+            def __init__(self):
+                self.noted = []
+
+            def bot_sent(self, chat, *, text=None, image=False, source="control", now=None):
+                self.noted.append((chat, text, source))
+
+        self.b.fuyu = FakeFuyu()
+        self.b.knowledge = FakeKB()
+        self.b.memo = FakeMemo()
+
+        self.a._sync_release_after_send({
+            "key": "fuyu-v0.3.16-beta.2",
+            "chat_id": "g@chatroom",
+            "text": "浮屿 v0.3.16-beta.2 已更新（测试版）",
+        })
+        self.assertEqual(self.b.fuyu.synced, 1)
+        self.assertEqual(self.b.knowledge.synced, 1)
+        self.assertEqual(self.b.fuyu.asked, [("v0.3.16-beta.2", 1200, True)])
+        self.assertEqual(len(self.b.memo.noted), 1)
+        chat, text, source = self.b.memo.noted[0]
+        self.assertEqual((chat, source), ("g@chatroom", "api"))
+        self.assertIn("v0.3.16-beta.2", text)
+        self.assertIn("插件开发调试日志", text)
+
 
 class OfflineQueueTest(unittest.TestCase):
     """微信不在线时排队，登回来稳定一会儿再发（v0.3.15-beta.4 落在夜间下线里被直接判失败）。"""

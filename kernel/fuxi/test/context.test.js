@@ -61,13 +61,14 @@ test('buildTurns 把 fuxiContext 放进本轮尾部，且清洗历史里的旧�
   assert.match(history[0].text, /浮汐每晚自动换/);
 });
 
-test('stashMeta + Bot.normalize 透传 fuxi_context 和 fuxi_thinking，不污染 msg.text', () => {
+test('stashMeta + Bot.normalize 透传 fuxi_context、fuxi_thinking 和 fuxi_assistant，不污染 msg.text', () => {
   const key = fuxiContext.stashMeta({
     chat_id: 'g1@chatroom',
     msg_id: 'm123',
     text: '怎么配置代理',
     fuxi_context: '【代理】支持系统代理',
     fuxi_thinking: true,
+    fuxi_assistant: true,
   });
   assert.ok(key);
   const bot = Object.create(Bot.prototype);
@@ -83,4 +84,131 @@ test('stashMeta + Bot.normalize 透传 fuxi_context 和 fuxi_thinking，不污�
   assert.equal(norm.text, '怎么配置代理');
   assert.equal(norm.fuxiContext, '【代理】支持系统代理');
   assert.equal(norm.fuxiThinking, true);
+  assert.equal(norm.fuxiAssistant, true);
+});
+
+test('sanitizeAssistantMemory 剔除人物卡「没聊完」并加时效提示；非产品助手群不受影响', () => {
+  const memWithOnlyThread = [
+    '【这个聊天里的 TA】',
+    '- 没聊完：插件的开发者调试方式还没得到解答',
+    '',
+    '【这段之前聊过】',
+    '煜哥决定下个版本做出插件调试方式，等煜哥确定是走文档还是调试面板。',
+    '',
+    '（这些只来自当前这个聊天；别提别的聊天里的事，被问到就说“这个我不清楚”。）',
+  ].join('\n');
+
+  const cleaned = fuxiContext.sanitizeAssistantMemory(memWithOnlyThread);
+  assert.doesNotMatch(cleaned, /没聊完/);
+  assert.doesNotMatch(cleaned, /【这个聊天里的 TA】/);
+  assert.match(cleaned, /【这段之前聊过】/);
+  assert.match(cleaned, /【历史记忆时效提示】/);
+  assert.ok(cleaned.indexOf('【历史记忆时效提示】') < cleaned.indexOf('（这些只来自当前这个聊天'));
+
+  // 有性格/偏好时保留人物卡头部，只删「没聊完」
+  const memWithTrait = [
+    '【这个聊天里的 TA】',
+    '- 性格：说话直接',
+    '- 没聊完：旧 bug 尚未修复',
+    '',
+    '（这些只来自当前这个聊天；别提别的聊天里的事，被问到就说“这个我不清楚”。）',
+  ].join('\n');
+  const cleanedTrait = fuxiContext.sanitizeAssistantMemory(memWithTrait);
+  assert.match(cleanedTrait, /【这个聊天里的 TA】\n- 性格：说话直接/);
+  assert.doesNotMatch(cleanedTrait, /没聊完/);
+
+  // 人物卡里只有「没聊完」且无事件/摘要时整块清空
+  const onlyThread = [
+    '【这个聊天里的 TA】',
+    '- 没聊完：旧问题还没解决',
+    '',
+    '（这些只来自当前这个聊天；别提别的聊天里的事，被问到就说“这个我不清楚”。）',
+  ].join('\n');
+  assert.equal(fuxiContext.sanitizeAssistantMemory(onlyThread), '');
+
+  // buildTurns：仅在 fuxiAssistant=true 时生效，普通私聊原样保留「没聊完」
+  const groupTurn = context.buildTurns(
+    { chatId: 'g1', chatType: 'group', senderId: 'u1', senderName: 'zhanchen', text: '右键没有暗黑模式', fuxiAssistant: true },
+    [],
+    memWithOnlyThread,
+    '',
+  );
+  assert.doesNotMatch(groupTurn[0].content, /没聊完/);
+  assert.match(groupTurn[0].content, /【历史记忆时效提示】/);
+
+  const privateTurn = context.buildTurns(
+    { chatId: 'u1', chatType: 'private', senderId: 'u1', senderName: '煜哥', text: '早' },
+    [],
+    memWithOnlyThread,
+    '',
+  );
+  assert.match(privateTurn[0].content, /没聊完/);
+  assert.doesNotMatch(privateTurn[0].content, /【历史记忆时效提示】/);
+});
+
+test('trimAtBoundary 在句/行/分句边界平滑收尾，不切半词、不留半个反引号、保留控制标记', () => {
+  const sample =
+    '是我说岔了，道歉。我刚翻了 release 说明，调试功能确实在 beta 里已经有了：\n\n' +
+    '- beta.1 就有 `fuyu-plugin dev`，终端实时打日志，重新构建后浮屿自动重载；还有 `fuyu-plugin logs` 和 `dev --inspect` 打断点。\n' +
+    '- beta.2 又加了设置 → 插件里开发中插件旁边的「日志」「重新加载」按钮，有新报错插件名旁冒红点；各窗口的 console 输出和报错也进开发日志，会标是哪个窗口；还有个 `fuyu-plugin data` 看插件存的数据、设置和密钥名，`--reset` 重置成刚装好的样子。\n\n' +
+    '上次是我没查清楚就说「下个版本会做」，这锅我背。';
+
+  const cut260 = fuxiContext.trimAtBoundary(sample, 260);
+  assert.ok(Array.from(cut260).length <= 260);
+  assert.ok(!cut260.endsWith('、设'));
+  assert.ok(cut260.endsWith('会标是哪个窗口'));
+  assert.equal((cut260.match(/`/g) || []).length % 2, 0);
+
+  // 带控制标记时保留 [[sticker:...]]
+  const withTag = '第一句说完了。第二句也非常长，里面有很多详细解释用来超过限制，测试是不是保留贴纸标记。 [[sticker:apology]]';
+  const cutTag = fuxiContext.trimAtBoundary(withTag, 25);
+  assert.match(cutTag, /\[\[sticker:apology\]\]$/);
+  assert.match(cutTag, /第一句说完了/);
+
+  // 日记标记不截断
+  const diary = '看看那天 [[diary:2026-12-01]] ' + '字'.repeat(300);
+  assert.equal(fuxiContext.trimAtBoundary(diary, 50), diary);
+});
+
+test('_finalizeOnce 对 fuxiThinking 群答疑放宽字数上限不截断，普通群回复则平滑截断且还原配置', () => {
+  const makeBot = (groupMaxChars) => {
+    const bot = Object.create(Bot.prototype);
+    bot.config = {
+      persona: { name: '浮汐', emoji: '少' },
+      chat: { groupMaxChars, privateMaxChars: 160, maxBubbles: 2, discussionMaxChars: 600 },
+    };
+    bot.store = { appendMessage() {}, checkpoint() {} };
+    bot.now = () => new Date();
+    bot.rng = () => 0.99;
+    bot.logger = null;
+    return bot;
+  };
+
+  const fullReply =
+    '是我说岔了，道歉。我刚翻了 release 说明，调试功能确实在 beta 里已经有了：\n\n' +
+    '- beta.1 就有 `fuyu-plugin dev`，终端实时打日志，重新构建后浮屿自动重载；还有 `fuyu-plugin logs` 和 `dev --inspect` 打断点。\n' +
+    '- beta.2 又加了设置 → 插件里开发中插件旁边的「日志」「重新加载」按钮，有新报错插件名旁冒红点；各窗口的 console 输出和报错也进开发日志，会标是哪个窗口；还有个 `fuyu-plugin data` 看插件存的数据、设置和密钥名，`--reset` 重置成刚装好的样子。\n\n' +
+    '上次是我没查清楚就说「下个版本会做」，这锅我背。';
+
+  // 1) fuxiThinking=true（产品答疑/版本说明）：335 字完整发出不截断，且 groupMaxChars 恢复为 260
+  const bot1 = makeBot(260);
+  const b1 = bot1._finalizeOnce(
+    { action: 'reply', key: 'wechat:g:1', msg: { chatType: 'group', senderId: 'u1', fuxiThinking: true } },
+    fullReply,
+  );
+  assert.equal(bot1.config.chat.groupMaxChars, 260);
+  assert.equal(b1.length, 2);
+  assert.match(b1.join('\n'), /--reset/);
+  assert.match(b1.join('\n'), /这锅我背/);
+
+  // 2) 普通群回复（fuxiThinking=false，groupMaxChars=260）：按分句边界截断，绝不断在「、设」
+  const bot2 = makeBot(260);
+  const b2 = bot2._finalizeOnce(
+    { action: 'reply', key: 'wechat:g:1', msg: { chatType: 'group', senderId: 'u1', fuxiThinking: false } },
+    fullReply,
+  );
+  assert.equal(bot2.config.chat.groupMaxChars, 260);
+  const joined2 = b2.join('\n');
+  assert.ok(!joined2.includes('、设'));
+  assert.match(joined2, /会标是哪个窗口$/);
 });

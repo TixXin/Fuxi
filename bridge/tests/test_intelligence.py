@@ -145,6 +145,21 @@ class SmartAssistTriageTest(unittest.TestCase):
              "self_names": ["浮汐"], "senderName": "Lucifer", "sender_id": "wxid_u1"}
         b._assist("g@chatroom", p)
         self.assertFalse(p["at_me"])
+        self.assertTrue(p.get("fuxi_assistant"))
+
+    def test_triage_ack_feedback_forbids_dredging_stale_issues(self):
+        b = self._bridge()
+        b._notify_feedback = mock.Mock()
+        b.kernel.complete.return_value = '{"action":"ack_feedback","query":"右键菜单 暗黑模式","reason":"全新UI反馈"}'
+        p = {"text": "右键风格有点不搭，没有暗黑模式", "at_me": False, "reply_to_bot": False,
+             "self_names": ["浮汐"], "senderName": "zhanchen", "sender_id": "wxid_u1"}
+        with mock.patch("fuxi_bridge.assist.random.random", return_value=0.0):
+            b._assist("g@chatroom", p)
+        self.assertTrue(p["at_me"])
+        self.assertTrue(p.get("fuxi_assistant"))
+        ctx = p.get("fuxi_context", "")
+        self.assertIn("不要主动翻旧账", ctx)
+        self.assertIn("下个版本会做", ctx)
 
     def test_triage_answer_catches_unaddressed_question_even_without_fuyu_word(self):
         b = self._bridge()

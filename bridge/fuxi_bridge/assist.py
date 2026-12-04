@@ -108,6 +108,7 @@ RESEARCH_SYSTEM = """你是「浮汐」（浮屿 / Fuyu 桌面悬浮岛软件的
 
 NO_PROMISE_RULE = (
     "【回复硬约束】只根据上面工具查到的真实内容回答；查不到的就坦诚直说目前没有资料，严禁编造。"
+    "涉及版本、功能是否已上线、bug 是否已修复或排期时，以本轮工具查到的最新资料为准，不要采信可能已过时的历史聊天记忆。"
     "绝对不要答应「我去 release 页翻齐再写给你」「我一会儿查完再发给你」这类无法兑现的后续承诺。"
 )
 
@@ -536,6 +537,7 @@ class AssistMixin:
             return
         if not self.is_assistant_group(chat):
             return
+        payload["fuxi_assistant"] = True
         self._update_group_silence(chat, payload, q)
         if payload.get("at_me") or payload.get("reply_to_bot"):
             self._assist_addressed(chat, payload, q)
@@ -739,6 +741,8 @@ class AssistMixin:
         blocks.append(
             "群友在反馈一个新问题或建议，没直接 @ 你，开发者暂时没回复；"
             "请像群里熟人一样简短自然地接一句（一两句话即可，别用机械套话，不要追问系统版本、浮屿版本号或复现步骤，别用客服腔）。"
+            "只回应对方刚才这条新反馈本身，不要主动翻旧账提对方以前问过的其他问题，"
+            "也严禁凭历史记忆复述「还没修 / 下个版本会做 / 还没定」等未经本轮核实的版本或排期结论。"
         )
         append_context(payload, *blocks)
         payload["at_me"] = True
@@ -937,7 +941,11 @@ class AssistMixin:
                     return
                 if random.random() * 100 >= chat_pct:
                     return
-                append_context(payload, "群里在轻松聊浮屿，没直接 @ 你；像熟人一样自然搭一两句短话即可，不要用客服腔，没看到的内容不要编。")
+                append_context(
+                    payload,
+                    "群里在轻松聊浮屿，没直接 @ 你；像熟人一样自然搭一两句短话即可，不要用客服腔，没看到的内容不要编，"
+                    "也不要凭历史记忆主动翻旧账或复述未经本轮核实的修复/排期状态。",
+                )
                 payload["at_me"] = True
                 self._mark_fuyu_proactive(chat)
                 log.info("产品助手 %s：分诊同意闲聊插话（未 @，概率 %d%%）", self.name_of(chat), chat_pct)
@@ -987,7 +995,10 @@ class AssistMixin:
         blocks: list[str] = []
         if hits:
             blocks.append("相关浮屿资料（仅作事实参考，不要照本宣科）：\n" + knowledge.render(hits[:2]))
-        blocks.append("群里在聊浮屿，没直接 @ 你；像熟人一样自然搭一两句短话即可，不要用客服腔，没看到的内容不要编。")
+        blocks.append(
+            "群里在聊浮屿，没直接 @ 你；像熟人一样自然搭一两句短话即可，不要用客服腔，没看到的内容不要编，"
+            "也不要凭历史记忆主动翻旧账或复述未经本轮核实的修复/排期状态。"
+        )
         append_context(payload, *blocks)
         payload["at_me"] = True
         self._mark_fuyu_proactive(chat)

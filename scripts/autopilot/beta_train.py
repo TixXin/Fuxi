@@ -203,17 +203,17 @@ def run_train(m, q: dict, dry: bool = False, force: bool = False) -> None:
     except Skip as e:
         m.log(f"今天不发 beta：{e}")
         if not dry:
-            m.api("POST", "/autopilot/beta", {"event": "skipped", "text": str(e), "tell": e.tell})
+            m.api_retry("POST", "/autopilot/beta", {"event": "skipped", "text": str(e), "tell": e.tell})
         return
     except Exception as e:
         m.log(f"判断要不要发 beta 时出错：{e}")
         if not dry:
-            m.api("POST", "/autopilot/beta", {"event": "skipped", "tell": True, "text": f"判断时出错：{str(e)[:300]}"})
+            m.api_retry("POST", "/autopilot/beta", {"event": "skipped", "tell": True, "text": f"判断时出错：{str(e)[:300]}"})
         return
     version = p["version"]
     m.log(f"发 beta v{version}：{len(p['commits'])} 个自动驾驶修复（{p['tag']} 之后）")
     if not dry:
-        m.api("POST", "/autopilot/beta", {"event": "started", "tag": f"v{version}"})
+        m.api_retry("POST", "/autopilot/beta", {"event": "started", "tag": f"v{version}"})
     paused: list = []
     try:
         lane = prepare_lane(m, logf)
@@ -254,13 +254,13 @@ def run_train(m, q: dict, dry: bool = False, force: bool = False) -> None:
         out = must(m, ["pnpm", "release"], lane, logf, RELEASE_TIMEOUT, what="pnpm release")
         if "Published" not in out:
             raise RuntimeError("pnpm release 结束了但日志里没有 Published，去看日志：" + logf)
-        m.api("POST", "/autopilot/beta", {"event": "released", "tag": f"v{version}", "items": p["items"],
+        m.api_retry("POST", "/autopilot/beta", {"event": "released", "tag": f"v{version}", "items": p["items"],
                                           "text": changes[:600]})
         m.log(f"beta v{version} 已发布")
     except Exception as e:
         m.log(f"beta v{version} 没发成：{e}")
         if not dry:
-            m.api("POST", "/autopilot/beta", {"event": "failed", "tag": f"v{version}", "text": f"{str(e)[:400]}（日志 {logf}）"})
+            m.api_retry("POST", "/autopilot/beta", {"event": "failed", "tag": f"v{version}", "text": f"{str(e)[:400]}（日志 {logf}）"})
     finally:
         if paused:
             restore_auto_merges(m, paused, logf)

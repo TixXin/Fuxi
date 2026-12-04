@@ -140,11 +140,24 @@ def api(method: str, path: str, body: dict | None = None, timeout: float = 60, r
 DRY = False   # dryfix：整条修复流程照跑，但不开 issue、不推送、不开 PR、不回写 bridge
 
 
+def api_retry(method: str, path: str, body: dict | None = None) -> dict:
+    """回写结果用：桥接重新部署要 1～2 分钟，只试一次的话 PR 开了却没记上，3 小时后会被当成断线重修（2026-12-04 FB-51）。"""
+    deadline = time.time() + 300
+    while True:
+        try:
+            return api(method, path, body)
+        except Exception as e:
+            if time.time() > deadline:
+                raise
+            log(f"回写 {path} 失败（{e}），15 秒后重试")
+            time.sleep(15)
+
+
 def post_event(n: int, event: str, **kw) -> None:
     if DRY:
         log(f"（演练）跳过回写 {event}")
         return
-    api("POST", f"/feedback/{n}/autopilot", {"event": event, **kw})
+    api_retry("POST", f"/feedback/{n}/autopilot", {"event": event, **kw})
 
 
 # ---------- 进程 ----------

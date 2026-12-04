@@ -16,6 +16,7 @@ SHARED="/Users/Shared/fuxi-autopilot"
 
 [ "$(id -u)" = 0 ] || { echo "要用 sudo 跑"; exit 1; }
 [ -n "${OWNER}" ] && [ "${OWNER}" != root ] || { echo "用你自己的账号 sudo 跑（要知道主用户是谁）"; exit 1; }
+cd /
 OWNER_HOME=$(dscl . -read "/Users/${OWNER}" NFSHomeDirectory | awk '{print $2}')
 
 free_id() {

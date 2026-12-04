@@ -152,8 +152,8 @@ def as_auto(args: list[str], cwd: str | None = None, **kw) -> tuple[int, str]:
     head = ["sudo", "-n", "-u", AUTO_USER, "-H", "env", f"PATH={AUTO_PATH}", f"HOME={AUTO_HOME}", "CI=1",
             "LANG=en_US.UTF-8"]
     if cwd:
-        return run(head + ["/bin/sh", "-c", 'cd "$0" && exec "$@"', cwd] + args, **kw)
-    return run(head + args, **kw)
+        return run(head + ["/bin/sh", "-c", 'cd "$0" && exec "$@"', cwd] + args, cwd="/", **kw)
+    return run(head + args, cwd="/", **kw)
 
 
 def git(*args: str, cwd: str = PUSH_CLONE, logf: str | None = None, timeout: float = 300) -> tuple[int, str]:

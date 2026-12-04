@@ -200,4 +200,6 @@ C/D 阶段再加：`merge`、`beta` 两档模式，`autopilot_beta_time`（默�
   沙盒加独立用户是两层；独立用户不能在 staff 组，否则能读主目录里 staff 可读的文件（主目录是 750 + staff）。
 - 主用户**从不在 agent 的仓库里跑 git**（仓库配置可被 agent 改，如 `core.fsmonitor` 能执行命令），只 `git fetch` 它打的 bundle。
 - 交叉审查用 `claude -p --tools "" --strict-mcp-config`，diff 从 stdin 进，审查者没有任何工具，最坏只会给出错误结论。
-- `agy -p --output-format json --json-schema` 的结果在 `structured_output` 字段。
+- agy 用 `--output-format stream-json` 跑：每个工具调用、命令、回复是一行事件，最后一行 `event=result` 里有 `structured_output`。
+- 实时窗口：每个任务（分诊 / 修复）开一个 Ghostty 窗口，`tail -f` 跟着 `~/.fuxi-autopilot/logs/live-*.log`，
+  显示守护进程每一步、agy 的命令和回复、测试输出；任务结束 60 秒后自动关。`AUTOPILOT_NO_UI=1` 不弹窗。

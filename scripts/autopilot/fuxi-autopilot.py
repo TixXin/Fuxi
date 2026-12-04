@@ -26,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -51,6 +52,8 @@ AUTO_PATH = f"{AUTO_HOME}/.local/bin:{AUTO_HOME}/.cargo/bin:/opt/homebrew/bin:/u
 PATH = f"{HOME}/.local/bin:{HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 os.environ["PATH"] = PATH
 
+GHOSTTY = "/Applications/Ghostty.app"
+NO_UI = os.environ.get("AUTOPILOT_NO_UI", "") == "1"
 TRIAGE_MODEL = os.environ.get("AUTOPILOT_TRIAGE_MODEL", "gemini-4-neon-high")
 IMPL_MODEL = os.environ.get("AUTOPILOT_IMPL_MODEL", "gemini-4-carbon-high")
 REVIEW_MODEL = os.environ.get("AUTOPILOT_REVIEW_MODEL", "")
@@ -63,8 +66,18 @@ TEST_TIMEOUT = 40 * 60
 NAME_PREFIX = re.compile(r"^(\d{1,2}:\d{2})\s*[^：:]{1,24}[：:]")
 
 
+CUR_LIVE = None   # 当前任务的实时窗口；log() 同时写进去
+
+
 def log(msg: str) -> None:
     print(f"{time.strftime('%F %T')} [autopilot] {msg}", flush=True)
+    if CUR_LIVE is not None:
+        CUR_LIVE.say(msg)
+
+
+def live_line(text: str) -> None:
+    if CUR_LIVE is not None:
+        CUR_LIVE.line("  \033[2m" + text[:400] + "\033[0m")
 
 
 # ---------- 配置与状态 ----------
@@ -124,22 +137,49 @@ def post_event(n: int, event: str, **kw) -> None:
 
 
 # ---------- 进程 ----------
+def _stop(p: subprocess.Popen) -> None:
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+        time.sleep(20)
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def run(args: list[str], cwd: str | None = None, timeout: float = 600, logf: str | None = None,
-        stdin: str | None = None, env: dict | None = None) -> tuple[int, str]:
+        stdin: str | None = None, env: dict | None = None, on_line=None) -> tuple[int, str]:
+    """on_line 给了就逐行读输出并回调（实时窗口用），否则一次读完。"""
     p = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                          start_new_session=True, env=env)
-    try:
-        out, _ = p.communicate(stdin.encode() if stdin is not None else None, timeout=timeout)
-        rc = p.returncode
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGTERM)
+    if on_line is None:
         try:
-            out, _ = p.communicate(timeout=20)
+            out, _ = p.communicate(stdin.encode() if stdin is not None else None, timeout=timeout)
+            rc = p.returncode
         except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            out, _ = p.communicate()
-        rc = 124
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                out, _ = p.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                out, _ = p.communicate()
+            rc = 124
+    else:
+        timer = threading.Timer(timeout, _stop, (p,))
+        timer.daemon = True
+        timer.start()
+        chunks = []
+        for raw in p.stdout:
+            chunks.append(raw)
+            try:
+                on_line(raw.decode("utf-8", "replace").rstrip("\n"))
+            except Exception:
+                pass
+        p.wait()
+        timer.cancel()
+        rc = 124 if p.returncode in (-signal.SIGTERM, -signal.SIGKILL) else p.returncode
+        out = b"".join(chunks)
     text = (out or b"").decode("utf-8", "replace")
     if logf:
         with open(logf, "a", encoding="utf-8") as f:
@@ -269,21 +309,100 @@ def render(name: str, **kw) -> str:
     return text
 
 
-def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, timeout: int, logf: str) -> dict:
+class Live:
+    """一个任务一份实时日志，并弹一个 Ghostty 窗口跟着看；任务结束 60 秒后窗口自己关。"""
+
+    def __init__(self, title: str, slug: str):
+        os.makedirs(LOGS, exist_ok=True)
+        self.path = os.path.join(LOGS, f"live-{slug}-{time.strftime('%m%d-%H%M%S')}.log")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(f"\033[1;36m{'=' * 60}\n  {title}\n{'=' * 60}\033[0m\n\n")
+        self._open_window(title)
+
+    def _open_window(self, title: str) -> None:
+        if NO_UI or not os.path.isdir(GHOSTTY):
+            return
+        watch = os.path.join(WORK, "watch.sh")
+        with open(watch, "w", encoding="utf-8") as f:
+            f.write('#!/bin/bash\nLIVE="$1"\nclear\ntail -n +1 -f "$LIVE" &\nT=$!\n'
+                    'while [ ! -f "$LIVE.done" ]; do sleep 1; done\nsleep 1\nkill "$T" 2>/dev/null\n'
+                    "printf '\\n\\033[2m窗口 60 秒后自动关闭，按回车立即关闭\\033[0m\\n'\nread -t 60 _\nexit 0\n")
+        os.chmod(watch, 0o755)
+        subprocess.Popen(["open", "-na", GHOSTTY, "--args", f"--title={title}", "-e", "/bin/bash", watch, self.path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def say(self, text: str) -> None:
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(f"\033[2m{time.strftime('%H:%M:%S')}\033[0m {text}\n")
+
+    def line(self, text: str) -> None:
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+
+    def close(self, text: str) -> None:
+        self.say(text)
+        open(self.path + ".done", "w").close()
+
+
+def _tool_arg(info: dict) -> str:
+    params = info.get("parameters") or {}
+    for k in ("CommandLine", "Path", "AbsolutePath", "DirectoryPath", "Query", "Pattern", "SearchPath", "Url"):
+        if params.get(k):
+            return str(params[k])
+    return " ".join(f"{k}={v}" for k, v in list(params.items())[:2])
+
+
+def fmt_agy(ev: dict) -> str | None:
+    """agy stream-json 的一行事件转成给人看的一行。"""
+    kind = ev.get("event")
+    if kind == "init":
+        return f"\033[1m▶ agy 启动\033[0m（{(ev.get('init') or {}).get('model', '')}）"
+    if kind == "result":
+        r = ev.get("result") or {}
+        tok = (r.get("usage") or {}).get("total_tokens", 0)
+        return f"\033[1;32m✓ agy 结束\033[0m {r.get('status')}，{int(r.get('duration_seconds') or 0)} 秒，{tok} tokens"
+    s = ev.get("step_update") or {}
+    typ, st = s.get("step_type"), s.get("state")
+    if typ == "tool" and st == "ACTIVE":
+        arg = _tool_arg(s.get("tool_info") or {}).replace("\n", " ")
+        return f"  \033[33m🔧 {s.get('tool_name')}\033[0m {arg[:200]}"
+    if typ == "tool" and st == "DONE" and s.get("tool_name") == "run_command":
+        m = re.search(r"exited with code (\d+)", (s.get("tool_info") or {}).get("output") or "")
+        return f"     ↳ 退出码 {m.group(1)}" if m else None
+    if typ == "agent_response" and st == "DONE" and (s.get("text_delta") or "").strip():
+        text = s["text_delta"].strip()
+        return "  💬 " + (text if len(text) < 1500 else text[:1500] + "…").replace("\n", "\n     ")
+    return None
+
+
+def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, timeout: int, logf: str,
+             live: Live | None = None) -> dict:
     args = ["agy", "-p", prompt, "--model", model, "--sandbox", "--dangerously-skip-permissions",
-            "--add-dir", inbox, "--output-format", "json", "--print-timeout", f"{timeout - 60}s"]
+            "--add-dir", inbox, "--output-format", "stream-json", "--print-timeout", f"{timeout - 60}s"]
     if schema:
         dst = os.path.join(inbox, os.path.basename(schema))
         shutil.copy(schema, dst)
         os.chmod(dst, 0o644)
         args += ["--json-schema", dst]
-    rc, out = as_auto(args, cwd=cwd, timeout=timeout, logf=logf)
-    start = out.find("{")
-    try:
-        res = json.loads(out[start:]) if start >= 0 else {}
-    except ValueError:
-        res = {}
-    if rc != 0 or res.get("status") not in (None, "SUCCESS"):
+    res: dict = {}
+    live = live or CUR_LIVE
+
+    def on_line(line: str) -> None:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            if live and line.strip():
+                live.line("  " + line[:300])
+            return
+        if ev.get("event") == "result":
+            res.update(ev.get("result") or {})
+        if live:
+            text = fmt_agy(ev)
+            if text:
+                live.line(text)
+
+    rc, out = as_auto(args, cwd=cwd, timeout=timeout, logf=logf, on_line=on_line)
+    if rc != 0 or res.get("status") != "SUCCESS":
         raise RuntimeError(f"agy 失败（rc={rc}）：{(res.get('response') or out)[-400:]}")
     return res
 
@@ -322,13 +441,38 @@ def gate(t: dict, deny: list[str]) -> tuple[str, list[str]]:
 
 
 # ---------- 分诊 ----------
+def with_live(title: str, slug: str, fn, *args):
+    """一个任务一个实时窗口；嵌套调用（修复前先补分诊）共用外层窗口。"""
+    global CUR_LIVE
+    if CUR_LIVE is not None:
+        return fn(*args)
+    CUR_LIVE = Live(title, slug)
+    end = "任务结束"
+    try:
+        return fn(*args)
+    except Exception as e:
+        end = f"任务出错：{e}"
+        raise
+    finally:
+        live, CUR_LIVE = CUR_LIVE, None
+        live.close(end)
+
+
 def triage(it: dict, q: dict, st: dict) -> dict | None:
+    return with_live(f"浮汐自动驾驶 · 分诊 FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-triage",
+                     _triage, it, q, st)
+
+
+def _triage(it: dict, q: dict, st: dict) -> dict | None:
     n = it["id"]
     logf = os.path.join(LOGS, f"fb-{n}-triage-{time.strftime('%m%d%H%M')}.log")
     log(f"FB-{n} 开始分诊：{it.get('title')}")
     try:
+        log("准备材料：反馈原话、截图、仓库近况")
         inbox = prepare_inbox(it, q["repo"], logf)
+        log("准备 main 分支只读检出")
         wt = auto_checkout("triage", None, logf)
+        log(f"agy 分诊中（{TRIAGE_MODEL}）")
         prompt = render("triage.md", repo=q["repo"], code=it.get("code") or f"FB-{n}", inbox=inbox,
                         deny="、".join(q.get("deny_paths") or []))
         res = agy_json(prompt, wt, inbox, TRIAGE_MODEL, os.path.join(SRC_DIR, "triage.schema.json"),
@@ -348,6 +492,9 @@ def triage(it: dict, q: dict, st: dict) -> dict | None:
     g, why = gate(t, q.get("deny_paths") or [])
     post_event(n, "triage", triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL)
     log(f"FB-{n} 分诊：{t.get('decision')} → {g} {why}")
+    zh = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要群友补信息", "reply": "回复就行", "ignore": "不用处理"}
+    log(f"结论：{zh.get(g, g)}" + (f"（规则拦下：{'；'.join(why)}）" if why else "") + f"。{t.get('reason', '')[:200]}")
+    log("卡片已交给浮汐私聊主人")
     return t
 
 
@@ -380,7 +527,8 @@ def notes_of(wt: str) -> str:
 
 
 def run_tests(wt: str, logf: str) -> tuple[bool, str]:
-    rc, out = as_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf)
+    rc, out = as_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf,
+                      on_line=live_line)
     return rc == 0, out[-3000:]
 
 
@@ -450,6 +598,10 @@ def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list
 
 
 def work(it: dict, q: dict, st: dict) -> None:
+    with_live(f"浮汐自动驾驶 · 修复 FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-fix", _work, it, q, st)
+
+
+def _work(it: dict, q: dict, st: dict) -> None:
     n = it["id"]
     branch = f"autopilot/fb-{n}"
     logf = os.path.join(LOGS, f"fb-{n}-fix-{time.strftime('%m%d%H%M')}.log")
@@ -469,16 +621,22 @@ def work(it: dict, q: dict, st: dict) -> None:
         with open(os.path.join(inbox, "triage.json"), "w", encoding="utf-8") as f:
             json.dump(t, f, ensure_ascii=False, indent=1)
         os.chmod(os.path.join(inbox, "triage.json"), 0o644)
+        log(f"issue #{issue}，准备工作区 {branch}")
         wt = auto_checkout(f"fb-{n}", branch, logf)
-        rc, out = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800, logf=logf)
+        log("装依赖（pnpm install）")
+        rc, out = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800, logf=logf,
+                          on_line=live_line)
         if rc != 0:
             raise Stuck(f"pnpm install 失败：{out[-200:]}")
         extra, rv, tests_ok, tests = "", {}, False, ""
         for rnd in (1, 2):
+            log(f"第 {rnd} 轮：agy 写代码（{IMPL_MODEL}）")
             implement_round(it, q, t, wt, inbox, issue, extra, logf)
             if not auto_commits(wt, logf):
                 raise Stuck(notes_of(wt) or "agent 没有提交任何修改，也没留说明")
+            log("跑测试：pnpm test:changed --since origin/main")
             tests_ok, tests = run_tests(wt, logf)
+            log("测试" + ("通过" if tests_ok else "没过"))
             if not tests_ok:
                 if rnd == 1:
                     extra = f"## 上一轮的测试没过，先修好\n\n```\n{tests[-2500:]}\n```"
@@ -491,7 +649,9 @@ def work(it: dict, q: dict, st: dict) -> None:
                 raise Stuck("改到了禁区：" + "、".join(bad[:5]))
             if lines > MAX_DIFF_LINES:
                 raise Stuck(f"改动 {lines} 行，超过 {MAX_DIFF_LINES} 行上限")
+            log(f"交叉审查：Claude 读 diff（{len(files)} 个文件，{lines} 行）")
             rv = review(it, t, tests, diff, logf)
+            log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
             if rv.get("suspicious") or rv["verdict"] == "reject":
                 raise Stuck(f"交叉审查拒绝：{rv.get('summary')}")
             if rv["verdict"] == "request_changes" and rnd == 1:
@@ -500,6 +660,7 @@ def work(it: dict, q: dict, st: dict) -> None:
             break
         if rv.get("verdict") != "approve":
             raise Stuck(f"两轮后审查仍要求修改：{rv.get('summary')}")
+        log("推分支、开 draft PR")
         rc, out = git("push", "-q", "-f", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
         if rc != 0:
             raise Stuck(f"推送失败：{out[-200:]}")

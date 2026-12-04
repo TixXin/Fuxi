@@ -11,6 +11,9 @@ const routes = require('../src/http/routes');
 // 链接阅读增强：替换上游 links 模块导出的 describeLink / formatForPrompt（见 links.js）
 require('./links').install();
 
+// 看图关思考增强：避免 deepseek-flash / glm-4.6v-flash 思考吃光 max_tokens 导致空响应（见 vision.js）
+require('./vision').install();
+
 // 主人私聊须知：包一层 context.buildTurns（见 owner.js）
 require('./owner').install();
 

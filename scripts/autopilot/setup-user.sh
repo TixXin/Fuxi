@@ -74,6 +74,7 @@ if [ ! -x "/Users/${AUTO}/.cargo/bin/cargo" ]; then
   as_auto sh -c 'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path' >/dev/null
   echo "装了 rustup"
 fi
+as_auto sh -c 'printf "%s\n" "export PATH=\"\$HOME/.local/bin:\$HOME/.cargo/bin:/opt/homebrew/bin:\$PATH\"" > "$HOME/.zprofile"'
 as_auto git config --global user.name "Fuxi Autopilot"
 as_auto git config --global user.email "autopilot@fuxi.invalid"
 

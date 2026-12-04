@@ -405,6 +405,8 @@ class Autopilot:
             it = self.b.feedback.get(iid)
             if not it or it.get("status") == "ignored":
                 continue
+            if self.ap(it).get("beta_notified_tag") == tag:
+                continue
             for chat in it.get("chats") or []:
                 if is_fb_group(chat):
                     by_chat.setdefault(chat, []).append(it)
@@ -437,6 +439,8 @@ class Autopilot:
                     + "\n在 设置 → 关于 → 版本 里切到「测试版」通道即可更新体验，还有问题随时在群里说～")
             job = self.b.send(SendJob(chat=chat, text=text, at=at, source="api"))
             if job.ok:
+                for it in its:
+                    self._set(it, beta_notified_tag=tag)
                 if outreach is not None and hasattr(outreach, "bot_posted"):
                     outreach.bot_posted(chat, now)
                 log.info("自动 beta 通知 %s 已发到 %s（%d 条）", tag, chat, len(its))
@@ -582,7 +586,7 @@ class Autopilot:
                 self._set(it, outbox=box, card_queued_at=sent)
             else:
                 self._set(it, outbox=box, **({"notified_at": sent} if sent else {}))
-        self._send_box(fb.fb_code(it["id"]), lambda: self.ap(it).get("outbox") or [], put, now)
+        self._send_box(item_code(it), lambda: self.ap(it).get("outbox") or [], put, now)
 
     def notice(self, text: str, now: float | None = None) -> None:
         """不属于某条反馈的私聊（beta 车次），同样先进持久发件箱。"""
@@ -635,10 +639,13 @@ class Autopilot:
         else:
             threading.Thread(target=go, name=f"autopilot-dm-{key}", daemon=True).start()
 
+    def _all_items(self) -> list[dict]:
+        return list(self.b.feedback.items) + self._all_gh_views()
+
     def resend_pending(self, now: float | None = None) -> int:
         now = now or time.time()
         n = 0
-        for it in self.b.feedback.items:
+        for it in self._all_items():
             ap = self.ap(it)
             if (ap.get("stage") == "triaged" and not ap.get("notified_at") and not ap.get("outbox")
                     and not ap.get("card_queued_at") and (ap.get("triaged_at") or 0) > now - 86400):
@@ -667,7 +674,7 @@ class Autopilot:
         if not wait or self.mode() == "off":
             return []
         due = []
-        for it in self.b.feedback.items:
+        for it in self._all_items():
             ap = self.ap(it)
             if (ap.get("stage") != "pr" or not ap.get("silence_merge") or ap.get("auto_merge") or ap.get("merge_go")
                     or ap.get("merge_hold") or ap.get("rejected") or ap.get("outbox")):
@@ -679,21 +686,52 @@ class Autopilot:
             due.append(it["id"])
         return due
 
+    def _resolve_target(self, token: str) -> tuple[dict | None, str]:
+        """解析目标编号：51 / FB-51 查群反馈；GH-123 / #123 优先查仓库 issue，也兼容未加前缀的 issue 号。"""
+        s = (token or "").strip()
+        if not s:
+            return None, ""
+        m_gh = re.fullmatch(r"(?:gh-?|issue-?|i)(\d+)", s, re.I)
+        if m_gh:
+            num = int(m_gh.group(1))
+            return self.get_gh(num), gh_code(num)
+        m_fb = re.fullmatch(r"fb-?(\d+)", s, re.I)
+        if m_fb:
+            iid = int(m_fb.group(1))
+            return self.b.feedback.get(iid), fb.fb_code(iid)
+        m_hash = re.fullmatch(r"#(\d+)", s)
+        if m_hash:
+            num = int(m_hash.group(1))
+            gh = self.get_gh(num)
+            if gh is not None:
+                return gh, gh_code(num)
+            return self.b.feedback.get(num), fb.fb_code(num)
+        if s.isdigit():
+            num = int(s)
+            hit = self.b.feedback.get(num)
+            if hit is not None:
+                return hit, fb.fb_code(num)
+            gh = self.get_gh(num)
+            if gh is not None:
+                return gh, gh_code(num)
+            return None, fb.fb_code(num)
+        return None, ""
+
     def hold_merge(self, arg: str) -> str:
         parts = arg.strip().split()
-        iid = fb.parse_fb_id(parts[0]) if parts else None
-        if iid is None:
-            return "用法：/别合 51（或 FB-51）"
-        it = self.b.feedback.get(iid)
+        it, label = self._resolve_target(parts[0]) if parts else (None, "")
+        if not label:
+            return "用法：/别合 51（或 FB-51、#1234、GH-1234）"
         if not it:
-            return f"没有 {fb.fb_code(iid)}"
+            return f"没有 {label}"
+        code = item_code(it)
         ap = self.ap(it)
         if ap.get("stage") != "pr":
-            return f"{fb.fb_code(iid)} 现在没有等合并的 PR。"
+            return f"{code} 现在没有等合并的 PR。"
         self._set(it, merge_hold=True, merge_go=False)
         if ap.get("auto_merge"):
-            return f"{fb.fb_code(iid)} 的 PR #{ap.get('pr')} 已经开了自动合并，要停就在 GitHub 上关掉自动合并。"
-        return f"好，{fb.fb_code(iid)} 的 PR #{ap.get('pr')} 不自动合并，等你回「合并」。"
+            return f"{code} 的 PR #{ap.get('pr')} 已经开了自动合并，要停就在 GitHub 上关掉自动合并。"
+        return f"好，{code} 的 PR #{ap.get('pr')} 不自动合并，等你回「合并」。"
 
     # ---- 没回复就自动开工 ----
     def auto_go_wait(self) -> int:
@@ -722,7 +760,7 @@ class Autopilot:
         if not wait or self.mode() == "off":
             return []
         started = []
-        for it in self.b.feedback.items:
+        for it in self._all_items():
             ap = self.ap(it)
             if (ap.get("stage") != "triaged" or ap.get("go") or ap.get("rejected") or ap.get("decided") == "hold"
                     or ap.get("gate") not in ("auto_fix", "propose")
@@ -733,28 +771,34 @@ class Autopilot:
             seen = self.seen_at(it, now)
             if not seen or now - seen < wait:
                 continue
+            ref = item_cmd_ref(it)
             self._set(it, go=True, auto_go=True, stage="approved",
                       note=ap.get("note") or "主人没回复，按分诊推荐的方案做；要取舍的地方选最稳妥、改动最小的，并在提交说明里写清选了什么")
-            self._notify(it, f"🤖 {fb.fb_code(it['id'])} 等了 {_dur(wait)}没回复，按推荐方案开工了：{it.get('title', '')}\n"
-                             f"不想做回 /别做 {it['id']}（正在跑的这一轮会做完，不会自动合并）", now)
+            self._notify(it, f"🤖 {item_code(it)} 等了 {_dur(wait)}没回复，按推荐方案开工了：{it.get('title', '')}\n"
+                             f"不想做回 /别做 {ref}（正在跑的这一轮会做完，不会自动合并）", now)
             started.append(it["id"])
         return started
 
     # ---- 文案 ----
     def card(self, it: dict, ap: dict) -> str:
         t = ap.get("triage") or {}
-        code = fb.fb_code(it["id"])
+        is_gh = it.get("source") == "github"
+        code = item_code(it)
+        ref = item_cmd_ref(it)
         gate = ap.get("gate") or "propose"
         head = f"🤖 {code} 分诊：{DECISIONS.get(gate, gate)}"
         wait = self.auto_go_wait()
         later = f"，{_dur(wait)}没回复就按推荐方案自动开工" if wait else ""
         if gate == "auto_fix" and self.mode() not in FIXING:
-            head += f"（当前模式只分诊，回 /做 {it['id']} 开工{later}）"
+            head += f"（当前模式只分诊，回 /做 {ref} 开工{later}）"
         bits = [KINDS.get(t.get("kind", ""), t.get("kind", "")), f"风险{LEVELS.get(t.get('risk', ''), '?')}",
                 f"改动{SIZES.get(t.get('effort', ''), '?')}", f"把握 {int(round(t.get('confidence', 0) * 100))}%"]
         if t.get("product_call"):
             bits.append("涉及取舍")
-        lines = [head, f"{it.get('title', '')}（提到 {it.get('count', 1)} 次）", "判断：" + "，".join(b for b in bits if b)]
+        sub = f"{it.get('title', '')}（GitHub @{it.get('author') or '?'}）" if is_gh else f"{it.get('title', '')}（提到 {it.get('count', 1)} 次）"
+        lines = [head, sub, "判断：" + "，".join(b for b in bits if b)]
+        if is_gh and it.get("html_url"):
+            lines.append(it["html_url"])
         if t.get("duplicate_of"):
             lines.append(f"重复：{t['duplicate_of']}")
         if t.get("fixed_in"):
@@ -765,31 +809,34 @@ class Autopilot:
             lines.append("规则拦下：" + "；".join(ap["gate_why"]))
         plan = t.get("plan") or []
         if plan and gate in ("auto_fix", "propose"):
+            more = f"\n（共 {len(plan)} 步）" if is_gh else f"\n（共 {len(plan)} 步，/fb {it['id']} 看全部）"
             lines.append("方案：\n" + "\n".join(f"{i}. {_clip(p, 70)}" for i, p in enumerate(plan[:3], 1))
-                         + (f"\n（共 {len(plan)} 步，/fb {it['id']} 看全部）" if len(plan) > 3 else ""))
+                         + (more if len(plan) > 3 else ""))
         if t.get("question") and gate == "needs_info":
-            lines.append(f"建议在群里问：{t['question']}")
+            lines.append(("建议在 issue 里问：" if is_gh else "建议在群里问：") + str(t["question"]))
         if t.get("reply_draft") and gate in ("reply", "needs_info"):
-            lines.append(f"群回复草稿：{t['reply_draft']}")
+            lines.append(("issue 回复草稿：" if is_gh else "群回复草稿：") + str(t["reply_draft"]))
         d = ap.get("decided")
         if d:
             lines.append(f"🧠 决策 agent：{VERDICTS.get(d, d)}。{ap.get('decided_reason') or ''}"
                          + (f"\n选的方案：{ap['decided_choice']}" if d == "go" and ap.get("decided_choice") else ""))
         if d == "go":
-            lines.append(f"已排队开工，出了 PR 告诉你；不想做回 /别做 {it['id']}")
+            lines.append(f"已排队开工，出了 PR 告诉你；不想做回 /别做 {ref}")
         elif d == "skip":
-            lines.append(f"不做了；要做回 /做 {it['id']}")
+            lines.append(f"不做了；要做回 /做 {ref}")
         elif d == "hold":
-            lines.append(f"这条要你定：回 /做 {it['id']} 开工（可带补充说明），/别做 {it['id']} 跳过")
+            lines.append(f"这条要你定：回 /做 {ref} 开工（可带补充说明），/别做 {ref} 跳过")
         elif gate == "propose":
-            lines.append(f"回 /做 {it['id']} 开工（可带补充说明），/别做 {it['id']} 跳过" + later)
+            lines.append(f"回 /做 {ref} 开工（可带补充说明），/别做 {ref} 跳过" + later)
         elif gate == "auto_fix" and self.mode() in FIXING:
             tail = "，CI 过了自动合并" if self.mode() in ("merge", "beta") else ""
-            lines.append(f"已排队自动修，出了 PR 告诉你{tail}；不想修回 /别做 {it['id']}")
+            lines.append(f"已排队自动修，出了 PR 告诉你{tail}；不想修回 /别做 {ref}")
         return "\n".join(lines)
 
     def _pr_text(self, it: dict, ap: dict) -> str:
-        lines = [f"🤖 {fb.fb_code(it['id'])} 出了 draft PR #{ap.get('pr')}：{it.get('title', '')}"]
+        code = item_code(it)
+        ref = item_cmd_ref(it)
+        lines = [f"🤖 {code} 出了 draft PR #{ap.get('pr')}：{it.get('title', '')}"]
         if ap.get("tests"):
             lines.append(f"自测：{ap['tests']}")
         if ap.get("review"):
@@ -803,7 +850,7 @@ class Autopilot:
         else:
             lines.append("看过没问题回「合并」。" + (f"（没开自动合并：{ap['why_manual']}）" if ap.get("why_manual") else ""))
             if ap.get("silence_merge"):
-                lines.append(f"{_dur(self.merge_wait())}没回复就开自动合并（CI 全过才合）；不想合回 /别合 {it['id']}")
+                lines.append(f"{_dur(self.merge_wait())}没回复就开自动合并（CI 全过才合）；不想合回 /别合 {ref}")
         return "\n".join(lines)
 
     # ---- 主人指令 ----
@@ -830,25 +877,25 @@ class Autopilot:
                     self.b.cfg.set("autopilot_mode", k)
                     return f"自动驾驶模式：{zh}"
             return "模式只能是：" + " / ".join(f"{k}（{v}）" for k, v in MODES.items())
-        return "用法：/autopilot [状态|暂停|恢复|模式 off/triage/pr/merge/beta]；/做 N 批准开工；/别做 N 跳过"
+        return "用法：/autopilot [状态|暂停|恢复|模式 off/triage/pr/merge/beta]；/做 N 或 #issue 批准开工；/别做 N 跳过"
 
     def status(self, now: float | None = None) -> str:
         now = now or time.time()
-        items = self.b.feedback.items
+        items = self._all_items()
         recent = [it for it in items if (self.ap(it).get("triaged_at") or 0) > now - 7 * 86400]
         by_gate: dict[str, int] = {}
         for it in recent:
             g = self.ap(it).get("gate") or "?"
             by_gate[g] = by_gate.get(g, 0) + 1
-        running = [fb.fb_code(it["id"]) for it in items if self.ap(it).get("stage") == "running"]
-        waiting = [fb.fb_code(it["id"]) for it in items
+        running = [item_code(it) for it in items if self.ap(it).get("stage") == "running"]
+        waiting = [item_code(it) for it in items
                    if self.ap(it).get("gate") == "propose" and not self.ap(it).get("go")
                    and not self.ap(it).get("rejected") and self.ap(it).get("stage") == "triaged"
                    and it.get("status") != "ignored"]
-        prs = [f"{fb.fb_code(it['id'])}→#{self.ap(it)['pr']}" + ("（自动合并中）" if self.ap(it).get("auto_merge") else "")
+        prs = [f"{item_code(it)}→#{self.ap(it)['pr']}" + ("（自动合并中）" if self.ap(it).get("auto_merge") else "")
                for it in items
                if self.ap(it).get("stage") == "pr" and (self.ap(it).get("finished_at") or 0) > now - 7 * 86400]
-        merged = [f"{fb.fb_code(it['id'])}→#{self.ap(it)['pr']}" for it in items if self.ap(it).get("stage") == "merged"]
+        merged = [f"{item_code(it)}→#{self.ap(it)['pr']}" for it in items if self.ap(it).get("stage") == "merged"]
         cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
         lines = [f"自动驾驶：{MODES[self.mode()]}；今天开工 {self.started_today(now)}/{cap}",
                  "近 7 天分诊：" + ("，".join(f"{DECISIONS.get(k, k)} {v}" for k, v in by_gate.items()) or "无")]
@@ -870,27 +917,27 @@ class Autopilot:
 
     def approve(self, arg: str, go: bool = True) -> str:
         parts = arg.strip().split(maxsplit=1)
-        iid = fb.parse_fb_id(parts[0]) if parts else None
+        it, label = self._resolve_target(parts[0]) if parts else (None, "")
         cmd = "/做" if go else "/别做"
-        if iid is None:
-            return f"用法：{cmd} 51（或 FB-51）" + ("，后面可以带补充说明" if go else "")
-        it = self.b.feedback.get(iid)
+        if not label:
+            return f"用法：{cmd} 51（或 FB-51、#1234、GH-1234）" + ("，后面可以带补充说明" if go else "")
         if not it:
-            return f"没有 {fb.fb_code(iid)}"
+            return f"没有 {label}"
+        code = item_code(it)
         ap = self.ap(it)
         if not go:
             self._set(it, go=False, rejected=True, merge_hold=True, merge_go=False)
-            return f"{fb.fb_code(iid)} 不自动处理了。" + ("（正在跑的这一轮会做完）" if ap.get("stage") == "running" else "")
+            return f"{code} 不自动处理了。" + ("（正在跑的这一轮会做完）" if ap.get("stage") == "running" else "")
         if it.get("status") == "ignored":
-            return f"{fb.fb_code(iid)} 已忽略，先 fuxi-fb unignore {iid}。"
+            return f"{code} 已忽略，先 fuxi-fb unignore {it['id']}。"
         if ap.get("stage") == "running":
-            return f"{fb.fb_code(iid)} 已经在修了。"
+            return f"{code} 已经在修了。"
         if ap.get("stage") == "pr":
-            return f"{fb.fb_code(iid)} 已经出了 draft PR #{ap.get('pr')}，要重做先在 GitHub 上关掉它。"
+            return f"{code} 已经出了 draft PR #{ap.get('pr')}，要重做先在 GitHub 上关掉它。"
         if ap.get("stage") in ("merged", "released"):
-            return f"{fb.fb_code(iid)} 的 PR #{ap.get('pr')} 已经合并了。"
+            return f"{code} 的 PR #{ap.get('pr')} 已经合并了。"
         if self.mode() == "off":
             return "自动驾驶关着，先 /autopilot 恢复。"
         note = parts[1].strip() if len(parts) > 1 else ""
         self._set(it, go=True, rejected=False, note=_clip(note, 300), stage="approved")
-        return f"好，{fb.fb_code(iid)} 排上了，Mac 几分钟内开工，出了 draft PR 告诉你。"
+        return f"好，{code} 排上了，Mac 几分钟内开工，出了 draft PR 告诉你。"

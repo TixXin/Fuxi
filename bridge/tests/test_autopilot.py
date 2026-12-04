@@ -21,16 +21,29 @@ def item(iid=51, **kw):
 
 
 class FakeBridge:
-    def __init__(self, items):
+    def __init__(self, items, gh_issues=None, gh_fixes=None, feedback_groups=None):
         d = tempfile.mkdtemp()
         self.cfg = settings.Settings(os.path.join(d, "settings.json"), {})
         self.feedback = fb.Feedback(os.path.join(d, "feedback"), complete=None, fuyu=None)
         self.feedback.items = items
         self.sent = []
-        self.fuyu = type("F", (), {"repo": "TixXin/Fuyu"})()
+        self.sent_jobs = []
+        self._feedback_groups = set(feedback_groups or ())
+        if self._feedback_groups:
+            self.cfg.set("feedback_groups", sorted(self._feedback_groups))
+        _fixes = dict(gh_fixes or {})
+        _issues = {int(i["number"]): i for i in (gh_issues or [])}
+        self.fuyu = type("F", (), {
+            "repo": "TixXin/Fuyu",
+            "issues": _issues,
+            "fixes_for": staticmethod(lambda num: list(_fixes.get(int(num), []))),
+        })()
         self.autopilot = ap_mod.Autopilot(self, os.path.join(d, "autopilot.json"))
         self.autopilot.sync_send = True
         self.send_ok = True
+
+    def is_feedback_group(self, chat):
+        return chat in self._feedback_groups
 
     def notify_owner(self, text, now=None):
         self.sent.append(text)
@@ -44,6 +57,7 @@ class FakeBridge:
         job.error = "" if self.send_ok else "微信掉线"
         if self.send_ok:
             self.sent.append(job.text)
+            self.sent_jobs.append(job)
         return job
 
 
@@ -459,6 +473,122 @@ class HandlerTest(unittest.TestCase):
             handlers.feedback_autopilot(b, 51, "autopilot", {"event": "nope"})
         with self.assertRaises(handlers.HandlerError):
             handlers.feedback_autopilot(b, 99, "autopilot", {"event": "start"})
+
+
+def gh_issue(num=1234, **kw):
+    base = {
+        "number": num,
+        "title": "深色模式下设置页分割线看不清",
+        "body": "在 macOS 深色模式下，设置页分割线对比度太低",
+        "state": "open",
+        "labels": ["bug"],
+        "user": "alice",
+        "created_at": "2026-12-03T10:00:00Z",
+        "updated_at": "2026-12-03T10:00:00Z",
+        "html_url": f"https://github.com/TixXin/Fuyu/issues/{num}",
+        "comments": 0,
+    }
+    return {**base, **kw}
+
+
+class GitHubIssueTest(unittest.TestCase):
+    def test_gh_issues_enter_triage_queue_and_filters_apply(self):
+        issues = [
+            gh_issue(1234),
+            gh_issue(1235, labels=["from-wechat"]),
+            gh_issue(1236, labels=["wontfix"]),
+            gh_issue(1237, labels=["fixed-in-beta"]),
+            gh_issue(1238, user="dependabot[bot]"),
+            gh_issue(1239, created_at="2026-11-01T00:00:00Z", updated_at="2026-11-01T00:00:00Z"),
+            gh_issue(1240),  # 已有 FB-51 关联
+            gh_issue(1241),  # 已有 PR
+            gh_issue(1242, state="closed"),
+        ]
+        b = FakeBridge(
+            [item(51, issue=1240, status="fixed")],
+            gh_issues=issues,
+            gh_fixes={1241: [{"number": 1500, "state": "open"}]},
+        )
+        q = b.autopilot.queue(NOW)
+        self.assertEqual([(r["source"], r["id"]) for r in q["triage"]], [("github", 1234)])
+        self.assertEqual(q["triage"][0]["code"], "GH-1234")
+        b.cfg.set("autopilot_github_issues", False)
+        self.assertEqual(b.autopilot.queue(NOW)["triage"], [])
+
+    def test_gh_full_lifecycle_and_owner_commands(self):
+        b = FakeBridge([item(51)], gh_issues=[gh_issue(1234)])
+        b.cfg.set("autopilot_mode", "beta")
+        b.autopilot.record_gh(1234, {"event": "triage", "triage": TRIAGE, "gate": "propose"}, now=NOW)
+        self.assertIn("GH-1234 分诊：先问你", b.sent[-1])
+        self.assertIn("/做 #1234", b.sent[-1])
+        b.autopilot.record_gh(1234, {"event": "gh_replied"}, now=NOW + 5)
+        self.assertTrue(b.autopilot.get_gh(1234)["autopilot"]["gh_replied"])
+
+        reply = b.autopilot.approve("#1234 用柔和边框色", go=True)
+        self.assertIn("GH-1234", reply)
+        q = b.autopilot.queue(NOW + 10)
+        self.assertEqual([(r["source"], r["id"]) for r in q["work"]], [("github", 1234)])
+        self.assertEqual(b.autopilot.get_gh(1234)["autopilot"]["note"], "用柔和边框色")
+
+        b.autopilot.record_gh(1234, {"event": "start", "branch": "autopilot/gh-1234"}, now=NOW + 20)
+        self.assertEqual(b.autopilot.started_today(NOW + 20), 1)
+        b.autopilot.record_gh(1234, {"event": "pr", "pr": 1501, "url": "https://x/1501",
+                                     "auto_merge": False, "reviewed_sha": "sha1111"}, now=NOW + 30)
+        w = b.autopilot.queue(NOW + 40)["watch"][0]
+        self.assertEqual(w["source"], "github")
+        self.assertEqual(w["id"], 1234)
+        self.assertEqual(w["reviewed_sha"], "sha1111")
+
+        self.assertIn("GH-1234", b.autopilot.hold_merge("GH-1234"))
+        self.assertFalse(b.autopilot.queue(NOW + 200)["watch"][0]["merge_go"])
+
+        b.autopilot.record_gh(1234, {"event": "ci_fix_pushed", "reviewed_sha": "sha2222", "reason": "修单测"},
+                              now=NOW + 210)
+        self.assertEqual(b.autopilot.queue(NOW + 220)["watch"][0]["reviewed_sha"], "sha2222")
+
+        b.autopilot.record_gh(1234, {"event": "merged", "sha": "merge999"}, now=NOW + 300)
+        q = b.autopilot.queue(NOW + 310)
+        self.assertEqual(q["watch"], [])
+        self.assertEqual(q["merged"][0], {
+            "id": 1234,
+            "source": "github",
+            "issue": 1234,
+            "pr": 1501,
+            "sha": "merge999",
+            "title": "深色模式下设置页分割线看不清",
+        })
+        self.assertIn("GH-1234→#1501", b.autopilot.status(NOW + 310))
+
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.3", "items": [51], "gh_items": [1234]},
+                         now=NOW + 400)
+        self.assertEqual(b.feedback.get(51)["autopilot"]["released_in"], "v0.3.16-beta.3")
+        self.assertEqual(b.autopilot.get_gh(1234)["autopilot"]["released_in"], "v0.3.16-beta.3")
+        self.assertIn("FB-51、GH-1234", b.sent[-1])
+
+    def test_beta_release_notifies_wechat_feedback_group_and_respects_toggle(self):
+        b = FakeBridge([item(51)], feedback_groups={"g@chatroom"})
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.3", "items": [51]}, now=NOW)
+        group_jobs = [j for j in b.sent_jobs if j.chat == "g@chatroom"]
+        self.assertEqual(len(group_jobs), 1)
+        self.assertEqual(group_jobs[0].at, "小明")
+        self.assertIn("v0.3.16-beta.3", group_jobs[0].text)
+        self.assertIn("设置 → 关于 → 版本", group_jobs[0].text)
+        # 同一版本不重复通知
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.3", "items": [51]}, now=NOW + 60)
+        self.assertEqual(len([j for j in b.sent_jobs if j.chat == "g@chatroom"]), 1)
+
+        # 关闭开关时不回群
+        b2 = FakeBridge([item(51)], feedback_groups={"g@chatroom"})
+        b2.cfg.set("autopilot_beta_notify", False)
+        b2.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.3", "items": [51]}, now=NOW)
+        self.assertEqual([j for j in b2.sent_jobs if j.chat == "g@chatroom"], [])
+
+    def test_reviewed_sha_exposed_and_updated_for_feedback_item(self):
+        b = FakeBridge([item(51)])
+        b.autopilot.record(51, {"event": "pr", "pr": 1440, "auto_merge": True, "reviewed_sha": "aaa111"}, now=NOW)
+        self.assertEqual(b.autopilot.queue(NOW + 10)["watch"][0]["reviewed_sha"], "aaa111")
+        b.autopilot.record(51, {"event": "ci_fix_pushed", "reviewed_sha": "bbb222"}, now=NOW + 20)
+        self.assertEqual(b.autopilot.queue(NOW + 30)["watch"][0]["reviewed_sha"], "bbb222")
 
 
 if __name__ == "__main__":

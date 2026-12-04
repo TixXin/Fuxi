@@ -141,6 +141,12 @@ def serve(bridge: "Bridge") -> None:
                 return self._json(200, {"ok": True, "nodes": snap, "active": active})
             if u.path == "/autopilot":
                 return self._json(200, {"ok": True, **bridge.autopilot.queue()})
+            m_ap_gh_get = re.fullmatch(r"/autopilot/github/(\d+)", u.path)
+            if m_ap_gh_get:
+                row = bridge.autopilot.get_gh(int(m_ap_gh_get.group(1)))
+                if not row:
+                    return self._json(404, {"ok": False, "error": f"仓库缓存里没有 issue #{m_ap_gh_get.group(1)}"})
+                return self._json(200, {"ok": True, "item": row})
             if u.path == "/feedback":
                 qs = parse_qs(u.query)
                 days = max(1, min(int((qs.get("days") or ["14"])[0]), 90))
@@ -351,6 +357,15 @@ def serve(bridge: "Bridge") -> None:
                     return
                 try:
                     return self._json(200, {"ok": True, **bridge.autopilot.beta(body)})
+                except ValueError as e:
+                    return self._json(400, {"ok": False, "error": str(e)})
+            m_ap_gh = re.fullmatch(r"/autopilot/github/(\d+)", path)
+            if m_ap_gh:
+                body = self._body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                if body is None:
+                    return
+                try:
+                    return self._json(200, {"ok": True, "autopilot": bridge.autopilot.record_gh(int(m_ap_gh.group(1)), body)})
                 except ValueError as e:
                     return self._json(400, {"ok": False, "error": str(e)})
             m_ap = re.fullmatch(r"/feedback/(\d+)/(autopilot|issue)", path)

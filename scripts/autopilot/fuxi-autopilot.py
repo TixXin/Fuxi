@@ -153,11 +153,28 @@ def api_retry(method: str, path: str, body: dict | None = None) -> dict:
             time.sleep(15)
 
 
-def post_event(n: int, event: str, **kw) -> None:
+def item_source(it: dict) -> str:
+    return "github" if it.get("source") == "github" else "feedback"
+
+
+def item_code(it: dict) -> str:
+    return f"GH-{it['id']}" if item_source(it) == "github" else f"FB-{it['id']}"
+
+
+def item_slug(it: dict) -> str:
+    return f"gh-{it['id']}" if item_source(it) == "github" else f"fb-{it['id']}"
+
+
+def item_branch(it: dict) -> str:
+    return f"autopilot/{item_slug(it)}"
+
+
+def post_event(n: int, event: str, source: str = "feedback", **kw) -> None:
     if DRY:
         log(f"（演练）跳过回写 {event}")
         return
-    api_retry("POST", f"/feedback/{n}/autopilot", {"event": event, **kw})
+    path = f"/autopilot/github/{n}" if source == "github" else f"/feedback/{n}/autopilot"
+    api_retry("POST", path, {"event": event, **kw})
 
 
 # ---------- 进程 ----------
@@ -255,37 +272,109 @@ def strip_names(q: str) -> str:
     return NAME_PREFIX.sub(r"\1：", q)
 
 
+GH_IMG_RE = re.compile(
+    r"https://(?:github\.com/user-attachments/assets/[A-Za-z0-9-]+|"
+    r"user-images\.githubusercontent\.com/\d+/[A-Za-z0-9_.-]+\.(?:png|jpe?g|gif|webp))",
+    re.I,
+)
+UNSAFE_GH_REPLY = re.compile(r"<\s*script|javascript:", re.I)
+
+
+def _download_gh_images(texts: list[str], media_dir: str, logf: str) -> None:
+    urls: list[str] = []
+    for txt in texts:
+        for u in GH_IMG_RE.findall(txt or ""):
+            if u not in urls:
+                urls.append(u)
+    for idx, url in enumerate(urls[:6], 1):
+        ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+            ext = ".png"
+        dst = os.path.join(media_dir, f"gh_img_{idx:02d}{ext}")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "fuxi-autopilot"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read(10 << 20)
+            if data:
+                with open(dst, "wb") as f:
+                    f.write(data)
+        except Exception as e:
+            log(f"下载 GitHub Issue 图片失败（{url[:60]}）：{e}")
+
+
+def fetch_gh_issue_full(repo: str, num: int, logf: str) -> dict:
+    rc, out = run(["gh", "issue", "view", str(num), "-R", repo, "--json",
+                   "number,title,body,author,labels,state,comments,createdAt,updatedAt,url"],
+                  timeout=60, logf=logf)
+    if rc != 0:
+        return {}
+    try:
+        return json.loads(out or "{}")
+    except ValueError:
+        return {}
+
+
 def prepare_inbox(it: dict, repo: str, logf: str) -> str:
     n = it["id"]
-    d = os.path.join(INBOX, f"fb-{n}")
+    src = item_source(it)
+    d = os.path.join(INBOX, item_slug(it))
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(os.path.join(d, "media"), mode=0o755)
     ap = it.get("autopilot") or {}
-    fbj = {k: it.get(k) for k in ("code", "category_zh", "title", "detail", "platform", "count", "status", "issue",
-                                   "fixed_in", "progress")}
-    fbj["quotes"] = [strip_names(q) for q in it.get("quotes") or []]
-    fbj["owner_note"] = ap.get("note") or ""
-    with open(os.path.join(d, "feedback.json"), "w", encoding="utf-8") as f:
-        json.dump(fbj, f, ensure_ascii=False, indent=1)
-    for m in it.get("media") or []:
-        name = os.path.basename(m.get("name") or "")
-        if not name:
-            continue
-        dst = os.path.join(d, "media", name)
-        try:
-            data = api("GET", f"/feedback/{n}/media/{urllib.parse.quote(name)}", timeout=180, raw=True)
-        except Exception as e:
-            log(f"FB-{n} 附件 {name} 下载失败：{e}")
-            continue
-        with open(dst, "wb") as f:
-            f.write(data)
-        if name.endswith(".mp4") and shutil.which("ffmpeg"):
-            stem = os.path.join(d, "media", name[:-4])
-            run(["ffmpeg", "-loglevel", "error", "-i", dst, "-vf", "fps=1", "-frames:v", "20", f"{stem}_f%02d.jpg"],
-                timeout=120, logf=logf)
-            os.remove(dst)
+    if src == "github":
+        live = fetch_gh_issue_full(repo, n, logf)
+        comments = [
+            {
+                "author": (c.get("author") or {}).get("login") or "",
+                "created_at": c.get("createdAt") or "",
+                "body": (c.get("body") or "")[:3000],
+            }
+            for c in (live.get("comments") or [])[-30:]
+        ]
+        body_text = (live.get("body") if live else it.get("detail")) or ""
+        fbj = {
+            "source": "github",
+            "code": f"GH-{n}",
+            "issue": n,
+            "title": (live.get("title") if live else it.get("title")) or "",
+            "state": (live.get("state") if live else "OPEN") or "OPEN",
+            "author": ((live.get("author") or {}).get("login") if live else it.get("author")) or "",
+            "labels": [lb.get("name") for lb in (live.get("labels") or []) if isinstance(lb, dict)] if live else list(it.get("labels") or []),
+            "url": (live.get("url") if live else it.get("html_url")) or "",
+            "body": body_text[:8000],
+            "comments": comments,
+            "owner_note": ap.get("note") or "",
+        }
+        with open(os.path.join(d, "feedback.json"), "w", encoding="utf-8") as f:
+            json.dump(fbj, f, ensure_ascii=False, indent=1)
+        _download_gh_images([body_text] + [c["body"] for c in comments], os.path.join(d, "media"), logf)
+    else:
+        fbj = {k: it.get(k) for k in ("code", "category_zh", "title", "detail", "platform", "count", "status", "issue",
+                                       "fixed_in", "progress")}
+        fbj["source"] = "feedback"
+        fbj["quotes"] = [strip_names(q) for q in it.get("quotes") or []]
+        fbj["owner_note"] = ap.get("note") or ""
+        with open(os.path.join(d, "feedback.json"), "w", encoding="utf-8") as f:
+            json.dump(fbj, f, ensure_ascii=False, indent=1)
+        for m in it.get("media") or []:
+            name = os.path.basename(m.get("name") or "")
+            if not name:
+                continue
+            dst = os.path.join(d, "media", name)
+            try:
+                data = api("GET", f"/feedback/{n}/media/{urllib.parse.quote(name)}", timeout=180, raw=True)
+            except Exception as e:
+                log(f"FB-{n} 附件 {name} 下载失败：{e}")
+                continue
+            with open(dst, "wb") as f:
+                f.write(data)
+            if name.endswith(".mp4") and shutil.which("ffmpeg"):
+                stem = os.path.join(d, "media", name[:-4])
+                run(["ffmpeg", "-loglevel", "error", "-i", dst, "-vf", "fps=1", "-frames:v", "20", f"{stem}_f%02d.jpg"],
+                    timeout=120, logf=logf)
+                os.remove(dst)
     with open(os.path.join(d, "context.md"), "w", encoding="utf-8") as f:
-        f.write(repo_context(repo, n, logf))
+        f.write(repo_context(repo, n if src == "feedback" else -1, logf))
     for root, dirs, files in os.walk(d):
         for x in dirs:
             os.chmod(os.path.join(root, x), 0o755)
@@ -521,21 +610,70 @@ def with_live(title: str, slug: str, key, fn, *args):
 
 
 def triage(it: dict, q: dict, st: dict) -> dict | None:
-    return with_live(f"浮汐自动驾驶 · 分诊 FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-triage",
-                     it["id"], _triage, it, q, st)
+    code = item_code(it)
+    slug = item_slug(it)
+    return with_live(f"浮汐自动驾驶 · 分诊 {code}：{it.get('title', '')}", f"{slug}-triage",
+                     slug, _triage, it, q, st)
+
+
+def maybe_reply_github_issue(it: dict, t: dict, g: str, logf: str) -> None:
+    """GitHub Issue 分诊为 needs_info / reply / duplicate 时，自动在对应 Issue 下回复并打标签。"""
+    if DRY or item_source(it) != "github" or (it.get("autopilot") or {}).get("gh_replied"):
+        return
+    num = int(it["id"])
+    text = ""
+    label = ""
+    kind = ""
+    if g == "needs_info":
+        q_text = (t.get("question") or t.get("reply_draft") or "").strip()
+        if q_text:
+            text = f"感谢反馈！为了更准确复现和定位，麻烦补充以下信息：\n\n{q_text}"
+            label = "needs-info"
+            kind = "needs_info"
+    elif g == "reply":
+        draft = (t.get("reply_draft") or "").strip()
+        if draft:
+            text = draft
+            kind = "reply"
+    elif g == "ignore" and t.get("duplicate_of"):
+        dup = str(t.get("duplicate_of") or "").strip()
+        draft = (t.get("reply_draft") or f"感谢反馈，这个问题与 {dup} 重复，将在原条目统一跟进。").strip()
+        text = draft
+        label = "duplicate"
+        kind = "duplicate"
+    if not text or len(text) > 800 or UNSAFE_GH_REPLY.search(text):
+        return
+    # 防止模型在评论里输出指向非本仓库的可疑外链
+    for m in re.finditer(r"https?://([^\s)>\"']+)", text, re.I):
+        if not m.group(1).lower().startswith(f"github.com/{REPO.lower()}"):
+            log(f"GH-{num} 自动评论草稿含外部链接，跳过自动评论")
+            return
+    rc, out = run(["gh", "issue", "comment", str(num), "-R", REPO, "--body", text], timeout=60, logf=logf)
+    if rc == 0:
+        if label:
+            run(["gh", "label", "create", label, "-R", REPO, "--color", "fbca04"], timeout=30)
+            run(["gh", "issue", "edit", str(num), "-R", REPO, "--add-label", label], timeout=60, logf=logf)
+        post_event(num, "gh_replied", source="github", kind=kind)
+        log(f"GH-{num} 已在 GitHub Issue 自动回复（{kind}）")
+    else:
+        log(f"GH-{num} 自动评论失败：{out.strip()[-150:]}")
 
 
 def _triage(it: dict, q: dict, st: dict) -> dict | None:
     n = it["id"]
-    logf = os.path.join(LOGS, f"fb-{n}-triage-{time.strftime('%m%d%H%M')}.log")
-    log(f"FB-{n} 开始分诊：{it.get('title')}")
+    src = item_source(it)
+    code = item_code(it)
+    slug = item_slug(it)
+    logf = os.path.join(LOGS, f"{slug}-triage-{time.strftime('%m%d%H%M')}.log")
+    log(f"{code} 开始分诊：{it.get('title')}")
     try:
-        log("准备材料：反馈原话、截图、仓库近况")
+        log("准备材料：原话/Issue 全部评论、截图、仓库近况")
         inbox = prepare_inbox(it, q["repo"], logf)
         log("准备 main 分支只读检出")
         wt = auto_checkout("triage", None, logf)
         log(f"agy 分诊中（{TRIAGE_MODEL}）")
-        prompt = render("triage.md", repo=q["repo"], code=it.get("code") or f"FB-{n}", inbox=inbox,
+        source_label = "GitHub 仓库公开 Issue" if src == "github" else "微信用户群反馈"
+        prompt = render("triage.md", repo=q["repo"], code=code, source_label=source_label, inbox=inbox,
                         deny="、".join(q.get("deny_paths") or []))
         res = agy_json(prompt, wt, inbox, TRIAGE_MODEL, os.path.join(SRC_DIR, "triage.schema.json"),
                        TRIAGE_TIMEOUT, logf)
@@ -544,23 +682,27 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
             raise RuntimeError("agy 没给出结构化结论")
     except Exception as e:
         fails = st.setdefault("triage_fail", {})
-        fails[str(n)] = fails.get(str(n), 0) + 1
+        fails[slug] = fails.get(slug, 0) + 1
         save_state(st)
-        log(f"FB-{n} 分诊失败（第 {fails[str(n)]} 次）：{e}")
-        if fails[str(n)] >= 3:
-            post_event(n, "triage", triage={"decision": "propose", "reason": f"自动分诊连续失败：{str(e)[:200]}"},
+        log(f"{code} 分诊失败（第 {fails[slug]} 次）：{e}")
+        if fails[slug] >= 3:
+            post_event(n, "triage", source=src,
+                       triage={"decision": "propose", "reason": f"自动分诊连续失败：{str(e)[:200]}"},
                        gate="propose", model=TRIAGE_MODEL)
         return None
     g, why = gate(t, q.get("deny_paths") or [])
     decided = None
     if g == "propose" and q.get("mode") != "off":
-        decided = decide("start", {"feedback": {"title": it.get("title"), "detail": it.get("detail"),
+        decided = decide("start", {"feedback": {"source": src, "code": code, "title": it.get("title"),
+                                                "detail": (it.get("detail") or "")[:2000],
                                                 "quotes": [strip_names(x) for x in it.get("quotes") or []][-6:],
                                                 "count": it.get("count")},
                                    "triage": t, "rules_held_back": why}, logf)
-    post_event(n, "triage", triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL, decided=decided or {})
-    log(f"FB-{n} 分诊：{t.get('decision')} → {g} {why}")
-    zh = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要群友补信息", "reply": "回复就行", "ignore": "不用处理"}
+    post_event(n, "triage", source=src, triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL, decided=decided or {})
+    if src == "github":
+        maybe_reply_github_issue(it, t, g, logf)
+    log(f"{code} 分诊：{t.get('decision')} → {g} {why}")
+    zh = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要补充信息", "reply": "回复就行", "ignore": "不用处理"}
     log(f"结论：{zh.get(g, g)}" + (f"（规则拦下：{'；'.join(why)}）" if why else "") + f"。{t.get('reason', '')[:200]}")
     log("卡片已交给浮汐私聊主人")
     return t
@@ -572,9 +714,8 @@ class Stuck(Exception):
 
 
 def implement_round(it: dict, q: dict, t: dict, wt: str, inbox: str, issue: int, extra: str, logf: str) -> None:
-    n = it["id"]
     note = (it.get("autopilot") or {}).get("note") or "（无）"
-    prompt = render("implement.md", repo=q["repo"], code=f"FB-{n}", issue=issue, branch=f"autopilot/fb-{n}",
+    prompt = render("implement.md", repo=q["repo"], code=item_code(it), issue=issue, branch=item_branch(it),
                     inbox=inbox, note=note, deny="、".join(q.get("deny_paths") or []),
                     title_en=t.get("title_en") or "fix: ...", release_note=t.get("release_note") or "…",
                     release_note_en=t.get("release_note_en") or "…", extra=extra)
@@ -600,8 +741,8 @@ def run_tests(wt: str, logf: str) -> tuple[bool, str]:
     return rc == 0, out[-3000:]
 
 
-def fetch_bundle(n: int, wt: str, branch: str, logf: str) -> None:
-    bundle = os.path.join(AUTO_OUT, f"fb-{n}.bundle")
+def fetch_bundle(slug: str, wt: str, branch: str, logf: str) -> None:
+    bundle = os.path.join(AUTO_OUT, f"{slug}.bundle")
     rc, out = as_auto(["git", "bundle", "create", bundle, f"origin/main..{branch}"], cwd=wt, logf=logf)
     if rc != 0:
         raise Stuck(f"打包提交失败：{out[-200:]}")
@@ -613,6 +754,11 @@ def fetch_bundle(n: int, wt: str, branch: str, logf: str) -> None:
     rc, out = git("fetch", "-q", "--force", bundle, f"+refs/heads/{branch}:refs/heads/{branch}", logf=logf)
     if rc != 0:
         raise Stuck(f"取回提交失败：{out[-200:]}")
+
+
+def branch_head_sha(branch: str) -> str:
+    rc, out = git("rev-parse", branch)
+    return out.strip() if rc == 0 else ""
 
 
 def diff_facts(branch: str) -> tuple[list[str], int, str]:
@@ -691,12 +837,15 @@ def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, r
     return hard, soft
 
 
-def enable_auto_merge(pr: int, logf: str) -> str:
-    """转正式并开 GitHub 自动合并（CI 全过才合，不用 --admin）；返回失败原因，成功返回空。"""
+def enable_auto_merge(pr: int, logf: str, head_sha: str = "") -> str:
+    """转正式并开 GitHub 自动合并（CI 全过才合，不用 --admin）；带 --match-head-commit 防审查后被悄悄 push。"""
     rc, out = run(["gh", "pr", "ready", str(pr), "-R", REPO], timeout=120, logf=logf)
     if rc != 0:
         return f"转正式失败：{out.strip()[-150:]}"
-    rc, out = run(["gh", "pr", "merge", str(pr), "-R", REPO, "--auto", "--squash"], timeout=120, logf=logf)
+    args = ["gh", "pr", "merge", str(pr), "-R", REPO, "--auto", "--squash"]
+    if head_sha:
+        args += ["--match-head-commit", head_sha]
+    rc, out = run(args, timeout=120, logf=logf)
     return "" if rc == 0 else f"开自动合并失败：{out.strip()[-150:]}"
 
 
@@ -706,6 +855,9 @@ BAD_CHECKS = ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE")
 def watch_prs(q: dict) -> None:
     """跟进自动驾驶开的 PR：合上了、被关了、CI 没过各回写一次。"""
     for w in q.get("watch") or []:
+        src = "github" if w.get("source") == "github" else "feedback"
+        code = f"GH-{w['id']}" if src == "github" else f"FB-{w['id']}"
+        slug = f"gh-{w['id']}" if src == "github" else f"fb-{w['id']}"
         rc, out = run(["gh", "pr", "view", str(w["pr"]), "-R", REPO, "--json", "state,mergeCommit,statusCheckRollup"],
                       timeout=60)
         if rc != 0:
@@ -715,18 +867,18 @@ def watch_prs(q: dict) -> None:
         except ValueError:
             continue
         if d.get("state") == "MERGED":
-            post_event(w["id"], "merged", sha=(d.get("mergeCommit") or {}).get("oid", ""))
-            log(f"FB-{w['id']} 的 PR #{w['pr']} 已合并")
+            post_event(w["id"], "merged", source=src, sha=(d.get("mergeCommit") or {}).get("oid", ""))
+            log(f"{code} 的 PR #{w['pr']} 已合并")
         elif d.get("state") == "CLOSED":
-            post_event(w["id"], "closed")
-            log(f"FB-{w['id']} 的 PR #{w['pr']} 被关了")
+            post_event(w["id"], "closed", source=src)
+            log(f"{code} 的 PR #{w['pr']} 被关了")
         elif w.get("merge_go") and not w.get("auto_merge"):
-            log(f"FB-{w['id']} 的 PR #{w['pr']} 通知后没等到回复，开自动合并（CI 全过才合）")
-            err = enable_auto_merge(w["pr"], os.path.join(LOGS, f"fb-{w['id']}-merge.log"))
+            log(f"{code} 的 PR #{w['pr']} 通知后没等到回复，开自动合并（CI 全过才合）")
+            err = enable_auto_merge(w["pr"], os.path.join(LOGS, f"{slug}-merge.log"), head_sha=w.get("reviewed_sha") or "")
             if err:
-                post_event(w["id"], "auto_merge_failed", error=err)
+                post_event(w["id"], "auto_merge_failed", source=src, error=err)
             else:
-                post_event(w["id"], "auto_merge_on")
+                post_event(w["id"], "auto_merge_on", source=src)
         elif not w.get("ci_failed"):
             checks = d.get("statusCheckRollup") or []
             pending = [c for c in checks if (c.get("status") or "COMPLETED").upper() != "COMPLETED"
@@ -734,8 +886,8 @@ def watch_prs(q: dict) -> None:
             bad = [c.get("name") or c.get("context") or "?" for c in checks
                    if (c.get("conclusion") or c.get("state") or "").upper() in BAD_CHECKS]
             if bad and not pending:   # 全跑完再报：重跑要整个 run 结束，决策 agent 也要看到全部失败
-                post_event(w["id"], "ci_failed", checks="、".join(bad[:5]))
-                log(f"FB-{w['id']} 的 PR #{w['pr']} CI 没过：{bad}")
+                post_event(w["id"], "ci_failed", source=src, checks="、".join(bad[:5]))
+                log(f"{code} 的 PR #{w['pr']} CI 没过：{bad}")
 
 
 def failed_jobs(pr: int) -> list[dict]:
@@ -766,18 +918,23 @@ def job_log(job: str, lines: int = 120) -> str:
 
 
 def ci_fix(it: dict, q: dict, st: dict) -> None:
-    with_live(f"浮汐自动驾驶 · 修 CI FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-ci", it["id"], _ci_fix, it, q, st)
+    code = item_code(it)
+    slug = item_slug(it)
+    with_live(f"浮汐自动驾驶 · 修 CI {code}：{it.get('title', '')}", f"{slug}-ci", slug, _ci_fix, it, q, st)
 
 
 def _ci_fix(it: dict, q: dict, st: dict) -> None:
     n = it["id"]
+    src = item_source(it)
+    code = item_code(it)
+    slug = item_slug(it)
     ap = it.get("autopilot") or {}
-    pr, branch = ap.get("pr"), f"autopilot/fb-{n}"
-    logf = os.path.join(LOGS, f"fb-{n}-ci-{time.strftime('%m%d%H%M')}.log")
+    pr, branch = ap.get("pr"), item_branch(it)
+    logf = os.path.join(LOGS, f"{slug}-ci-{time.strftime('%m%d%H%M')}.log")
     jobs = failed_jobs(pr)
-    post_event(n, "ci_fix_start")
+    post_event(n, "ci_fix_start", source=src)
     if not jobs:
-        post_event(n, "ci_rerun", reason="现在没有失败的检查了（可能已经有人重跑过）")
+        post_event(n, "ci_rerun", source=src, reason="现在没有失败的检查了（可能已经有人重跑过）")
         return
     logs = {j["name"]: job_log(j["job"]) for j in jobs[:4]}
     log(f"PR #{pr} 没过的检查：{'、'.join(logs)}")
@@ -797,30 +954,32 @@ def _ci_fix(it: dict, q: dict, st: dict) -> None:
                     errs.append(out.strip()[-150:])
             if errs:
                 raise Stuck("重跑失败：" + "；".join(errs))
-            post_event(n, "ci_rerun", reason=f"重跑 {'、'.join(logs)}：{reason}")
+            post_event(n, "ci_rerun", source=src, reason=f"重跑 {'、'.join(logs)}：{reason}")
         elif verdict == "fix":
-            repair_ci(it, q, t, branch, logs, d, logf)
-            post_event(n, "ci_fix_pushed", reason=reason)
+            reviewed_sha = repair_ci(it, q, t, branch, logs, d, logf)
+            post_event(n, "ci_fix_pushed", source=src, reason=reason, reviewed_sha=reviewed_sha)
         else:
-            post_event(n, "ci_gave_up", reason=reason)
+            post_event(n, "ci_gave_up", source=src, reason=reason)
     except Stuck as e:
-        log(f"FB-{n} 修 CI 没成：{e}")
-        post_event(n, "ci_gave_up", reason=str(e))
+        log(f"{code} 修 CI 没成：{e}")
+        post_event(n, "ci_gave_up", source=src, reason=str(e))
     except Exception as e:
-        log(f"FB-{n} 修 CI 出错：{e}")
-        post_event(n, "ci_gave_up", reason=f"自动驾驶出错：{str(e)[:300]}")
+        log(f"{code} 修 CI 出错：{e}")
+        post_event(n, "ci_gave_up", source=src, reason=f"自动驾驶出错：{str(e)[:300]}")
 
 
-def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | None, logf: str) -> None:
+def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | None, logf: str) -> str:
     n = it["id"]
-    issue = (it.get("autopilot") or {}).get("issue") or it.get("issue") or 0
+    src = item_source(it)
+    slug = item_slug(it)
+    issue = n if src == "github" else ((it.get("autopilot") or {}).get("issue") or it.get("issue") or 0)
     ensure_keychain(logf)
     inbox = prepare_inbox(it, q["repo"], logf)
     with open(os.path.join(inbox, "triage.json"), "w", encoding="utf-8") as f:
         json.dump(t, f, ensure_ascii=False, indent=1)
     os.chmod(os.path.join(inbox, "triage.json"), 0o644)
     log(f"接着 GitHub 上的 {branch} 修")
-    wt = auto_checkout(f"fb-{n}", branch, logf, from_remote=True)
+    wt = auto_checkout(slug, branch, logf, from_remote=True)
     rc, out = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800, logf=logf,
                       on_line=live_line)
     if rc != 0:
@@ -840,7 +999,7 @@ def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | Non
     tests_ok, tests = run_tests(wt, logf)
     if not tests_ok:
         raise Stuck("修完 CI 后本地 pnpm test:changed 没过")
-    fetch_bundle(n, wt, branch, logf)
+    fetch_bundle(slug, wt, branch, logf)
     files, lines, diff = diff_facts(branch)
     bad = hits_deny(files, q.get("deny_paths") or [])
     if bad:
@@ -850,57 +1009,75 @@ def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | Non
     log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
     if rv.get("suspicious") or rv["verdict"] != "approve":
         raise Stuck(f"修 CI 后交叉审查没通过：{rv.get('summary')}")
+    reviewed_sha = branch_head_sha(branch)
     rc, out = git("push", "-q", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
     if rc != 0:
         raise Stuck(f"推送失败（分支可能被别人改过）：{out[-200:]}")
-    log(f"已推到 {branch}，CI 会重跑")
+    log(f"已推到 {branch}（{reviewed_sha[:8]}），CI 会重跑")
+    return reviewed_sha
 
 
-def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list[str], lines: int) -> str:
+def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list[str], lines: int,
+            reviewed_sha: str = "") -> str:
     plan = "\n".join(f"- {p}" for p in t.get("plan") or [])
     probs = "\n".join(f"- {p}" for p in rv.get("problems") or []) or "- 无"
+    src = item_source(it)
+    # 用「修复 #N」而不是英文 Fixes #N：fuyu.py 照常关联修复版本，同时不会在 beta 尚未发布前提前关掉 issue，
+    # 等 beta 发布并核对安装包齐备后再评论版本号、保持 open 等用户确认（借鉴 Magpie 实践）。
+    link_line = (f"修复 #{issue}（GitHub Issue）" if src == "github" else f"修复 #{issue}（群反馈 FB-{it['id']}）")
+    sha_line = f"- 审查对应提交：`{reviewed_sha[:12]}`\n" if reviewed_sha else ""
     return (f"## 改了什么\n\n{t.get('summary') or it.get('title')}\n\n{t.get('root_cause') or ''}\n\n{plan}\n\n"
-            f"## 关联\n\nFixes #{issue}（群反馈 FB-{it['id']}）\n\n"
+            f"## 关联\n\n{link_line}\n\n"
             f"## 自动驾驶\n\n本 PR 由浮汐反馈自动驾驶生成：分诊 `{TRIAGE_MODEL}`，实现 `{IMPL_MODEL}`（agy 沙盒、隔离用户），"
-            f"交叉审查 Claude（无工具）。维护者审过再合并。\n\n"
+            f"交叉审查 Claude（无工具）。\n\n"
+            f"{sha_line}"
             f"- 自测 `pnpm test:changed --since origin/main`：{'通过' if tests_ok else '未通过'}\n"
             f"- 交叉审查：{rv.get('verdict')}，{rv.get('summary')}\n- 改动：{len(files)} 个文件，{lines} 行\n\n"
             f"审查意见：\n{probs}\n")
 
 
 def work(it: dict, q: dict, st: dict) -> None:
-    with_live(f"浮汐自动驾驶 · 修复 FB-{it['id']}：{it.get('title', '')}", f"fb-{it['id']}-fix", it["id"], _work, it, q, st)
+    code = item_code(it)
+    slug = item_slug(it)
+    with_live(f"浮汐自动驾驶 · 修复 {code}：{it.get('title', '')}", f"{slug}-fix", slug, _work, it, q, st)
 
 
 def _work(it: dict, q: dict, st: dict) -> None:
     n = it["id"]
-    branch = f"autopilot/fb-{n}"
-    logf = os.path.join(LOGS, f"fb-{n}-fix-{time.strftime('%m%d%H%M')}.log")
+    src = item_source(it)
+    code = item_code(it)
+    slug = item_slug(it)
+    branch = item_branch(it)
+    logf = os.path.join(LOGS, f"{slug}-fix-{time.strftime('%m%d%H%M')}.log")
     t = (it.get("autopilot") or {}).get("triage") or {}
     if not t.get("plan"):
         t = triage(it, q, st) or {}
         if not t:
             return
-    log(f"FB-{n} 开工 → {branch}")
-    post_event(n, "start", branch=branch)
+    log(f"{code} 开工 → {branch}")
+    post_event(n, "start", source=src, branch=branch)
     try:
-        issue = it.get("issue") or (0 if DRY else api("POST", f"/feedback/{n}/issue", {}).get("issue"))
-        if not issue and not DRY:
-            raise Stuck("开 issue 失败")
-        post_event(n, "issue", issue=issue)
+        if src == "github":
+            issue = n
+        else:
+            issue = it.get("issue") or (0 if DRY else api("POST", f"/feedback/{n}/issue", {}).get("issue"))
+            if not issue and not DRY:
+                raise Stuck("开 issue 失败")
+            post_event(n, "issue", source=src, issue=issue)
         inbox = prepare_inbox(it, q["repo"], logf)
         with open(os.path.join(inbox, "triage.json"), "w", encoding="utf-8") as f:
             json.dump(t, f, ensure_ascii=False, indent=1)
         os.chmod(os.path.join(inbox, "triage.json"), 0o644)
         ensure_keychain(logf)
         log(f"issue #{issue}，准备工作区 {branch}")
-        wt = auto_checkout(f"fb-{n}", branch, logf)
+        wt = auto_checkout(slug, branch, logf)
         log("装依赖（pnpm install）")
         rc, out = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800, logf=logf,
                           on_line=live_line)
         if rc != 0:
             raise Stuck(f"pnpm install 失败：{out[-200:]}")
         extra, rv, tests_ok, tests = "", {}, False, ""
+        files, lines, diff = [], 0, ""
         for rnd in (1, 2):
             log(f"第 {rnd} 轮：agy 写代码（{IMPL_MODEL}）")
             implement_round(it, q, t, wt, inbox, issue, extra, logf)
@@ -914,7 +1091,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
                     extra = f"## 上一轮的测试没过，先修好\n\n```\n{tests[-2500:]}\n```"
                     continue
                 raise Stuck("两轮后 pnpm test:changed 仍未通过")
-            fetch_bundle(n, wt, branch, logf)
+            fetch_bundle(slug, wt, branch, logf)
             files, lines, diff = diff_facts(branch)
             bad = hits_deny(files, q.get("deny_paths") or [])
             if bad:
@@ -932,23 +1109,26 @@ def _work(it: dict, q: dict, st: dict) -> None:
             break
         if rv.get("verdict") != "approve":
             raise Stuck(f"两轮后审查仍要求修改：{rv.get('summary')}")
+        reviewed_sha = branch_head_sha(branch)
         if DRY:
-            log(f"（演练）到此为止：分支 {branch} 在 {PUSH_CLONE}，{len(files)} 个文件 {lines} 行，没推送、没开 PR")
+            log(f"（演练）到此为止：分支 {branch}（{reviewed_sha[:8]}）在 {PUSH_CLONE}，{len(files)} 个文件 {lines} 行，没推送、没开 PR")
             return
         log("推分支、开 draft PR")
         rc, out = git("push", "-q", "-f", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
         if rc != 0:
             raise Stuck(f"推送失败：{out[-200:]}")
         _, title = git("log", "--reverse", "--format=%s", f"origin/main..{branch}")
-        title = (title.splitlines() or [t.get("title_en") or f"fix: group feedback FB-{n}"])[0][:120]
-        bodyf = os.path.join(LOGS, f"fb-{n}-pr.md")
+        title = (title.splitlines() or [t.get("title_en") or f"fix: {code}"])[0][:120]
+        bodyf = os.path.join(LOGS, f"{slug}-pr.md")
         with open(bodyf, "w", encoding="utf-8") as f:
-            f.write(pr_body(it, t, issue, tests_ok, rv, files, lines))
+            f.write(pr_body(it, t, issue, tests_ok, rv, files, lines, reviewed_sha=reviewed_sha))
         run(["gh", "label", "create", "autopilot", "-R", REPO, "--color", "5319e7",
              "--description", "浮汐反馈自动驾驶生成"], timeout=60)
-        rc, out = run(["gh", "pr", "create", "-R", REPO, "--draft", "--base", "main", "--head", branch,
-                       "--title", title, "--body-file", bodyf, "--label", "autopilot", "--label", "from-wechat"],
-                      timeout=120, logf=logf)
+        pr_args = ["gh", "pr", "create", "-R", REPO, "--draft", "--base", "main", "--head", branch,
+                   "--title", title, "--body-file", bodyf, "--label", "autopilot"]
+        if src == "feedback":
+            pr_args += ["--label", "from-wechat"]
+        rc, out = run(pr_args, timeout=120, logf=logf)
         m = re.search(r"/pull/(\d+)", out)
         if rc != 0 or not m:
             raise Stuck(f"开 PR 失败：{out[-200:]}")
@@ -958,28 +1138,30 @@ def _work(it: dict, q: dict, st: dict) -> None:
         why = hard + soft
         dm = None
         if not hard and soft:
-            dm = decide("merge", {"feedback": {"title": it.get("title"), "detail": it.get("detail")}, "triage": t,
+            dm = decide("merge", {"feedback": {"source": src, "code": code, "title": it.get("title"),
+                                               "detail": (it.get("detail") or "")[:2000]}, "triage": t,
                                   "review": rv, "tests": "通过" if tests_ok else "未通过", "files": files,
                                   "lines": lines, "why_not_automatic": soft, "commits_and_diff": diff[:60000]}, logf)
             if dm and dm["verdict"] == "merge":
                 why = []
         if not why:
-            log("满足自动合并条件：转正式并开 GitHub 自动合并（CI 全过才合）")
-            err = enable_auto_merge(pr, logf)
+            log(f"满足自动合并条件：转正式并开 GitHub 自动合并（匹配 {reviewed_sha[:8]}，CI 全过才合）")
+            err = enable_auto_merge(pr, logf, head_sha=reviewed_sha)
             if err:
                 why = [err]
         if why:
             log("不自动合并：" + "；".join(why))
-        post_event(n, "pr", pr=pr, url=url, review=f"{rv['verdict']}，{rv.get('summary')}",
+        post_event(n, "pr", source=src, pr=pr, url=url, reviewed_sha=reviewed_sha,
+                   review=f"{rv['verdict']}，{rv.get('summary')}",
                    tests="通过" if tests_ok else "未通过", auto_merge=not why, why_manual="；".join(why),
                    decided_merge=(dm or {}).get("verdict", ""), decided_reason=(dm or {}).get("reason", ""))
-        log(f"FB-{n} → PR #{m.group(1)}")
+        log(f"{code} → PR #{m.group(1)}")
     except Stuck as e:
-        log(f"FB-{n} 没修成：{e}")
-        post_event(n, "stuck", reason=str(e))
+        log(f"{code} 没修成：{e}")
+        post_event(n, "stuck", source=src, reason=str(e))
     except Exception as e:
-        log(f"FB-{n} 出错：{e}")
-        post_event(n, "stuck", reason=f"自动驾驶出错：{str(e)[:300]}")
+        log(f"{code} 出错：{e}")
+        post_event(n, "stuck", source=src, reason=f"自动驾驶出错：{str(e)[:300]}")
 
 
 # ---------- beta 车次 ----------
@@ -1049,12 +1231,33 @@ def main_loop(once: bool = False) -> None:
         time.sleep(POLL_SEC)
 
 
-def triage_now(n: int) -> None:
+def fetch_target(raw: str) -> dict:
+    s = (raw or "").strip()
+    m_gh = re.fullmatch(r"(?:#|gh-?|issue-?)(\d+)", s, re.I)
+    if m_gh:
+        num = int(m_gh.group(1))
+        try:
+            return api("GET", f"/autopilot/github/{num}")["item"]
+        except Exception:
+            live = fetch_gh_issue_full(REPO, num, os.path.join(LOGS, f"gh-{num}-fetch.log"))
+            if not live:
+                raise RuntimeError(f"仓库和缓存里都找不到 issue #{num}") from None
+            return {
+                "source": "github", "id": num, "code": f"GH-{num}", "issue": num,
+                "title": live.get("title") or f"Issue #{num}", "detail": live.get("body") or "",
+                "author": (live.get("author") or {}).get("login") or "",
+                "html_url": live.get("url") or "", "labels": [lb.get("name") for lb in live.get("labels") or []],
+                "status": "new", "count": 1, "quotes": [], "media": [], "autopilot": {},
+            }
+    n = int(re.sub(r"\D", "", s))
+    return api("GET", f"/feedback/{n}")["item"] | {"source": "feedback"}
+
+
+def triage_now(raw: str) -> None:
     global REPO
     q = api("GET", "/autopilot")
     REPO = q.get("repo") or REPO
-    it = api("GET", f"/feedback/{n}")["item"]
-    triage(it, q, load_state())
+    triage(fetch_target(raw), q, load_state())
 
 
 def status() -> None:
@@ -1121,13 +1324,12 @@ if __name__ == "__main__":
     elif cmd == "once":
         main_loop(once=True)
     elif cmd == "triage" and len(sys.argv) > 2:
-        triage_now(int(re.sub(r"\D", "", sys.argv[2])))
+        triage_now(sys.argv[2])
     elif cmd == "dryfix" and len(sys.argv) > 2:
         DRY = True
-        n = int(re.sub(r"\D", "", sys.argv[2]))
         q = api("GET", "/autopilot")
         REPO = q.get("repo") or REPO
-        work(api("GET", f"/feedback/{n}")["item"], q, load_state())
+        work(fetch_target(sys.argv[2]), q, load_state())
     elif cmd == "beta":
         q = api("GET", "/autopilot")
         REPO = q.get("repo") or REPO

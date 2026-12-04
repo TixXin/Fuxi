@@ -161,6 +161,14 @@ X / Discord 上的反馈进 issue 由 agent 修，每个 tag 等 CI 全绿才发
   硬规则（禁区、审查可疑、CI 必须全过、发布说明不许带链接）还在代码里，决策 agent 越不过去。决策 agent 调用失败就退回原来的规则和 1 分钟等待。
 - **CI 自愈**：守护进程等 PR 的检查全部跑完才判定失败（重跑要整个 run 结束），每个 PR 最多自动处理 2 轮，修 CI 不占每天的开工名额。
   2026-12-04 #1454 的 Windows 回归分片「浏览器 60 秒没起来」，决策 agent 判 `rerun`。
+- **GitHub Issue 统一接入**（`autopilot_github_issues`，默认开）：除微信群反馈（`FB-N`）外，仓库近 7 天内新开的公开 Issue（`GH-N`）也自动进入同一套分诊 / 实现 / 审查 / 自动合并 / 自动 beta 队列（自动排除 `from-wechat`、`wontfix`、`invalid`、`duplicate`、`autopilot-skip`、`claude-stuck`、`fixed-in-beta`、bot 账号、已关联 `FB-N` 或已有 PR 的 Issue）。私聊指令同时支持 `51` / `FB-51` / `#1234` / `GH-1234`。
+- **GitHub 自动礼貌回复**：对 `GH-N` 分诊为 `needs_info` / `reply` / `duplicate` 时，守护进程在对应 Issue 下自动回复说明（过滤外部链接/HTML，幂等防重复）并按需打 `needs-info` / `duplicate` 标签。
+- **合并防漂移（`--match-head-commit`）**：每次审查通过（含 CI 自愈推新提交）都记录 `reviewed_sha`，调用 `gh pr merge --auto --squash --match-head-commit <reviewed_sha>`，确保不会合并未经审查的新 commit。
+- **不提前关 Issue + 产物校验 + 双通道通知**：
+  - PR 正文使用 `修复 #N`（供 `fuyu.py` 关联，但不触发 GitHub 在合入 `main` 时提前关掉 Issue）；
+  - `beta_train.py` 在 `pnpm release` 后通过 `gh release view` 轮询校验 `isDraft == false` 且 macOS/Windows 安装包与 `latest.json` 齐全（**Tag ≠ Release**）；
+  - 校验通过后自动在所有关联 Issue 下回复 beta 版本与更新方式并打 `fixed-in-beta` 标签（保持开启等反馈人确认），同时由 bridge 在微信群 `@` 反馈人（受 `autopilot_beta_notify` 开关控制）。
+- **质量护栏**：分诊/实现/审查模板接入 **物理证伪（Red Check）**、**查同胞（Sibling Check）**、**完整读完 Issue 所有评论**、**先找害处（Look for harm first）** 以及读取仓库 `LESSONS.md`。
 - 还没做：每晚回顾（把当天自动驾驶返工、CI 修了几轮、被反馈人说「还没好」的条目写成规则，喂给分诊和实现的提示词）。
 
 ## 四、安全（最重要）
@@ -185,6 +193,8 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 | `autopilot_mode`（自动驾驶） | `triage` | `off` 关 / `triage` 只分诊、私聊报告 / `pr` 闸门放行的直接修并出 draft PR / `merge` 再开自动合并 / `beta` 再每天自动发 beta |
 | `autopilot_beta_time`（自动beta时间） | `21:00` | beta 模式下每天几点检查要不要发（桥接时区） |
 | `autopilot_daily_cap`（自动修复上限） | 3 | 每天最多开工几条（含 `/做` 批准的） |
+| `autopilot_github_issues`（自动处理GitHub Issue） | `True` | 开启后仓库近 7 天新 Issue（`GH-N`）与微信群反馈共用同一套自动驾驶流水线 |
+| `autopilot_beta_notify`（测试版回群通知） | `True` | beta 车次发完并校验通过后，是否在微信反馈群自动 `@` 原反馈人 |
 | `autopilot_deny_paths`（自动修复禁区） | `.github/`、`scripts/release/`、capabilities、`tauri.conf.json`、依赖清单、`updater`、`plugin_kernel/` | 分诊涉及或 diff 碰到就不自动修 |
 
 模型不进 settings（Mac 端部署项）：环境变量 `AUTOPILOT_TRIAGE_MODEL`（默认 `gemini-4-neon-high`）、

@@ -37,7 +37,7 @@ from datetime import datetime
 log = logging.getLogger("fuxi.fuyu")
 
 API = "https://api.github.com/repos/{repo}"
-SYNC_EVERY = 30 * 60
+SYNC_EVERY = 10 * 60
 MAX_PAGES = 60
 RELEASE_PAGE = 20   # 版本说明很长：一页 100 个约 1 MB，机房跨境链路经常读到一半断
 BODY_MAX = 2000

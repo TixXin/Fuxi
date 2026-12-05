@@ -26,6 +26,7 @@
    - `reply`：不用改代码，回一句话就能解决（用法问题、已修好提示更新、设计如此，写在 `reply_draft`）。
    - `ignore`：无关、重复且已处理、提出者已关闭/取消、或明显不该做。
    拿不准就选 `propose`，宁可多问主人。`{deny}` 这些路径不允许自动修，涉及就选 `propose`。
+   **产品品味防膨胀护栏（Code is cheap, promises aren't）**：对 `kind = feature` 的新功能许愿严守克制——Bug 与体验毛刺（`bug` / `ux`）填 `route = "core"` 积极清零；但会增加主程序长期维护面、面向特定工作流或小众偏好的合理新功能建议，填 `decision = "propose"` 且 `route = "official-plugin"`（导流到浮屿第 3 版插件生态，绝不直接 `auto_fix` 往主窗口设置页硬塞开关）；无需做或问答填 `route = "none"`。
 7. `plan` 写具体修改步骤（含需要同步排查的同胞入口/双端/亮暗主题）；`checks` 写验收标准和应跑的测试（如 `pnpm test:changed`、回归测试、回归页）。
 8. `title_en`、`release_note`、`release_note_en` 按仓库 `docs/releases/README.md` 的写法。
 

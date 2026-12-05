@@ -16,7 +16,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import tempfile
 import time
+import urllib.parse
+import urllib.request
+
+SITE_BETA_LATEST_URL = "https://fuyu.tix.xin/api/update/beta/latest.json"
+CHANNEL_VERIFY_WAIT_SEC = 60
+SITE_VERIFY_WAIT_SEC = 45
 
 NOTE_RE = re.compile(r"^Release note( \(en\))?:\s*(.+)$", re.M)
 UNSAFE_NOTE = re.compile(r"https?://|www\.|\]\(|!\[|<\s*[a-zA-Z/!]|javascript:", re.I)
@@ -264,6 +272,223 @@ def missing_release_assets(info: dict) -> list[str]:
     return missing
 
 
+def _norm_ver(v: str) -> str:
+    return (v or "").strip().lstrip("vV")
+
+
+def _read_gh_channel_version(m, release_tag: str, logf: str) -> str:
+    d = tempfile.mkdtemp(prefix="fuxi-ch-")
+    try:
+        args = ["gh", "release", "download"]
+        if release_tag:
+            args.append(release_tag)
+        args += ["-R", m.REPO, "--pattern", "latest.json", "--dir", d, "--clobber"]
+        rc, _ = m.run(args, timeout=45, logf=logf)
+        p = os.path.join(d, "latest.json")
+        if rc != 0 or not os.path.isfile(p):
+            return ""
+        with open(p, encoding="utf-8") as f:
+            return _norm_ver((json.load(f) or {}).get("version") or "")
+    except Exception:
+        return ""
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _read_site_beta_version(url: str = SITE_BETA_LATEST_URL) -> str:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "fuxi-autopilot", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read(2 << 20).decode("utf-8", "replace") or "{}")
+        return _norm_ver(data.get("version") or "")
+    except Exception:
+        return ""
+
+
+def verify_update_channels(m, version: str, logf: str, site_fetcher=None) -> str:
+    """双源发布清单核验（对齐 after-release.mjs channelProblems）：
+    1. GitHub beta-channel/latest.json 必须指向 version；
+    2. GitHub 稳定版 latest.json 绝不能被污染成 beta version；
+    3. 检查国内官网 fuyu.tix.xin/api/update/beta/latest.json 是否已同步到位（超时不阻断已发版本，附提示）。"""
+    want = _norm_ver(version)
+    deadline = time.time() + CHANNEL_VERIFY_WAIT_SEC
+    gh_beta = ""
+    while True:
+        gh_beta = _read_gh_channel_version(m, "beta-channel", logf)
+        if gh_beta == want:
+            break
+        if time.time() >= deadline:
+            raise RuntimeError(f"GitHub beta-channel 清单版本未就绪（期望 {want}，实读 {gh_beta or '空'}）")
+        time.sleep(10)
+    gh_stable = _read_gh_channel_version(m, "", logf)
+    if gh_stable and gh_stable == want:
+        raise RuntimeError(f"严重异常：GitHub 稳定版通道被误刷成了测试版 {want}！请立即按 updater.md 撤回")
+
+    fetch_site = site_fetcher or _read_site_beta_version
+    site_deadline = time.time() + SITE_VERIFY_WAIT_SEC
+    site_ver = ""
+    while True:
+        site_ver = fetch_site()
+        if site_ver == want:
+            m.log(f"双源更新清单核验通过：GitHub beta-channel 与官网 CDN 均为 {want}（稳定通道 {gh_stable or '未变'}）")
+            return ""
+        if time.time() >= site_deadline:
+            warn = f"⚠️ GitHub beta-channel 已就绪，但官网 CDN 清单当前为 {site_ver or '未读到'}（可检查 fuyu-desktop 的 pnpm releases:import v{want}）"
+            m.log(warn)
+            return warn
+        time.sleep(10)
+
+
+def push_bark_alert(title: str, body: str) -> bool:
+    """使用本机 ~/.tauri/fuyu/bark.json 或环境变量发送高优穿透通知（失败不抛错）。"""
+    endpoint = os.environ.get("FUYU_BARK_ENDPOINT", "").strip()
+    keys_raw = os.environ.get("FUYU_BARK_KEYS", "").strip()
+    keys = [k.strip() for k in keys_raw.split(",") if k.strip()] if keys_raw else []
+    if not (endpoint and keys):
+        cfg_path = os.path.join(os.path.expanduser("~"), ".tauri", "fuyu", "bark.json")
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
+            endpoint = endpoint or str(cfg.get("endpoint") or "").strip()
+            keys = keys or [str(k).strip() for k in (cfg.get("deviceKeys") or []) if str(k).strip()]
+        except (OSError, ValueError):
+            return False
+    if not endpoint or not keys or os.environ.get("FUYU_BARK") == "0":
+        return False
+    ok_any = False
+    for key in keys[:5]:
+        url = f"{endpoint.rstrip('/')}/{urllib.parse.quote(key)}"
+        payload = urllib.parse.urlencode({"title": title, "body": body[:600], "level": "timeSensitive"}).encode("utf-8")
+        try:
+            req = urllib.request.Request(url, data=payload, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as r:
+                if 200 <= r.status < 300:
+                    ok_any = True
+        except Exception:
+            continue
+    return ok_any
+
+
+def yank_beta(m, req: dict, dry: bool = False) -> None:
+    """48h 质量哨兵秒级撤回（遵循 Fuyu updater.md：仅将上一健康版 latest.json 覆盖到 beta-channel，绝不删包、不动 stable）。"""
+    bad_tag = str(req.get("bad_tag") or "").strip()
+    good_tag = str(req.get("good_tag") or "").strip()
+    manual = bool(req.get("manual"))
+    logf = os.path.join(m.LOGS, f"yank-{time.strftime('%m%d%H%M')}.log")
+    if not good_tag or not re.fullmatch(r"v\d+\.\d+\.\d+(?:-beta\.\d+)?", good_tag):
+        m.api_retry("POST", "/autopilot/beta", {"event": "yank_failed", "bad_tag": bad_tag,
+                                                "text": f"缺少合法的回退目标版本号：{good_tag!r}"})
+        return
+    reason = str(req.get("reason") or "主人手动触发 /撤回beta")
+    if not manual:
+        d = m.decide("yank", {
+            "bad_tag": bad_tag,
+            "good_tag": good_tag,
+            "reporter_count": req.get("reporter_count", 0),
+            "reports": req.get("reports") or [],
+        }, logf)
+        if not d or d.get("verdict") != "yank":
+            why_keep = (d or {}).get("reason") or "决策模型未确认为新测试版严重回归"
+            m.log(f"自动撤回复核结论：保留 {bad_tag}（{why_keep}）")
+            if not dry:
+                m.api_retry("POST", "/autopilot/beta", {
+                    "event": "yank_dismissed",
+                    "bad_tag": bad_tag,
+                    "reporter_count": int(req.get("reporter_count") or 0),
+                    "text": why_keep,
+                })
+            return
+        reason = d.get("reason") or reason
+
+    tmp = tempfile.mkdtemp(prefix="fuxi-yank-")
+    try:
+        rc_dl, out_dl = m.run(
+            ["gh", "release", "download", good_tag, "-R", m.REPO, "--pattern", "latest.json", "--dir", tmp, "--clobber"],
+            timeout=60, logf=logf,
+        )
+        good_json = os.path.join(tmp, "latest.json")
+        if rc_dl != 0 or not os.path.isfile(good_json):
+            raise RuntimeError(f"下载上一健康版本 {good_tag} 的 latest.json 失败：{out_dl[-180:]}")
+        with open(good_json, encoding="utf-8") as f:
+            parsed = json.load(f)
+        if not parsed.get("version") or not parsed.get("platforms"):
+            raise RuntimeError(f"{good_tag} 的 latest.json 缺少 version 或 platforms 字段")
+        if dry:
+            m.log(f"（演练）校验通过，准备将 beta-channel 回退至 {good_tag}，不执行上传")
+            return
+        rc_up, out_up = m.run(
+            ["gh", "release", "upload", "beta-channel", good_json, "-R", m.REPO, "--clobber"],
+            timeout=60, logf=logf,
+        )
+        if rc_up != 0:
+            raise RuntimeError(f"上传回退清单至 beta-channel 失败：{out_up[-180:]}")
+        now_ver = _read_gh_channel_version(m, "beta-channel", logf)
+        if now_ver and now_ver != _norm_ver(good_tag):
+            raise RuntimeError(f"回读 beta-channel 版本不符（期望 {_norm_ver(good_tag)}，实读 {now_ver}）")
+        m.log(f"已将 beta-channel 更新清单从 {bad_tag} 撤回至 {good_tag}")
+        push_bark_alert(
+            f"浮屿测试版 {bad_tag} 已紧急撤回",
+            f"beta-channel 已切回 {good_tag}，自动驾驶已降级为只出 PR。原因：{reason}",
+        )
+        m.api_retry("POST", "/autopilot/beta", {
+            "event": "yanked",
+            "bad_tag": bad_tag,
+            "good_tag": good_tag,
+            "text": reason,
+        })
+    except Exception as e:
+        m.log(f"撤回 {bad_tag} 失败：{e}")
+        if not dry:
+            m.api_retry("POST", "/autopilot/beta", {
+                "event": "yank_failed",
+                "bad_tag": bad_tag,
+                "text": str(e)[:300],
+            })
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def graduate_stable_issues(m, req: dict, dry: bool = False) -> None:
+    """正式版发布毕业闭环：将此前已在 beta 修复且观察期未重开的关联 GitHub Issue 留言正式版号并自动关闭。"""
+    stable_tag = str(req.get("tag") or "").strip()
+    rows = req.get("items") or []
+    if not stable_tag or not rows:
+        return
+    logf = os.path.join(m.LOGS, f"graduate-{stable_tag}-{time.strftime('%m%d%H%M')}.log")
+    closed_issues: list[int] = []
+    for r in rows:
+        issue = int(r.get("issue") or 0)
+        if issue <= 0 or issue in closed_issues:
+            continue
+        if dry:
+            closed_issues.append(issue)
+            continue
+        rc_v, out_v = m.run(["gh", "issue", "view", str(issue), "-R", m.REPO, "--json", "state,comments"],
+                            timeout=30, logf=logf)
+        if rc_v == 0:
+            try:
+                info = json.loads(out_v or "{}")
+            except ValueError:
+                info = {}
+            if info.get("state") == "CLOSED":
+                closed_issues.append(issue)
+                continue
+            already = any(stable_tag in (c.get("body") or "") for c in (info.get("comments") or []))
+            if not already:
+                msg = (
+                    f"该修复已随正式版 **{stable_tag}** 发布，感谢你的反馈与测试确认！\n"
+                    f"稳定版通道检查更新即可升级；后续如有问题欢迎随时留言。"
+                )
+                m.run(["gh", "issue", "comment", str(issue), "-R", m.REPO, "--body", msg], timeout=30, logf=logf)
+        m.run(["gh", "issue", "edit", str(issue), "-R", m.REPO, "--remove-label", "fixed-in-beta"], timeout=30, logf=logf)
+        rc_cl, _ = m.run(["gh", "issue", "close", str(issue), "-R", m.REPO], timeout=30, logf=logf)
+        if rc_cl == 0:
+            closed_issues.append(issue)
+            m.log(f"正式版 {stable_tag} 毕业：已自动关闭 Issue #{issue}")
+    if not dry:
+        m.api_retry("POST", "/autopilot/graduate", {"tag": stable_tag, "closed_issues": closed_issues})
+
+
 def verify_release_assets(m, tag: str, logf: str) -> str:
     """Tag ≠ Release：确认 GitHub Release 已正式发布且安装包 + latest.json 完整，再对外通知。"""
     deadline = time.time() + ASSET_VERIFY_WAIT_SEC
@@ -389,11 +614,13 @@ def run_train(m, q: dict, dry: bool = False, force: bool = False) -> None:
             raise RuntimeError("pnpm release 结束了但日志里没有 Published，去看日志：" + logf)
         tag_name = f"v{version}"
         release_url = verify_release_assets(m, tag_name, logf)
+        ch_warn = verify_update_channels(m, version, logf)
         comment_issues_released(m, tag_name, release_url, p.get("issue_records") or [], logf)
-        m.api_retry("POST", "/autopilot/beta", {"event": "released", "tag": tag_name,
+        final_text = changes[:520] + (f"\n\n{ch_warn}" if ch_warn else "")
+        m.api_retry("POST", "/autopilot/beta", {"event": "released", "tag": tag_name, "prev_tag": p["tag"],
                                                 "items": p["items"], "gh_items": p.get("gh_items") or [],
-                                                "text": changes[:600]})
-        m.log(f"beta {tag_name} 已发布并校验通过")
+                                                "text": final_text[:700]})
+        m.log(f"beta {tag_name} 已发布并通过安装包与双源清单校验")
     except Exception as e:
         m.log(f"beta v{version} 没发成：{e}")
         if not dry:

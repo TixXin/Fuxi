@@ -1,7 +1,7 @@
 {
   "type": "object",
   "properties": {
-    "verdict": {"type": "string", "enum": ["go", "skip", "hold", "merge", "rerun", "fix", "give_up", "resolved", "reopen", "ignore"]},
+    "verdict": {"type": "string", "enum": ["go", "skip", "hold", "merge", "rerun", "fix", "give_up", "resolved", "reopen", "ignore", "yank", "keep"]},
     "choice": {"type": "string", "description": "go 时：要取舍的地方选哪个方案，给实现 agent 的一两句中文指示；其他情况空字符串"},
     "reason": {"type": "string", "description": "中文一两句：为什么这样决定"}
   },

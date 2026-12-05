@@ -19,6 +19,8 @@ def load_daemon_module():
 
 DAEMON = load_daemon_module()
 import beta_train  # noqa: E402
+import nightly  # noqa: E402
+import visual_diff  # noqa: E402
 
 
 def clean_git_env() -> dict:
@@ -295,6 +297,158 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
         self.assertIn("--body-file", restore_cmd)
         self.assertIn("--match-head-commit", restore_cmd)
         self.assertIn("deadbeef123", restore_cmd)
+
+    def test_v3_visual_enrichment_extracts_symbols_callsites_and_contracts(self):
+        os.makedirs(os.path.join(self.push_clone, "docs", "architecture"), exist_ok=True)
+        with open(os.path.join(self.push_clone, "docs", "architecture", "contracts.md"), "w", encoding="utf-8") as f:
+            f.write("# 对外契约\n- `fuyu-update-channel`：保存更新通道（stable / beta），严禁改名。\n")
+        with open(os.path.join(self.push_clone, "src", "caller.ts"), "w", encoding="utf-8") as f:
+            f.write("import { add } from './calc.mjs';\nexport const res = add(1, 2);\n")
+        git_cmd(self.push_clone, "add", "docs/architecture/contracts.md", "src/caller.ts")
+        git_cmd(self.push_clone, "commit", "-m", "docs: add contract and caller")
+
+        self.assertTrue(visual_diff.needs_visual_diff(["src/features/settings/UpdatePanel.tsx"]))
+        self.assertFalse(visual_diff.needs_visual_diff(["src-tauri/src/main.rs"]))
+
+        sample_diff = (
+            "+export function add(a, b) {\n"
+            "+  return localStorage.getItem('fuyu-update-channel') ? a + b : 0;\n"
+            "+}\n"
+        )
+        enrichment = visual_diff.build_review_enrichment(DAEMON, sample_diff, "settings.html?test=1",
+                                                         os.path.join(self.logs, "enr.log"))
+        self.assertIn("src/caller.ts", enrichment)
+        self.assertIn("fuyu-update-channel", enrichment)
+        self.assertIn("settings.html?test=1", enrichment)
+
+    def test_v3_verify_update_channels_and_v4_yank_beta_and_cooled_blockers(self):
+        # 1. 冷却冻结模块作为硬条件阻断自动合并
+        hard, _ = DAEMON.merge_blockers(
+            {"mode": "beta", "cooled_modules": ["src/features/tray"]},
+            {"autopilot": {"gate": "auto_fix"}},
+            ["src/features/tray/TrayMenu.tsx"],
+            20,
+            "Release note: x",
+            {"verdict": "approve", "suspicious": False},
+        )
+        self.assertTrue(any("冷却冻结模块" in h for h in hard))
+
+        # 2. 双源清单核验：正常通过 vs 稳定通道串扰报错
+        def fake_run_channels(args, timeout=60, logf=None):
+            d_idx = args.index("--dir") + 1
+            ver = "0.3.16-beta.4" if "beta-channel" in args else "0.3.15"
+            with open(os.path.join(args[d_idx], "latest.json"), "w", encoding="utf-8") as f:
+                f.write(f'{{"version": "{ver}", "platforms": {{"darwin-aarch64": {{}}}}}}')
+            return 0, ""
+
+        class ChM:
+            REPO = "TixXin/Fuyu"
+            LOGS = self.logs
+            run = staticmethod(fake_run_channels)
+            log = staticmethod(lambda _m: None)
+
+        warn = beta_train.verify_update_channels(ChM, "0.3.16-beta.4", os.path.join(self.logs, "ch.log"),
+                                                 site_fetcher=lambda: "0.3.16-beta.4")
+        self.assertEqual(warn, "")
+
+        # 若稳定通道被污染成了 beta 版本 -> 必须抛异常阻断！
+        def polluted_run(args, timeout=60, logf=None):
+            d_idx = args.index("--dir") + 1
+            with open(os.path.join(args[d_idx], "latest.json"), "w", encoding="utf-8") as f:
+                f.write('{"version": "0.3.16-beta.4"}')
+            return 0, ""
+
+        ChM.run = staticmethod(polluted_run)
+        with self.assertRaises(RuntimeError):
+            beta_train.verify_update_channels(ChM, "0.3.16-beta.4", os.path.join(self.logs, "ch2.log"),
+                                              site_fetcher=lambda: "0.3.16-beta.4")
+
+        # 3. Auto-Yank 秒级切回健康清单
+        uploaded = []
+        reported = []
+
+        def yank_run(args, timeout=60, logf=None):
+            if args[:3] == ["gh", "release", "download"]:
+                d_idx = args.index("--dir") + 1
+                with open(os.path.join(args[d_idx], "latest.json"), "w", encoding="utf-8") as f:
+                    f.write('{"version": "0.3.16-beta.3", "platforms": {"windows-x86_64": {}}}')
+                return 0, ""
+            if args[:3] == ["gh", "release", "upload"]:
+                uploaded.append(args)
+                return 0, ""
+            return 0, ""
+
+        class YankM:
+            REPO = "TixXin/Fuyu"
+            LOGS = self.logs
+            run = staticmethod(yank_run)
+            log = staticmethod(lambda _m: None)
+            decide = staticmethod(lambda kind, mat, lf: {"verdict": "yank", "reason": "多用户确认启动闪退", "choice": ""})
+            api_retry = staticmethod(lambda method, path, body: reported.append((path, body)))
+
+        orig_bark = os.environ.get("FUYU_BARK")
+        os.environ["FUYU_BARK"] = "0"
+        try:
+            beta_train.yank_beta(YankM, {
+                "bad_tag": "v0.3.16-beta.4",
+                "good_tag": "v0.3.16-beta.3",
+                "manual": False,
+                "reporter_count": 2,
+                "reports": [{"code": "FB-80", "title": "启动闪退"}],
+            })
+        finally:
+            if orig_bark is None:
+                os.environ.pop("FUYU_BARK", None)
+            else:
+                os.environ["FUYU_BARK"] = orig_bark
+        self.assertEqual(len(uploaded), 1)
+        self.assertIn("beta-channel", uploaded[0])
+        self.assertEqual(reported[-1][1]["event"], "yanked")
+        self.assertEqual(reported[-1][1]["good_tag"], "v0.3.16-beta.3")
+
+    def test_v4_nightly_lessons_and_impossible_updates(self):
+        lessons_init = (
+            "# LESSONS.md\n\n"
+            "## 测试与物理证伪（Red Check）\n\n"
+            "- **[gate]** 提交或推分支前必跑 `pnpm check` *(Seen 2×, 2026-12-04)*。\n"
+        )
+        updated, promos, changed = nightly.apply_lessons_updates(
+            lessons_init,
+            increments=["提交或推分支前必跑 `pnpm check`"],
+            new_lessons=[{
+                "section": "测试与物理证伪（Red Check）",
+                "module": "snapshot",
+                "rule": "改版本号说明后快照未同步 → 漏跑更新快照 → 发版前跑回归快照更新",
+            }],
+            today="2026-12-05",
+        )
+        self.assertEqual(changed, 2)
+        self.assertEqual(len(promos), 1, "Seen 2× 递增到 3× 应触发晋升提醒")
+        self.assertIn("Seen 3×, 2026-12-05", updated)
+        self.assertIn("**[snapshot]**", updated)
+
+        imp_init = (
+            "# IMPOSSIBLE.md\n\n"
+            "## 待攻克案例池（Open）\n\n"
+            "| 代号 | Issue | 模块 | 问题摘要 | 卡住阶段与具体门禁/原因 | 记录时模型 | 记录日期 |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| *(暂无待攻克条目)* | - | - | - | - | - | - |\n\n"
+            "## 已随模型或基建升级攻克（Resolved）\n"
+        )
+        imp_after, codes = nightly.append_impossible_entries(
+            imp_init,
+            [{"code": "FB-91", "issue": 1801, "module": "src-tauri/src/tray",
+              "title": "多显示器托盘偏移 [外链](https://x.com)", "reason": "需要 Windows 双屏真机"}],
+            model_name="gemini-4-carbon-high",
+            today="2026-12-05",
+        )
+        self.assertEqual(codes, ["FB-91"])
+        self.assertNotIn("暂无待攻克条目", imp_after)
+        self.assertNotIn("https://x.com", imp_after, "应剥离 Markdown 外链防死链报错")
+        parsed = nightly.parse_open_impossible(imp_after)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["code"], "FB-91")
+        self.assertEqual(parsed[0]["issue"], 1801)
 
 
 if __name__ == "__main__":

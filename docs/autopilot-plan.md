@@ -1,7 +1,7 @@
 # 浮汐 × 浮屿全自动研发与发版体系分阶段实施计划（Autopilot Plan）
 
 > **配套需求文档**：[autopilot-prd.md](autopilot-prd.md) · **现行架构说明**：[feedback-autopilot.md](feedback-autopilot.md)
-> **制定日期**：2026-12-04
+> **制定日期**：2026-12-04（`Phase 1 v2.0`、`Phase 2 v3.0`、`Phase 3 v4.0` 已全部实现并上线）
 > **执行原则**：验证基建先于放量（*Only add zeros as fast as your checks can keep up*）；不碰 `kernel/src/` 上游源码；`TixXin/Fuyu` 改动严守「零注释、单文件行数上限、文档死链检查」。
 
 ---

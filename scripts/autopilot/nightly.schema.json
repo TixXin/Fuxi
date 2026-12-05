@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "properties": {
+    "increment_matches": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "LESSONS.md 中已存在且本次又重复踩中的规则关键短语（用于把 Seen N× 递增 1）；没有就空数组"
+    },
+    "new_lessons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "section": {
+            "type": "string",
+            "enum": ["测试与物理证伪（Red Check）", "界面、主题与跨平台同胞排查（Sibling Check）", "代码规范、契约与发布说明"]
+          },
+          "module": {"type": "string", "description": "简短模块标签，如 ui/theme、tests、rust/window"},
+          "rule": {"type": "string", "description": "现象/误区 → 根因 → 可机械执行的防呆规则（单行纯文本，不含链接与人名，120 字内）"}
+        },
+        "required": ["section", "module", "rule"]
+      },
+      "description": "最多提炼 2 条真正值得长期记住的新防呆规则；偶发网络波动或无普遍价值的不要写（返回空数组）"
+    },
+    "summary": {"type": "string", "description": "中文一两句总结今晚复盘结论"}
+  },
+  "required": ["increment_matches", "new_lessons", "summary"]
+}

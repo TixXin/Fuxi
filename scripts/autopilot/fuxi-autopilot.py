@@ -14,6 +14,8 @@
   fuxi-autopilot.py dryfix N     演练修复 FB-N：装依赖、agy 改代码、测试、审查都真跑，但不开 issue / 推送 / 开 PR
   fuxi-autopilot.py beta [--force]   演练 beta 车次：判断要不要发、改版本号、写说明、提交，不推送（--force 不管有没有修复都走一遍）
   fuxi-autopilot.py beta --now   现在就按规则发一班 beta（不等时间，真发）
+  fuxi-autopilot.py nightly [--now]  演练或立即跑一次夜间复盘（沉淀 LESSONS.md 与 IMPOSSIBLE.md）
+  fuxi-autopilot.py retry-impossible [--limit N] [--dry]  用当前最新模型批量重跑 IMPOSSIBLE.md 待攻克池
   fuxi-autopilot.py install      装成 launchd 常驻任务 com.fuxi.autopilot（先跑 setup-user.sh）
   fuxi-autopilot.py uninstall    卸载
   fuxi-autopilot.py status       自检：隧道、隔离用户、agy 登录与额度
@@ -1197,9 +1199,10 @@ def claude_json(prompt: str, body: str, schema_file: str, logf: str, timeout: in
     return v if isinstance(v, dict) else None
 
 
-def review(it: dict, t: dict, tests: str, diff: str, logf: str) -> dict:
+def review(it: dict, t: dict, tests: str, diff: str, logf: str, enrichment: str = "") -> dict:
+    extra_sec = f"\n\n{enrichment}" if enrichment else ""
     body = (f"# 反馈与分诊\n{json.dumps({'title': it.get('title'), 'detail': it.get('detail'), 'triage': t}, ensure_ascii=False)}"
-            f"\n\n# 自测\n{tests[-1500:]}\n\n# 提交说明与 diff\n{diff[:150000]}")
+            f"\n\n# 自测\n{tests[-1500:]}{extra_sec}\n\n# 提交说明与 diff\n{diff[:140000]}")
     v = claude_json(render("review.md", repo=REPO), body, "review.schema.json", logf)
     if not v or v.get("verdict") not in ("approve", "request_changes", "reject"):
         raise Stuck("交叉审查没给出结论")
@@ -1211,6 +1214,7 @@ ALLOWED = {
     "merge": ("merge", "hold"),
     "ci": ("rerun", "fix", "give_up"),
     "followup": ("resolved", "reopen", "ignore"),
+    "yank": ("yank", "keep"),
 }
 
 
@@ -1234,6 +1238,9 @@ def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, r
         hard.append("当前模式不自动合并")
     if rv.get("suspicious") or rv.get("verdict") != "approve":
         hard.append("交叉审查没有干净通过")
+    cooled = [m for m in (q.get("cooled_modules") or []) if any(f.startswith(m) for f in files)]
+    if cooled:
+        hard.append("触及 7 天冷却冻结模块 " + "、".join(cooled[:3]))
     if (it.get("autopilot") or {}).get("gate") != "auto_fix":
         soft.append("不是规则直接放行的那类")
     if lines > AUTO_MERGE_LINES or len(files) > AUTO_MERGE_FILES:
@@ -1293,7 +1300,7 @@ def watch_prs(q: dict) -> None:
         slug = f"gh-{w['id']}" if src == "github" else f"fb-{w['id']}"
         mlog = os.path.join(LOGS, f"{slug}-merge.log")
         rc, out = run(["gh", "pr", "view", str(w["pr"]), "-R", REPO, "--json",
-                       "state,mergeCommit,headRefOid,headRefName,autoMergeRequest,statusCheckRollup"],
+                       "state,mergeable,mergeCommit,headRefOid,headRefName,autoMergeRequest,statusCheckRollup"],
                       timeout=60)
         if rc != 0:
             continue
@@ -1314,6 +1321,10 @@ def watch_prs(q: dict) -> None:
             if rc_dis == 0 or not d.get("autoMergeRequest"):
                 post_event(w["id"], "auto_merge_off", source=src)
                 log(f"{code} 的 PR #{w['pr']} 已按 /别合 关闭 GitHub 自动合并")
+            continue
+        if d.get("mergeable") == "CONFLICTING" and not w.get("conflict_pending"):
+            post_event(w["id"], "conflict_detected", source=src)
+            log(f"{code} 的 PR #{w['pr']} 与最新 main 产生冲突（CONFLICTING）")
             continue
         remote_sha = d.get("headRefOid") or ""
         rev_sha = w.get("reviewed_sha") or ""
@@ -1475,8 +1486,87 @@ def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | Non
     return reviewed_sha
 
 
+def rebase_conflict(it: dict, q: dict, st: dict) -> None:
+    code = item_code(it)
+    slug = item_slug(it)
+    with_live(f"浮汐自动驾驶 · 解冲突 {code}：{it.get('title', '')}", f"{slug}-rebase", slug, _rebase_conflict, it, q, st)
+
+
+def _rebase_conflict(it: dict, q: dict, _st: dict) -> None:
+    import visual_diff
+    n = it["id"]
+    src = item_source(it)
+    code = item_code(it)
+    slug = item_slug(it)
+    ap = it.get("autopilot") or {}
+    pr, branch = int(ap.get("pr") or 0), item_branch(it)
+    t = ap.get("triage") or {}
+    issue = n if src == "github" else int(ap.get("issue") or it.get("issue") or 0)
+    logf = os.path.join(LOGS, f"{slug}-rebase-{time.strftime('%m%d%H%M')}.log")
+    post_event(n, "rebase_start", source=src)
+    try:
+        ensure_keychain(logf)
+        inbox = prepare_inbox(it, q["repo"], logf)
+        with open(os.path.join(inbox, "triage.json"), "w", encoding="utf-8") as f:
+            json.dump(t, f, ensure_ascii=False, indent=1)
+        os.chmod(os.path.join(inbox, "triage.json"), 0o644)
+        wt = auto_checkout(slug, branch, logf, from_remote=True)
+        rc_i, out_i = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800,
+                              logf=logf, on_line=live_line)
+        if rc_i != 0:
+            raise Stuck(f"pnpm install 失败：{out_i[-200:]}")
+        log(f"在沙盒中对 {branch} 执行 git rebase origin/main")
+        rc_rb, _ = as_auto(["git", "rebase", "origin/main"], cwd=wt, timeout=180, logf=logf)
+        if rc_rb != 0:
+            log("存在代码冲突，唤醒 agy 按原方案消解冲突")
+            prompt = render("rebase.md", repo=q["repo"], code=code, issue=issue, branch=branch,
+                            inbox=inbox, deny="、".join(q.get("deny_paths") or []))
+            agy_json(prompt, wt, inbox, IMPL_MODEL, None, IMPL_TIMEOUT, logf)
+        # 确认 rebase 已彻底完成且基于最新 origin/main
+        if as_auto(["test", "-d", ".git/rebase-merge"], cwd=wt)[0] == 0 or as_auto(["test", "-d", ".git/rebase-apply"], cwd=wt)[0] == 0:
+            as_auto(["git", "rebase", "--abort"], cwd=wt, logf=logf)
+            raise Stuck(notes_of(wt) or "agent 未完成 rebase 消解")
+        if as_auto(["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"], cwd=wt, logf=logf)[0] != 0:
+            raise Stuck(notes_of(wt) or "消解后分支仍未包含最新 origin/main")
+        tests_ok, tests = run_tests(wt, logf)
+        if not tests_ok:
+            raise Stuck("消解冲突后本地门禁未通过")
+        red_ok, red_msg = verify_red_check(wt, branch, t, logf)
+        if not red_ok:
+            raise Stuck(red_msg)
+        fetch_bundle(slug, wt, branch, logf)
+        strip_ai_trailers(branch, logf)
+        zh_note, en_note, note_err = extract_release_notes(branch, t)
+        if note_err:
+            raise Stuck(note_err)
+        files, lines, diff = diff_facts(branch)
+        bad = hits_deny(files, q.get("deny_paths") or [])
+        if bad:
+            raise Stuck("消解冲突碰到了禁区：" + "、".join(bad[:5]))
+        enrichment = visual_diff.build_review_enrichment(sys.modules[__name__], diff, "", logf)
+        rv = review(it, t, f"{tests}\n{red_msg}".strip(), diff, logf, enrichment=enrichment)
+        if rv.get("suspicious") or rv["verdict"] != "approve":
+            raise Stuck(f"消解冲突后交叉审查未通过：{rv.get('summary')}")
+        reviewed_sha = branch_head_sha(branch)
+        rc_p, out_p = git("push", "-q", "--force-with-lease", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
+        if rc_p != 0:
+            raise Stuck(f"推送 Rebase 后分支失败：{out_p[-200:]}")
+        if pr > 0:
+            sq_subj, sq_body = build_squash_commit(it, t, issue, pr, branch, zh_note, en_note, red_msg)
+            save_squash_meta(pr, sq_subj, sq_body)
+            if ap.get("auto_merge") and not ap.get("disable_auto_merge"):
+                enable_auto_merge(pr, logf, head_sha=reviewed_sha, branch=branch)
+        post_event(n, "rebased", source=src, reviewed_sha=reviewed_sha)
+    except Stuck as e:
+        log(f"{code} 解冲突没成：{e}")
+        post_event(n, "rebase_gave_up", source=src, reason=str(e))
+    except Exception as e:
+        log(f"{code} 解冲突出错：{e}")
+        post_event(n, "rebase_gave_up", source=src, reason=f"自动驾驶出错：{str(e)[:300]}")
+
+
 def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list[str], lines: int,
-            reviewed_sha: str = "", red_summary: str = "") -> str:
+            reviewed_sha: str = "", red_summary: str = "", visual_url: str = "", visual_page: str = "") -> str:
     plan = "\n".join(f"- {p}" for p in t.get("plan") or [])
     probs = "\n".join(f"- {p}" for p in rv.get("problems") or []) or "- 无"
     src = item_source(it)
@@ -1485,7 +1575,12 @@ def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list
     link_line = (f"修复 #{issue}（GitHub Issue）" if src == "github" else f"修复 #{issue}（群反馈 FB-{it['id']}）")
     sha_line = f"- 审查对应提交：`{reviewed_sha[:12]}`\n" if reviewed_sha else ""
     red_line = f"- 物理证伪（Red Check）：{red_summary}\n" if red_summary else ""
-    return (f"## 改了什么\n\n{t.get('summary') or it.get('title')}\n\n{t.get('root_cause') or ''}\n\n{plan}\n\n"
+    vis_sec = (
+        f"\n## 视觉对比（左：修改前 main ｜ 右：本分支 · `{visual_page or '回归页'}`）\n\n"
+        f"![Before vs After]({visual_url})\n"
+    ) if visual_url else ""
+    return (f"## 改了什么\n\n{t.get('summary') or it.get('title')}\n\n{t.get('root_cause') or ''}\n\n{plan}\n"
+            f"{vis_sec}\n"
             f"## 关联\n\n{link_line}\n\n"
             f"## 自动驾驶\n\n本 PR 由浮汐反馈自动驾驶生成：分诊 `{TRIAGE_MODEL}`，实现 `{IMPL_MODEL}`（agy 沙盒、隔离用户），"
             f"交叉审查 Claude（无工具）。\n\n"
@@ -1536,8 +1631,10 @@ def _work(it: dict, q: dict, st: dict) -> None:
                           on_line=live_line)
         if rc != 0:
             raise Stuck(f"pnpm install 失败：{out[-200:]}")
+        import visual_diff
         extra, rv, tests_ok, tests, red_summary = "", {}, False, "", ""
         zh_note, en_note = "", ""
+        vis_png, vis_page = "", ""
         files, lines, diff = [], 0, ""
         for rnd in (1, 2):
             log(f"第 {rnd} 轮：agy 写代码（{IMPL_MODEL}）")
@@ -1575,8 +1672,10 @@ def _work(it: dict, q: dict, st: dict) -> None:
                 raise Stuck("改到了禁区：" + "、".join(bad[:5]))
             if lines > MAX_DIFF_LINES:
                 raise Stuck(f"改动 {lines} 行，超过 {MAX_DIFF_LINES} 行上限")
-            log(f"交叉审查：Claude 读 diff（{len(files)} 个文件，{lines} 行）")
-            rv = review(it, t, f"{tests}\n{red_summary}".strip(), diff, logf)
+            vis_png, vis_page = visual_diff.generate_before_after(sys.modules[__name__], slug, wt, branch, files, logf)
+            enrichment = visual_diff.build_review_enrichment(sys.modules[__name__], diff, vis_page, logf)
+            log(f"交叉审查：Claude 读 diff 与契约/调用链证据（{len(files)} 个文件，{lines} 行）")
+            rv = review(it, t, f"{tests}\n{red_summary}".strip(), diff, logf, enrichment=enrichment)
             log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
             if rv.get("suspicious") or rv["verdict"] == "reject":
                 raise Stuck(f"交叉审查拒绝：{rv.get('summary')}")
@@ -1587,6 +1686,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
         if rv.get("verdict") != "approve":
             raise Stuck(f"两轮后审查仍要求修改：{rv.get('summary')}")
         reviewed_sha = branch_head_sha(branch)
+        vis_url, vis_b64 = visual_diff.upload_visual_asset(sys.modules[__name__], slug, vis_png) if vis_png else ("", "")
         if DRY:
             log(f"（演练）到此为止：分支 {branch}（{reviewed_sha[:8]}）在 {PUSH_CLONE}，{len(files)} 个文件 {lines} 行，{red_summary}，没推送、没开 PR")
             return
@@ -1598,7 +1698,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
         title = (title.splitlines() or [t.get("title_en") or f"fix: {code}"])[0][:120]
         bodyf = os.path.join(LOGS, f"{slug}-pr.md")
         with open(bodyf, "w", encoding="utf-8") as f:
-            f.write(pr_body(it, t, issue, tests_ok, rv, files, lines, reviewed_sha=reviewed_sha, red_summary=red_summary))
+            f.write(pr_body(it, t, issue, tests_ok, rv, files, lines, reviewed_sha=reviewed_sha,
+                            red_summary=red_summary, visual_url=vis_url, visual_page=vis_page))
         run(["gh", "label", "create", "autopilot", "-R", REPO, "--color", "5319e7",
              "--description", "浮汐反馈自动驾驶生成"], timeout=60)
         pr_args = ["gh", "pr", "create", "-R", REPO, "--draft", "--base", "main", "--head", branch,
@@ -1635,6 +1736,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
         if why:
             log("不自动合并：" + "；".join(why))
         post_event(n, "pr", source=src, pr=pr, url=url, reviewed_sha=reviewed_sha,
+                   visual_url=vis_url, visual_base64=vis_b64 if vis_b64 else "",
                    review=f"{rv['verdict']}，{rv.get('summary')}",
                    tests="通过" if tests_ok else "未通过", auto_merge=not why, why_manual="；".join(why),
                    decided_merge=(dm or {}).get("verdict", ""), decided_reason=(dm or {}).get("reason", ""))
@@ -1647,11 +1749,28 @@ def _work(it: dict, q: dict, st: dict) -> None:
         post_event(n, "stuck", source=src, reason=f"自动驾驶出错：{str(e)[:300]}")
 
 
-# ---------- beta 车次 ----------
+# ---------- beta 车次、紧急撤回、正式版毕业与凌晨夜审 ----------
 def beta(q: dict, dry: bool = False, force: bool = False) -> None:
     import beta_train
     title = "浮汐自动驾驶 · " + ("演练 beta 车次" if dry else "自动 beta 车次")
     with_live(title, "beta", "beta", beta_train.run_train, sys.modules[__name__], q, dry, force)
+
+
+def yank(req: dict, dry: bool = False) -> None:
+    import beta_train
+    with_live(f"浮汐自动驾驶 · 撤回测试版 {req.get('bad_tag', '')} → {req.get('good_tag', '')}",
+              "yank", "beta", beta_train.yank_beta, sys.modules[__name__], req, dry)
+
+
+def graduate(req: dict, dry: bool = False) -> None:
+    import beta_train
+    beta_train.graduate_stable_issues(sys.modules[__name__], req, dry=dry)
+
+
+def nightly_run(q: dict, dry: bool = False) -> None:
+    import nightly
+    with_live("浮汐自动驾驶 · 凌晨自进化夜审（LESSONS.md + IMPOSSIBLE.md）",
+              "nightly", "nightly", nightly.run_nightly, sys.modules[__name__], q, dry)
 
 
 # ---------- 循环 ----------
@@ -1662,6 +1781,11 @@ def tick(st: dict) -> None:
     global REPO
     q = api("GET", "/autopilot")
     REPO = q.get("repo") or REPO
+    if q.get("yank_due"):
+        yank(q["yank_due"])
+        return
+    if q.get("graduate_due"):
+        graduate(q["graduate_due"])
     if q.get("watch"):
         watch_prs(q)
     if q.get("gh_followup") and q["mode"] != "off":
@@ -1669,6 +1793,9 @@ def tick(st: dict) -> None:
             handle_gh_followup(fu, q)
     if q.get("beta_due"):
         beta(q)
+        return
+    if q.get("nightly_due"):
+        nightly_run(q)
         return
     if q["mode"] == "off" or not (q["triage"] or q["work"]):
         return
@@ -1681,6 +1808,14 @@ def tick(st: dict) -> None:
         return
     if q["triage"]:
         triage(q["triage"][0], q, st)
+        return
+    rebases = [
+        x for x in q["work"]
+        if (x.get("autopilot") or {}).get("stage") == "pr"
+        and ((x.get("autopilot") or {}).get("rebase_due") or (x.get("autopilot") or {}).get("rebasing"))
+    ]
+    if rebases:   # 自动解冲突不占每天的新开工名额
+        rebase_conflict(rebases[0], q, st)
         return
     ci = [x for x in q["work"] if (x.get("autopilot") or {}).get("stage") == "pr"]
     if ci:   # 修 CI 不占每天的开工名额
@@ -1823,6 +1958,18 @@ if __name__ == "__main__":
             beta(q)
         else:
             beta(q, dry=True, force="--force" in sys.argv)
+    elif cmd == "nightly":
+        q = api("GET", "/autopilot")
+        REPO = q.get("repo") or REPO
+        nightly_run(q, dry="--now" not in sys.argv)
+    elif cmd == "retry-impossible":
+        import nightly
+        lim = 3
+        if "--limit" in sys.argv:
+            idx = sys.argv.index("--limit")
+            if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit():
+                lim = int(sys.argv[idx + 1])
+        nightly.retry_impossible(sys.modules[__name__], limit=lim, dry="--dry" in sys.argv)
     elif cmd == "install":
         install()
     elif cmd == "uninstall":

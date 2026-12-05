@@ -141,6 +141,8 @@ def serve(bridge: "Bridge") -> None:
                 return self._json(200, {"ok": True, "nodes": snap, "active": active})
             if u.path == "/autopilot":
                 return self._json(200, {"ok": True, **bridge.autopilot.queue()})
+            if u.path == "/autopilot/nightly":
+                return self._json(200, {"ok": True, **bridge.autopilot.nightly_material()})
             m_ap_gh_get = re.fullmatch(r"/autopilot/github/(\d+)", u.path)
             if m_ap_gh_get:
                 row = bridge.autopilot.get_gh(int(m_ap_gh_get.group(1)))
@@ -359,6 +361,37 @@ def serve(bridge: "Bridge") -> None:
                     return self._json(200, {"ok": True, **bridge.autopilot.beta(body)})
                 except ValueError as e:
                     return self._json(400, {"ok": False, "error": str(e)})
+            if path == "/autopilot/nightly":
+                body = self._body()
+                if body is None:
+                    return
+                return self._json(200, {"ok": True, **bridge.autopilot.record_nightly(body)})
+            if path == "/autopilot/graduate":
+                body = self._body()
+                if body is None:
+                    return
+                return self._json(200, {"ok": True, **bridge.autopilot.record_graduate(body)})
+            if path == "/autopilot/asset":
+                from .issues import IssueError
+                body = self._body()
+                if body is None:
+                    return
+                fname = str(body.get("filename") or "").strip()
+                b64 = str(body.get("image_base64") or "").strip()
+                if not fname or not b64:
+                    return self._json(400, {"ok": False, "error": "需要 filename 与 image_base64"})
+                try:
+                    raw = base64.b64decode(b64, validate=True)
+                except ValueError:
+                    return self._json(400, {"ok": False, "error": "image_base64 无效"})
+                gh = getattr(getattr(bridge, "fixflow", None), "gh", None)
+                if gh is None or not gh.ready:
+                    return self._json(503, {"ok": False, "error": "桥接未配置 FUXI_GITHUB_ISSUE_TOKEN"})
+                try:
+                    url = gh.upload_asset(fname, raw)
+                except IssueError as e:
+                    return self._json(502, {"ok": False, "error": str(e)})
+                return self._json(200, {"ok": True, "url": url})
             m_ap_gh = re.fullmatch(r"/autopilot/github/(\d+)", path)
             if m_ap_gh:
                 body = self._body() if int(self.headers.get("Content-Length") or 0) > 0 else {}

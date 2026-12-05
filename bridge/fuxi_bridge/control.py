@@ -24,6 +24,7 @@
   /autopilot /自动驾驶      反馈自动驾驶状态；/autopilot 暂停|恢复|模式 off/triage/pr
   /做 编号 [补充说明]        批准自动驾驶修这条（分诊结论是「先问你」时用）；/别做 编号 不自动处理
   /别合 编号                自动驾驶的 PR 别自动合并，等你回「合并」
+  /撤回beta [好版本号]      把测试版通道清单切回上一健康版本并暂停自动发版；/恢复beta 恢复自动发版
   /outreach /营业          群营业状态；/outreach idle 试写；/outreach welcome；/outreach fix v0.3.14
   /fuyu /浮屿              浮屿版本与动态；/fuyu 1244 查进度；/fuyu search 问题；/fuyu sync
   /cron /定时              等发的定时消息；/cron cancel 编号 取消
@@ -413,6 +414,12 @@ class Control:
     def autopilot_hold(self, arg: str) -> str:
         return self.b.autopilot.hold_merge(arg)
 
+    def autopilot_yank(self, arg: str) -> str:
+        return self.b.autopilot.request_yank(arg)
+
+    def autopilot_resume_beta(self, arg: str) -> str:
+        return self.b.autopilot.resume_beta(arg)
+
     def ignore(self, arg: str) -> str:
         from . import feedback as fb_mod
         iid = fb_mod.parse_fb_id(arg)
@@ -568,6 +575,8 @@ COMMANDS = {
     "/开issue": "open_issue", "/issue": "open_issue",
     "/自动驾驶": "autopilot", "/autopilot": "autopilot",
     "/做": "autopilot_go", "/别做": "autopilot_no", "/别合": "autopilot_hold",
+    "/撤回beta": "autopilot_yank", "/yankbeta": "autopilot_yank",
+    "/恢复beta": "autopilot_resume_beta", "/resumebeta": "autopilot_resume_beta",
     "/营业": "outreach", "/outreach": "outreach",
     "/定时": "scheduled", "/cron": "scheduled", "/sched": "scheduled",
     "/换码": "group_qr", "/qr": "group_qr",

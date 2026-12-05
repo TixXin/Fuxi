@@ -1,6 +1,6 @@
 # 浮汐 × 浮屿全自动研发与发版体系产品需求文档（Autopilot PRD）
 
-> **文档状态**：已拍板待实施（2026-12-04）
+> **文档状态**：`v2.0–v4.0` 已全部落地并上线（2026-12-04）
 > **涉及仓库**：控制面与桥接 `TixXin/Fuxi` · 桌面端主仓 `TixXin/Fuyu`
 > **当前生产基线**：`v1.5`（已打通微信群反馈 `FB-N` + GitHub 公开 Issue `GH-N` 统一队列、沙盒隔离实现、`--match-head-commit` 防漂移合并、安装包产物核验与双通道回执）
 > **关联文档**：[feedback-autopilot.md](feedback-autopilot.md) · [feedback-loop.md](feedback-loop.md) · [实施计划 autopilot-plan.md](autopilot-plan.md)

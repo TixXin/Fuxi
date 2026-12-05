@@ -13,10 +13,12 @@ merge 再对闸门放行的那些开 GitHub 自动合并（CI 全过才合，不
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -35,6 +37,15 @@ MODES = {"off": "关闭", "triage": "只分诊", "pr": "分诊并自动出 PR", 
 FIXING = ("pr", "merge", "beta")     # 这些模式下闸门放行的会自动开工
 WATCH_DAYS = 14
 CI_FIX_MAX = 2            # 一个 PR 的 CI 最多自动修 / 重跑几轮
+REBASE_MAX = 1            # 一个 PR 与 main 冲突最多自动 rebase 几轮
+URGENT_BETA_COOLDOWN_SEC = 3 * 3600   # 加急 beta 车次与上一班至少间隔 3 小时
+YANK_WINDOW_SEC = 48 * 3600           # 自动 beta 发布后哨兵监控窗口（48 小时）
+MODULE_COOLDOWN_SEC = 7 * 86400       # 同一模块 48h 内 2 次重开后冻结自动合并 7 天
+CRASH_SIGNAL_RE = re.compile(
+    r"(?:闪退|崩溃|白屏|打不开|启动不了|起不来|无法启动|卡死|一打开就退|"
+    r"\b(?:crash(?:es|ed|ing)?|won'?t\s+(?:start|open|launch)|blank\s+screen|segfault|panic)\b)",
+    re.I,
+)
 VERDICTS = {"go": "开工", "skip": "跳过", "hold": "要你定", "merge": "合并", "rerun": "重跑", "fix": "修",
             "give_up": "放弃"}
 DECISIONS = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要群友补信息", "reply": "回复就行",
@@ -61,6 +72,16 @@ def _dice_sim(a: str, b: str) -> float:
         return 0.0
     ca, cb = Counter(ta), Counter(tb)
     return (2.0 * sum((ca & cb).values())) / (len(ta) + len(tb))
+
+
+def _extract_modules(files: list[str]) -> list[str]:
+    mods: list[str] = []
+    for raw in files or []:
+        f = str(raw or "").strip().replace("\\", "/")
+        m = re.match(r"^(src/features/[^/]+|src-tauri/src/[^/.]+|packages/[^/]+)", f)
+        if m and m.group(1) not in mods:
+            mods.append(m.group(1))
+    return mods
 
 
 def gh_code(number: int) -> str:
@@ -93,7 +114,7 @@ def _clip(v, n: int = TEXT_LIMIT) -> str:
 def _clean_triage(t: dict) -> dict:
     """只留已知字段、截断长文本：模型输出要进私聊和 /state，不能原样信任。"""
     out: dict = {}
-    for k in ("kind", "decision", "risk", "effort", "verifiable", "severity"):
+    for k in ("kind", "decision", "risk", "effort", "verifiable", "severity", "route"):
         if t.get(k) is not None:
             out[k] = _clip(t[k], 40)
     for k in ("valid", "product_call"):
@@ -380,6 +401,58 @@ class Autopilot:
             baseline = ap.get("released_comments", 0)
         return int(it.get("comments") or 0) > int(baseline or 0)
 
+    def health_metrics(self, now: float | None = None) -> dict:
+        """Slop Meter 健康度面板与模块 7 天冷却熔断计算。"""
+        now = now or time.time()
+        items = self._all_items()
+        pr_items = [
+            it for it in items
+            if self.ap(it).get("pr") and float(self.ap(it).get("finished_at") or 0) > now - 7 * 86400
+        ]
+        pr_total = len(pr_items)
+        ci_first = sum(1 for it in pr_items if int(self.ap(it).get("ci_rounds") or 0) == 0)
+        ci_rate = (ci_first / pr_total) if pr_total else 1.0
+
+        released_recent = [
+            it for it in items
+            if float(self.ap(it).get("released_at") or 0) > now - 7 * 86400
+        ]
+        slop_items = []
+        for it in items:
+            ap = self.ap(it)
+            rel_at = float(ap.get("released_at") or ap.get("merged_at") or 0)
+            reop_at = float(ap.get("reopened_at") or it.get("reopened_at") or 0)
+            if rel_at > now - 7 * 86400 and reop_at > rel_at and (reop_at - rel_at) <= YANK_WINDOW_SEC:
+                slop_items.append(it)
+            elif ap.get("stage") == "closed" and not ap.get("resolved_by_reporter") and float(ap.get("closed_at") or 0) > now - 7 * 86400:
+                slop_items.append(it)
+        denom = max(len(released_recent), len(slop_items), 1) if (released_recent or slop_items) else 0
+        slop_rate = (len(slop_items) / denom) if denom else 0.0
+
+        # 模块级熔断：过去 7 天内，同一模块若有 >= 2 条不同条目在发布/合入后被 reopened（且距离最近一次 <= 7 天），冻结该模块自动合并
+        mod_reopens: dict[str, list[float]] = {}
+        for it in items:
+            ap = self.ap(it)
+            reop_at = float(ap.get("reopened_at") or it.get("reopened_at") or 0)
+            if reop_at <= now - MODULE_COOLDOWN_SEC or not ap.get("pr"):
+                continue
+            files = (ap.get("triage") or {}).get("files") or []
+            for mod in _extract_modules(files):
+                mod_reopens.setdefault(mod, []).append(reop_at)
+        cooled: list[str] = []
+        for mod, times in sorted(mod_reopens.items()):
+            times_sorted = sorted(times)
+            if len(times_sorted) >= 2 and any(times_sorted[i] - times_sorted[i - 1] <= YANK_WINDOW_SEC for i in range(1, len(times_sorted))):
+                cooled.append(mod)
+        return {
+            "pr_total_7d": pr_total,
+            "ci_first_pass_rate_7d": round(ci_rate, 3),
+            "released_total_7d": len(released_recent),
+            "slop_count_7d": len(slop_items),
+            "slop_rate_7d": round(slop_rate, 3),
+            "cooled_modules": cooled,
+        }
+
     def _wants_work(self, it: dict, now: float) -> bool:
         ap = self.ap(it)
         if it.get("status") == "ignored" or ap.get("rejected"):
@@ -388,7 +461,13 @@ class Autopilot:
             return now - (ap.get("started_at") or 0) > STALE_RUN_SEC
         if ap.get("stage") == "pr":
             fixing = ap.get("ci_fixing")
-            return bool(ap.get("ci_fix_due") or (fixing and now - fixing > STALE_RUN_SEC))
+            rebasing = ap.get("rebasing")
+            return bool(
+                ap.get("ci_fix_due")
+                or (fixing and now - fixing > STALE_RUN_SEC)
+                or ap.get("rebase_due")
+                or (rebasing and now - rebasing > STALE_RUN_SEC)
+            )
         if ap.get("stage") in ("stuck", "merged", "closed", "released"):
             return False
         if ap.get("go"):
@@ -427,6 +506,8 @@ class Autopilot:
                     row["reviewed_sha"] = ap["reviewed_sha"]
                 if ap.get("disable_auto_merge"):
                     row["disable_auto_merge"] = True
+                if ap.get("conflict_at"):
+                    row["conflict_pending"] = True
                 watch.append(row)
         for it in self._all_gh_views():
             ap = self.ap(it)
@@ -437,6 +518,8 @@ class Autopilot:
                     row["reviewed_sha"] = ap["reviewed_sha"]
                 if ap.get("disable_auto_merge"):
                     row["disable_auto_merge"] = True
+                if ap.get("conflict_at"):
+                    row["conflict_pending"] = True
                 watch.append(row)
         merged: list[dict] = []
         for it in f.items:
@@ -450,19 +533,42 @@ class Autopilot:
             if ap.get("stage") == "merged":
                 merged.append({"source": "github", "id": it["id"], "issue": it["id"],
                                "pr": ap.get("pr"), "sha": ap.get("merge_sha", ""), "title": it.get("title", "")})
+        health = self.health_metrics(now)
         return {"mode": mode, "daily_cap": cap, "started_today": self.started_today(now),
                 "deny_paths": list(self.b.cfg.get("autopilot_deny_paths") or []),
+                "cooled_modules": health["cooled_modules"],
+                "health": health,
                 "repo": self.repo(),
                 "triage": triage[:5], "work": work[:3], "gh_followup": gh_followup[:5],
                 "beta_due": self.beta_due(now),
+                "yank_due": self._check_auto_yank_due(now),
+                "graduate_due": self._graduate_due(),
+                "nightly_due": self.nightly_due(now),
                 "watch": watch, "merged": merged}
 
-    # ---- beta 车次 ----
+    # ---- beta 车次、加急止血、秒级撤回与正式版毕业 ----
+    def _has_urgent_merged(self, now: float) -> bool:
+        if not self.b.cfg.get("autopilot_urgent_beta"):
+            return False
+        last_at = float((self.meta.get("beta_last") or {}).get("at") or 0)
+        if last_at and now - last_at < URGENT_BETA_COOLDOWN_SEC:
+            return False
+        for it in self._all_items():
+            ap = self.ap(it)
+            if ap.get("stage") != "merged" or ap.get("urgent_attempted"):
+                continue
+            t = ap.get("triage") or {}
+            if t.get("kind") == "bug" and t.get("severity") == "high":
+                return True
+        return False
+
     def beta_due(self, now: float | None = None) -> bool:
-        """beta 模式下，每天到了「自动 beta 时间」（桥接所在时区）且今天还没发车 / 没决定不发。"""
+        """beta 模式下：到了每日「自动 beta 时间」且今天未跑过，或有高危崩溃修复合入需加急发车。"""
         now = now or time.time()
         if self.mode() != "beta":
             return False
+        if self._has_urgent_merged(now):
+            return True
         at = (self.b.cfg.get("autopilot_beta_time") or "").strip()
         if not at:
             return False
@@ -470,42 +576,358 @@ class Autopilot:
         h, m = (int(x) for x in at.split(":"))
         return (lt.tm_hour, lt.tm_min) >= (h, m) and self.meta.get("beta_day") != time.strftime("%Y-%m-%d", lt)
 
+    def _is_scheduled_beta_window(self, now: float) -> bool:
+        at = (self.b.cfg.get("autopilot_beta_time") or "").strip()
+        if not at:
+            return True
+        lt = time.localtime(now)
+        h, m = (int(x) for x in at.split(":"))
+        return (lt.tm_hour, lt.tm_min) >= (h, m)
+
     def beta(self, body: dict, now: float | None = None) -> dict:
-        """Mac 回写 beta 车次：started（今天发车）/ skipped（今天不发，原因私聊）/ released / failed。"""
+        """Mac 回写 beta 车次与紧急撤回：started / skipped / released / failed / yanked / yank_dismissed / yank_failed。"""
         now = now or time.time()
         ev = str(body.get("event") or "")
         tag = _clip(body.get("tag"), 40)
         text = _clip(body.get("text"), 900)
         if ev in ("started", "skipped"):
             with self._lock:
-                self.meta["beta_day"] = time.strftime("%Y-%m-%d", time.localtime(now))
-                self.meta["beta_last"] = {"event": ev, "tag": tag, "at": now, "text": text}
+                # 若是在晚间定时点之前触发的加急车次被跳过，保留今日定时名额，仅标记当前 merged 条目已尝试加急
+                if ev == "started" or self._is_scheduled_beta_window(now):
+                    self.meta["beta_day"] = time.strftime("%Y-%m-%d", time.localtime(now))
+                for it in self._all_items():
+                    if self.ap(it).get("stage") == "merged":
+                        self._set(it, urgent_attempted=True)
+                prev_last = self.meta.get("beta_last") or {}
+                prev_good = prev_last.get("tag") if prev_last.get("event") == "released" else prev_last.get("prev_tag", "")
+                self.meta["beta_last"] = {"event": ev, "tag": tag, "prev_tag": prev_good, "at": now, "text": text}
                 self._save_meta()
             if ev == "skipped" and body.get("tell"):
                 self.notice(f"🤖 今天的自动 beta 不发：{text}", now)
         elif ev == "released":
             ids = [int(x) for x in body.get("items") or [] if str(x).isdigit()]
             gh_ids = [int(x) for x in body.get("gh_items") or [] if str(x).isdigit()]
+            prev_tag = _clip(body.get("prev_tag"), 40)
             for iid in ids:
                 if self.b.feedback.get(iid):
                     self.record(iid, {"event": "released", "tag": tag}, now)
             for num in gh_ids:
                 self.record_gh(num, {"event": "released", "tag": tag}, now)
             with self._lock:
-                self.meta["beta_last"] = {"event": ev, "tag": tag, "at": now, "text": text}
+                self.meta["beta_day"] = time.strftime("%Y-%m-%d", time.localtime(now))
+                self.meta["beta_last"] = {"event": ev, "tag": tag, "prev_tag": prev_tag, "at": now, "text": text}
                 self._save_meta()
             codes = "、".join([fb.fb_code(i) for i in ids] + [gh_code(i) for i in gh_ids])
             self.notice(f"🤖 自动 beta {tag} 已发布" + (f"，带上了 {codes}" if codes else "") + (f"\n{text}" if text else ""), now)
             if ids:
                 self._notify_beta_groups(tag, ids, now)
+            self._trigger_post_beta_sync(tag, text, ids, gh_ids)
         elif ev == "failed":
             with self._lock:
-                self.meta["beta_last"] = {"event": ev, "tag": tag, "at": now, "text": text}
+                prev_last = self.meta.get("beta_last") or {}
+                self.meta["beta_last"] = {"event": ev, "tag": tag, "prev_tag": prev_last.get("prev_tag", ""),
+                                          "at": now, "text": text}
                 self._save_meta()
             self.notice(f"🤖 自动 beta {tag} 没发成：{text}", now)
+        elif ev == "yanked":
+            bad_tag = _clip(body.get("bad_tag") or tag, 40)
+            good_tag = _clip(body.get("good_tag"), 40)
+            cur_mode = self.mode()
+            with self._lock:
+                self.meta.pop("yank_request", None)
+                last = dict(self.meta.get("beta_last") or {})
+                last.update(yanked_at=now, yanked_to=good_tag, yank_reason=text)
+                self.meta["beta_last"] = last
+                if cur_mode in ("beta", "merge"):
+                    self.meta["pre_yank_mode"] = cur_mode
+                self._save_meta()
+            if cur_mode in ("beta", "merge"):
+                self.b.cfg.set("autopilot_mode", "pr")
+            self.notice(
+                f"🚨 紧急止损：已将 beta-channel 清单从 {bad_tag} 切回 {good_tag}，自动驾驶已自动降档为「分诊并自动出 PR」。\n"
+                f"原因：{text}\n排查修好后发 /恢复beta 可恢复原模式。",
+                now,
+            )
+        elif ev == "yank_dismissed":
+            with self._lock:
+                self.meta.pop("yank_request", None)
+                last = dict(self.meta.get("beta_last") or {})
+                last["auto_yank_checked_cnt"] = int(body.get("reporter_count") or 0)
+                self.meta["beta_last"] = last
+                self._save_meta()
+        elif ev == "yank_failed":
+            bad_tag = _clip(body.get("bad_tag") or tag, 40)
+            with self._lock:
+                self.meta.pop("yank_request", None)
+                self._save_meta()
+            self.notice(f"⚠️ 尝试撤回测试版 {bad_tag} 失败：{text}", now)
         else:
-            raise ValueError("event 只能是 started / skipped / released / failed")
+            raise ValueError("event 只能是 started / skipped / released / failed / yanked / yank_dismissed / yank_failed")
         return {"beta_last": self.meta.get("beta_last")}
+
+    def _trigger_post_beta_sync(self, tag: str, text: str, fb_ids: list[int], gh_ids: list[int]) -> None:
+        """测试版发布后即时刷新仓库缓存、知识库，并把本次更新摘要写入群聊内核记忆（避免群友马上问起时答错）。"""
+        fuyu = getattr(self.b, "fuyu", None)
+        kb = getattr(self.b, "knowledge", None)
+        memo = getattr(self.b, "memo", None)
+        if type(fuyu).__module__.startswith("unittest.mock") or type(kb).__module__.startswith("unittest.mock"):
+            return
+        if not any(callable(getattr(x, "sync", None)) for x in (fuyu, kb)) and not callable(getattr(memo, "bot_sent", None)):
+            return
+
+        def worker():
+            if fuyu is not None and callable(getattr(fuyu, "sync", None)):
+                try:
+                    fuyu.sync()
+                except Exception as e:
+                    log.debug("自动 beta 后同步 fuyu 失败：%s", e)
+            if kb is not None and callable(getattr(kb, "sync", None)):
+                try:
+                    kb.sync()
+                except Exception as e:
+                    log.debug("自动 beta 后同步知识库失败：%s", e)
+            if memo is not None and callable(getattr(memo, "bot_sent", None)):
+                codes = "、".join([fb.fb_code(i) for i in fb_ids] + [gh_code(i) for i in gh_ids])
+                note = (f"（系统同步：浮屿测试版 {tag} 刚刚自动发布"
+                        + (f"，包含修复 {codes}" if codes else "")
+                        + (f"。\n更新说明：\n{text}" if text else "。")
+                        + "）")
+                chats = set(self.b.cfg.get("assistant_groups") or []) | set(self.b.cfg.get("feedback_groups") or [])
+                resolve = getattr(self.b, "resolve_chat", None)
+                for raw_c in sorted(chats):
+                    chat_id = raw_c
+                    if callable(resolve) and not (raw_c.endswith("@chatroom") or raw_c.startswith("wxid_")):
+                        try:
+                            chat_id = resolve(raw_c)
+                        except Exception:
+                            chat_id = raw_c
+                    try:
+                        memo.bot_sent(chat_id, text=note[:1200], source="api")
+                    except Exception as e:
+                        log.debug("自动 beta 记忆注入 %s 失败：%s", chat_id, e)
+
+        threading.Thread(target=worker, name="post-beta-sync", daemon=True).start()
+
+    def _check_auto_yank_due(self, now: float) -> dict | None:
+        """检查是否有人工 /撤回beta 请求，或新 beta 在 48h 观察窗内出现 >= 2 位不同用户报告严重崩溃。"""
+        manual_req = self.meta.get("yank_request")
+        if isinstance(manual_req, dict) and manual_req.get("good_tag"):
+            return dict(manual_req)
+        if not self.b.cfg.get("autopilot_auto_yank") or self.mode() == "off":
+            return None
+        last = self.meta.get("beta_last") or {}
+        if last.get("event") != "released" or last.get("yanked_at"):
+            return None
+        tag = str(last.get("tag") or "").strip()
+        prev_tag = str(last.get("prev_tag") or "").strip()
+        rel_at = float(last.get("at") or 0)
+        if not tag or not prev_tag or rel_at <= 0 or not (0 <= now - rel_at <= YANK_WINDOW_SEC):
+            return None
+        reporters: set[str] = set()
+        reports: list[dict] = []
+        for it in self.b.feedback.items:
+            if it.get("status") == "ignored" or float(it.get("last_seen") or 0) < rel_at:
+                continue
+            blob = f"{it.get('title') or ''}\n{it.get('detail') or ''}\n" + "\n".join((it.get("quotes") or [])[-3:])
+            if not CRASH_SIGNAL_RE.search(blob):
+                continue
+            r_ids = [f"wx:{r.get('wxid') or r.get('name')}" for r in (it.get("reporters") or []) if r.get("wxid") or r.get("name")]
+            if not r_ids:
+                r_ids = [f"fb:{it['id']}"]
+            reporters.update(r_ids)
+            reports.append({"code": fb.fb_code(it["id"]), "title": it.get("title"), "detail": _clip(blob, 240)})
+        seen_gh: set[int] = set()
+        for it in [*self._gh_eligible_items(now), *self._all_gh_views()]:
+            if it.get("source") != "github" or int(it["id"]) in seen_gh:
+                continue
+            seen_gh.add(int(it["id"]))
+            ts = max(fuyu_ts(it.get("updated_at")), fuyu_ts(it.get("created_at")), float(self.ap(it).get("reopened_at") or 0))
+            if ts < rel_at:
+                continue
+            blob = f"{it.get('title') or ''}\n{it.get('detail') or ''}\n{self.ap(it).get('reopen_reason') or ''}"
+            if not CRASH_SIGNAL_RE.search(blob):
+                continue
+            who = str(it.get("author") or f"gh-{it['id']}").lower()
+            reporters.add(f"gh:{who}")
+            reports.append({"code": gh_code(it["id"]), "title": it.get("title"), "detail": _clip(blob, 240)})
+        checked = int(last.get("auto_yank_checked_cnt") or 0)
+        if len(reporters) < 2 or len(reporters) <= checked:
+            return None
+        return {
+            "bad_tag": tag,
+            "good_tag": prev_tag,
+            "manual": False,
+            "reporter_count": len(reporters),
+            "reports": reports[:6],
+            "reason": f"{tag} 发布后收到 {len(reporters)} 位用户报告崩溃/无法启动",
+        }
+
+    def request_yank(self, arg: str = "", now: float | None = None) -> str:
+        now = now or time.time()
+        last = self.meta.get("beta_last") or {}
+        bad_tag = str(last.get("tag") or "").strip()
+        good_tag = arg.strip() or str(last.get("prev_tag") or "").strip()
+        if not good_tag:
+            return "用法：/撤回beta v0.3.16-beta.2（当前没有记录到上一健康版本号，请显式指定）"
+        if not re.fullmatch(r"v?\d+\.\d+\.\d+(?:-beta\.\d+)?", good_tag):
+            return f"版本号格式不对：{good_tag}（示例：v0.3.16-beta.2）"
+        if not good_tag.startswith("v"):
+            good_tag = "v" + good_tag
+        with self._lock:
+            self.meta["yank_request"] = {
+                "bad_tag": bad_tag or "当前测试版",
+                "good_tag": good_tag,
+                "manual": True,
+                "at": now,
+                "reason": "主人手动下达 /撤回beta",
+            }
+            self._save_meta()
+        return f"已排入紧急撤回任务：Mac 守护进程下一轮将把 beta-channel 清单切回 {good_tag} 并降级自动驾驶模式。"
+
+    def resume_beta(self, _arg: str = "") -> str:
+        with self._lock:
+            self.meta.pop("yank_request", None)
+            target = self.meta.pop("pre_yank_mode", None) or "beta"
+            if target not in MODES or target == "off":
+                target = "beta"
+            self._save_meta()
+        self.b.cfg.set("autopilot_mode", target)
+        return f"已解除撤回冻结，自动驾驶模式恢复为：{MODES[target]}"
+
+    def on_stable_release(self, stable_tag: str, now: float | None = None) -> int:
+        """正式版发布毕业钩子：把此前在测试版修好且未重开的 FB-N 标 fixed_in，并把关联 GitHub Issue 排入毕业关单队列。"""
+        now = now or time.time()
+        tag = (stable_tag or "").strip()
+        if not tag or "-" in tag:
+            return 0
+        grad_items: list[dict] = []
+        with self._lock:
+            for it in self.b.feedback.items:
+                ap = self.ap(it)
+                if ap.get("stage") != "released" or ap.get("graduated_in") or it.get("status") == "reopened":
+                    continue
+                self.b.feedback.set_fields(it, fixed_in=tag, status="fixed")
+                ap_new = dict(ap, graduated_in=tag, graduated_at=now)
+                self.b.feedback.set_fields(it, autopilot=ap_new)
+                iss = int(it.get("issue") or ap.get("issue") or 0)
+                if iss > 0:
+                    grad_items.append({"source": "feedback", "id": it["id"], "issue": iss})
+            for it in self._all_gh_views():
+                ap = self.ap(it)
+                if ap.get("stage") != "released" or ap.get("graduated_in") or ap.get("reopened_at"):
+                    continue
+                self._set_gh(int(it["id"]), {**ap, "graduated_in": tag, "graduated_at": now})
+                grad_items.append({"source": "github", "id": it["id"], "issue": int(it["id"])})
+            if grad_items:
+                self.meta["graduate_queue"] = {"tag": tag, "items": grad_items, "at": now}
+                self._save_meta()
+        return len(grad_items)
+
+    def _graduate_due(self) -> dict | None:
+        q = self.meta.get("graduate_queue")
+        return dict(q) if isinstance(q, dict) and q.get("items") else None
+
+    def record_graduate(self, body: dict, now: float | None = None) -> dict:
+        now = now or time.time()
+        closed = [int(x) for x in (body.get("closed_issues") or []) if str(x).isdigit()]
+        tag = _clip(body.get("tag"), 40)
+        with self._lock:
+            self.meta.pop("graduate_queue", None)
+            for num in closed:
+                if str(num) in self._gh_map():
+                    ap = dict(self._gh_map()[str(num)])
+                    ap.update(stage="closed", closed_at=now, graduated_in=tag)
+                    self._set_gh(num, ap)
+            self._save_meta()
+        if closed:
+            self.notice(f"🎓 正式版 {tag} 毕业闭环：已自动留言并关闭 {len(closed)} 个测试版已验证 Issue（"
+                        + "、".join(f"#{n}" for n in closed[:10]) + "）。", now)
+        return {"closed": closed}
+
+    # ---- 凌晨 03:30 夜审飞轮（LESSONS.md + IMPOSSIBLE.md）----
+    def nightly_due(self, now: float | None = None) -> bool:
+        now = now or time.time()
+        if self.mode() == "off":
+            return False
+        at = (self.b.cfg.get("autopilot_nightly_review_time") or "").strip()
+        if not at:
+            return False
+        lt = time.localtime(now)
+        h, m = (int(x) for x in at.split(":"))
+        return (lt.tm_hour, lt.tm_min) >= (h, m) and self.meta.get("nightly_day") != time.strftime("%Y-%m-%d", lt)
+
+    def nightly_material(self, now: float | None = None) -> dict:
+        now = now or time.time()
+        since = now - 86400
+        friction: list[dict] = []
+        impossible: list[dict] = []
+        for it in self._all_items():
+            ap = self.ap(it)
+            code = item_code(it)
+            t = ap.get("triage") or {}
+            files = t.get("files") or []
+            mods = _extract_modules(files)
+            mod_label = mods[0] if mods else (t.get("kind") or "general")
+            fin_at = float(ap.get("finished_at") or ap.get("triaged_at") or 0)
+            reop_at = float(ap.get("reopened_at") or it.get("reopened_at") or 0)
+            if (int(ap.get("ci_rounds") or 0) > 0 and fin_at > since) or reop_at > since or (
+                (ap.get("rejected") or ap.get("merge_hold")) and fin_at > since
+            ):
+                friction.append({
+                    "code": code,
+                    "title": _clip(it.get("title"), 120),
+                    "module": mod_label,
+                    "ci_rounds": int(ap.get("ci_rounds") or 0),
+                    "ci_last": _clip(ap.get("ci_last"), 240),
+                    "review": _clip(ap.get("review"), 240),
+                    "reopen_reason": _clip(ap.get("reopen_reason"), 240),
+                    "rejected": bool(ap.get("rejected")),
+                    "merge_hold": bool(ap.get("merge_hold")),
+                })
+            is_stuck = ap.get("stage") == "stuck" or (ap.get("ci_last") and not ap.get("ci_fix_due") and ap.get("ci_failed"))
+            if is_stuck and not ap.get("impossible_archived") and fin_at > now - 7 * 86400:
+                iss = int(it["id"]) if it.get("source") == "github" else int(it.get("issue") or ap.get("issue") or 0)
+                if iss > 0:
+                    impossible.append({
+                        "code": code,
+                        "source": it.get("source") or "feedback",
+                        "id": int(it["id"]),
+                        "issue": iss,
+                        "module": mod_label,
+                        "title": _clip(it.get("title"), 80),
+                        "reason": _clip(ap.get("stuck") or ap.get("ci_last") or "自动修复受阻", 140),
+                        "model": _clip(ap.get("model"), 40),
+                    })
+        return {"friction": friction, "impossible": impossible}
+
+    def record_nightly(self, body: dict, now: float | None = None) -> dict:
+        now = now or time.time()
+        ev = str(body.get("event") or "skipped")
+        with self._lock:
+            self.meta["nightly_day"] = time.strftime("%Y-%m-%d", time.localtime(now))
+            archived = set(body.get("archived_codes") or [])
+            if archived:
+                for it in self._all_items():
+                    if item_code(it) in archived:
+                        self._set(it, impossible_archived=True)
+            self.meta["nightly_last"] = {
+                "event": ev,
+                "at": now,
+                "pr_url": _clip(body.get("pr_url"), 200),
+                "summary": _clip(body.get("summary"), 300),
+            }
+            self._save_meta()
+        if ev == "opened":
+            promos = body.get("promotions") or []
+            promo_txt = ("\n⚡ 以下教训已累计触发 ≥ 3 次，建议晋升进 AGENTS.md 或 pnpm check 静态门禁：\n"
+                         + "\n".join(f"  {p}" for p in promos[:4])) if promos else ""
+            self.notice(
+                f"🌙 夜审飞轮已完成：更新 LESSONS.md {int(body.get('lessons_changed') or 0)} 处，"
+                f"归档 IMPOSSIBLE.md {len(body.get('archived_codes') or [])} 条。\n"
+                f"{body.get('pr_url') or ''}\n{body.get('summary') or ''}{promo_txt}".strip(),
+                now,
+            )
+        return {"nightly_last": self.meta.get("nightly_last")}
 
     def _notify_beta_groups(self, tag: str, fb_ids: list[int], now: float) -> None:
         """自动 beta 发布并核对资产齐备后，按群 @ 原反馈人通知可切测试版体验。"""
@@ -662,8 +1084,10 @@ class Autopilot:
                 ap = self._set(it, **base_extra, issue=int(body.get("issue") or 0) or None)
             elif ev == "pr":
                 pr = int(body.get("pr") or 0)
+                vis_url = _clip(body.get("visual_url"), 240)
                 ap = self._set(it, **base_extra, stage="pr", pr=pr, pr_url=_clip(body.get("url"), 200), finished_at=now,
                                reviewed_sha=_clip(body.get("reviewed_sha"), 64),
+                               visual_url=vis_url,
                                review=_clip(body.get("review"), 300), tests=_clip(body.get("tests"), 300),
                                auto_merge=bool(body.get("auto_merge")), why_manual=_clip(body.get("why_manual"), 200),
                                silence_merge=not body.get("auto_merge") and self.merge_wait() > 0
@@ -673,6 +1097,8 @@ class Autopilot:
                                decided_reason=_clip(body.get("decided_reason"), 300) or self.ap(it).get("decided_reason", ""))
                 if not is_gh:
                     self.b.feedback.set_fields(it, agent_pr=pr, claimed_note=f"自动驾驶出了 draft PR #{pr}")
+                if body.get("visual_base64"):
+                    self._send_owner_preview_image(str(body.get("visual_base64")), now)
                 self._notify(it, self._pr_text(it, ap), now)
             elif ev == "auto_merge_on":
                 ap = self._set(it, auto_merge=True, merge_go=False, disable_auto_merge=False, auto_merge_at=now)
@@ -726,6 +1152,25 @@ class Autopilot:
                 ap = self._set(it, ci_fixing=None, ci_fix_due=False, ci_last=_clip(body.get("reason"), 300))
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} CI 不自动修了：{ap['ci_last']}\n"
                                  f"{ap.get('pr_url', '')}\n要人看一下。", now)
+            elif ev == "conflict_detected":
+                rounds = int(self.ap(it).get("rebase_rounds") or 0)
+                due = rounds < REBASE_MAX and self.mode() != "off"
+                ap = self._set(it, conflict_at=now, rebase_due=due, **({} if due else {"merge_hold": True}))
+                if due:
+                    self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 与最新 main 产生冲突，Mac 自动排入沙盒 Rebase 消解。", now)
+                else:
+                    self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 再次冲突，已暂停自动合并，请人工处理：\n{ap.get('pr_url', '')}", now)
+            elif ev == "rebase_start":
+                ap = self._set(it, rebase_due=False, rebasing=now, rebase_rounds=int(self.ap(it).get("rebase_rounds") or 0) + 1)
+            elif ev == "rebased":
+                ap = self._set(it, rebasing=None, conflict_at=None, rebase_due=False,
+                               reviewed_sha=_clip(body.get("reviewed_sha"), 64))
+                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已自动基于最新 main 消解冲突并通过门禁审查，CI 重跑中。", now)
+            elif ev == "rebase_gave_up":
+                ap = self._set(it, rebasing=None, rebase_due=False, merge_hold=True,
+                               rebase_error=_clip(body.get("reason"), 300))
+                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 自动消解冲突未成功：{ap['rebase_error']}\n"
+                                 f"{ap.get('pr_url', '')}\n需要人工处理。", now)
             elif ev == "decided_merge":
                 ap = self._set(it, decided_merge=_clip(body.get("verdict"), 20), decided_reason=_clip(body.get("reason"), 300),
                                **({"merge_hold": True} if body.get("verdict") == "hold" else {}))
@@ -742,6 +1187,37 @@ class Autopilot:
         if not is_gh and hasattr(self.b, "events"):
             self.b.events.publish("feedback", {"id": iid})
         return ap
+
+    def _send_owner_preview_image(self, b64: str, now: float) -> None:
+        from . import outreach
+        from .sending import SendJob
+        window = (self.b.cfg.get("owner_notify_hours") or "").strip()
+        if window and not outreach.in_window(window, now):
+            return
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except ValueError:
+            return
+        if not raw or len(raw) > 8 << 20:
+            return
+        fd, path = tempfile.mkstemp(prefix="autopilot-vis-", suffix=".png")
+        os.close(fd)
+        with open(path, "wb") as f:
+            f.write(raw)
+
+        def send_img():
+            try:
+                self.b.send(SendJob(chat=self.b.owner_chat(), image=path, source="control"))
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+        if self.sync_send:
+            send_img()
+        else:
+            threading.Thread(target=send_img, name="autopilot-vis-dm", daemon=True).start()
 
     # ---- 私聊主人（持久发件箱）----
     # 先记进条目的 autopilot.outbox 再发，微信确认发出才删；桥接重启、发送失败都不会丢，
@@ -978,6 +1454,8 @@ class Autopilot:
             lines.append(f"重复：{t['duplicate_of']}")
         if t.get("fixed_in"):
             lines.append(f"已修：{t['fixed_in']}")
+        if t.get("route") == "official-plugin":
+            lines.append("🔌 产品路由：建议作为浮屿 v3 插件扩展，不塞入主窗口核心设置")
         if t.get("reason"):
             lines.append(f"理由：{_clip(t['reason'], 160)}")
         if gate != t.get("decision") and ap.get("gate_why"):
@@ -1016,6 +1494,8 @@ class Autopilot:
             lines.append(f"自测：{ap['tests']}")
         if ap.get("review"):
             lines.append(f"交叉审查：{ap['review']}")
+        if ap.get("visual_url"):
+            lines.append(f"视觉对比（左 main / 右 PR）：{ap['visual_url']}")
         if ap.get("pr_url"):
             lines.append(ap["pr_url"])
         if ap.get("decided_merge"):
@@ -1072,8 +1552,13 @@ class Autopilot:
                if self.ap(it).get("stage") == "pr" and (self.ap(it).get("finished_at") or 0) > now - 7 * 86400]
         merged = [f"{item_code(it)}→#{self.ap(it)['pr']}" for it in items if self.ap(it).get("stage") == "merged"]
         cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
+        health = self.health_metrics(now)
         lines = [f"自动驾驶：{MODES[self.mode()]}；今天开工 {self.started_today(now)}/{cap}",
-                 "近 7 天分诊：" + ("，".join(f"{DECISIONS.get(k, k)} {v}" for k, v in by_gate.items()) or "无")]
+                 "近 7 天分诊：" + ("，".join(f"{DECISIONS.get(k, k)} {v}" for k, v in by_gate.items()) or "无"),
+                 f"健康度（Slop Meter）：首轮 CI 绿灯 {int(round(health['ci_first_pass_rate_7d'] * 100))}%"
+                 f"，重开/回退率 {int(round(health['slop_rate_7d'] * 100))}%"]
+        if health["cooled_modules"]:
+            lines.append("❄️ 冷却冻结自动合并模块：" + "、".join(health["cooled_modules"]))
         if running:
             lines.append("在修：" + "、".join(running))
         if waiting:

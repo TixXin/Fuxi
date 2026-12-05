@@ -169,8 +169,11 @@ X / Discord 上的反馈进 issue 由 agent 修，每个 tag 等 CI 全绿才发
   - PR 正文使用 `修复 #N`（供 `fuyu.py` 关联，但不触发 GitHub 在合入 `main` 时提前关掉 Issue）；
   - `beta_train.py` 在 `pnpm release` 后通过 `gh release view` 轮询校验 `isDraft == false` 且 macOS/Windows 安装包与 `latest.json` 齐全（**Tag ≠ Release**）；
   - 校验通过后自动在所有关联 Issue 下回复 beta 版本与更新方式并打 `fixed-in-beta` 标签（保持开启等反馈人确认），同时由 bridge 在微信群 `@` 反馈人（受 `autopilot_beta_notify` 开关控制）。
-- **质量护栏**：分诊/实现/审查模板接入 **物理证伪（Red Check）**、**查同胞（Sibling Check）**、**完整读完 Issue 所有评论**、**先找害处（Look for harm first）** 以及读取仓库 `LESSONS.md`。
-- 还没做：每晚回顾（把当天自动驾驶返工、CI 修了几轮、被反馈人说「还没好」的条目写成规则，喂给分诊和实现的提示词）。
+- **质量护栏**：分诊/实现/审查模板接入 **物理证伪（Red Check，守护进程机械验证测试在旧代码上必红）**、**查同胞（Sibling Check）**、**完整读完 Issue 所有评论**、**先找害处（Look for harm first）**、**调用点与 `contracts.md` 契约切片注入**、**UI 前后回归截图拼图与私聊预览** 以及读取仓库 `LESSONS.md`。
+- **v2.0–v4.0 全自动软件工厂增强**（详见 [autopilot-prd.md](autopilot-prd.md)）：
+  - **零漏检输入与防冲突**：15 分钟动态归类与原图等待、`FB↔GH` 同故障绑定、`needs-info` / `fixed-in-beta` 新评论自动唤醒（≤ 2 次）、不可信文本确定性清洗、兼容 `updateBehind.mjs` 纯主干同步刷新 `reviewed_sha`、`CONFLICTING` 分支单轮沙盒自动 Rebase；
+  - **双源核验与自愈回滚**：`beta_train.py` 校验 GitHub `beta-channel` / `stable` 与 `fuyu.tix.xin` 双源更新清单，发版后实时刷新浮汐知识库与群记忆；48h 哨兵检测到坏测试版崩溃自动回退 `beta-channel/latest.json` 并降档告警（支持 `/撤回beta`、`/恢复beta`），严重崩溃支持 3h 冷却加急 Beta 车次，正式版发布自动关单毕业；
+  - **自进化飞轮与品味分流**：`Slop Meter` 健康度面板与模块 7 天冷却熔断，每日 03:30 `nightly.py` 自动复盘更新 `Fuyu/LESSONS.md`（`Seen 3×` 晋升提醒）与 `Fuyu/IMPOSSIBLE.md`（支持 `retry-impossible` 新模型重跑），非核心功能建议分流至 `official-plugin` 候选池。
 
 ## 四、安全（最重要）
 
@@ -196,6 +199,10 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 | `autopilot_daily_cap`（自动修复上限） | 3 | 每天最多开工几条（含 `/做` 批准的） |
 | `autopilot_github_issues`（自动处理GitHub Issue） | `True` | 开启后仓库近 7 天新 Issue（`GH-N`）与微信群反馈共用同一套自动驾驶流水线 |
 | `autopilot_beta_notify`（测试版回群通知） | `True` | beta 车次发完并校验通过后，是否在微信反馈群自动 `@` 原反馈人 |
+| `autopilot_gh_author_daily_cap`（单GitHub作者日上限） | `1` | 同一外部 GitHub 账号每天最多自动开工几条，超出自动降为 `propose` 等主人拍板 |
+| `autopilot_auto_yank`（坏测试版自动撤回） | `True` | 自动 Beta 发版 48h 内 ≥ 2 位独立用户报崩溃且经决策核实时，自动回退 `beta-channel/latest.json` 并降档 `pr` |
+| `autopilot_urgent_beta`（严重崩溃加急发beta） | `True` | `severity=high` 且决策标记 `urgent_beta` 的修复合入后（距上班 ≥ 3h）立即发加急止血车 |
+| `autopilot_nightly_review_time`（夜间复盘时间） | `03:30` | 每日自动复盘返工与卡死案例并提交 `LESSONS.md` / `IMPOSSIBLE.md` 更新 PR 的时间 |
 | `autopilot_deny_paths`（自动修复禁区） | `.github/`、`scripts/release/`、capabilities、`tauri.conf.json`、依赖清单、`updater`、`plugin_kernel/` | 分诊涉及或 diff 碰到就不自动修 |
 
 模型不进 settings（Mac 端部署项）：环境变量 `AUTOPILOT_TRIAGE_MODEL`（默认 `gemini-4-neon-high`）、
@@ -204,8 +211,9 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 
 ## 六、主人能做什么（私聊）
 
-- `/autopilot`（`/自动驾驶`）：模式、今天开工几条、近 7 天分诊结论分布、在修、等你拍板、出了 PR 的。
-- `/做 51 [补充说明]` / `/别做 51`：对 `propose` 的方案拍板（补充说明会交给实现 agent）。
+- `/autopilot`（`/自动驾驶`）：模式、健康度（首轮 CI 率、返工率、冷却模块）、今天开工几条、近 7 天分诊结论分布、在修、等你拍板、出了 PR 的。
+- `/做 51 [补充说明]` / `/别做 51` / `/别合 51`：对方案拍板或撤回远端 PR 自动合并。
+- `/撤回beta [vX.Y.Z]` / `/恢复beta`：立即回退 `beta-channel/latest.json` 到上一健康版并降档 `pr`，或解除撤回冻结恢复原模式。
 - `/autopilot 暂停|恢复|模式 pr`；`fuxi-fb show 51` 的 `autopilot` 字段有完整分诊结果。
 - 每条分诊结果一张卡片（批量，遵守 `owner_notify_hours`）：结论、理由、方案一句话、预计改动量。
 
@@ -222,10 +230,13 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 
 | 文件 | 内容 |
 |---|---|
-| `scripts/autopilot/fuxi-autopilot.py` | Mac 守护进程：轮询、分诊、闸门、修复、测试、bundle 取回、审查、推分支开 draft PR；`install` 装 launchd |
+| `scripts/autopilot/fuxi-autopilot.py` | Mac 守护进程：轮询、分诊、闸门、修复、测试、机械 Red Check、bundle 取回、审查、沙盒自动 Rebase、推分支开 PR；`nightly` / `retry-impossible` / `install` |
+| `scripts/autopilot/beta_train.py` | 自动 Beta 发版车次、双源更新清单核验、坏测试版秒级撤回（`yank_beta`）、Bark 紧急推送、正式版自动毕业关单 |
+| `scripts/autopilot/visual_diff.py` | UI 改动回归页 Before/After 截图拼图、上传 `feedback-assets`、提取修改符号全仓调用点与 `contracts.md` 契约切片 |
+| `scripts/autopilot/nightly.py` | 凌晨 03:30 夜审复盘、自动更新 `LESSONS.md`（`Seen N×` 递增）与 `IMPOSSIBLE.md` 并提纯文档 PR |
 | `scripts/autopilot/setup-user.sh` | 一次性 sudo：建 `fuxiauto` 用户和组、sudoers、共享目录、给它装 agy 和 rustup |
-| `scripts/autopilot/{triage,review}.schema.json`、`prompts/*.md` | 结构化输出 schema 与固定模板 |
-| `bridge/fuxi_bridge/autopilot.py` | `GET /autopilot`（领活）、`POST /feedback/N/autopilot`（回写 triage/start/issue/pr/stuck）、`POST /feedback/N/issue`（脱敏开 issue，不附图），私聊卡片，`/autopilot` `/做` `/别做` |
+| `scripts/autopilot/{triage,review,decide,nightly}.schema.json`、`prompts/*.md` | 结构化输出 schema 与固定模板（含 `rebase.md`、`nightly.md`） |
+| `bridge/fuxi_bridge/autopilot.py` | `GET /autopilot`、`POST /feedback/N/autopilot`、`POST /autopilot/{beta,nightly,graduate,asset}`、`Slop Meter` 与模块冷却、48h 自动撤回哨兵、私聊卡片与遥控指令 |
 | `~/.fuxi-autopilot/` | 日志（每条反馈每一步一份）、推送用克隆、分诊失败计数 |
 | `/Users/Shared/fuxi-autopilot/` | `in/fb-N`（你写它读：反馈、截图、上下文）、`work/`（它写你读：克隆、工作区、bundle） |
 

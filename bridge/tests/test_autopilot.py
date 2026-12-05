@@ -708,5 +708,170 @@ class GitHubIssueTest(unittest.TestCase):
         self.assertIn("已按你的 /别合 指令关掉", b.sent[-1])
 
 
+class V3AndV4FactoryTest(unittest.TestCase):
+    def test_v3_conflict_auto_rebase_and_visual_preview_dm(self):
+        import base64
+        b = FakeBridge([item(51)])
+        b.cfg.set("autopilot_mode", "merge")
+        tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        b.autopilot.record(51, {
+            "event": "pr", "pr": 1601, "url": "https://x/1601", "auto_merge": True,
+            "reviewed_sha": "sha_a",
+            "visual_url": "https://raw.githubusercontent.com/TixXin/Fuyu/feedback-assets/issues/vis.png",
+            "visual_base64": tiny_png,
+        }, now=NOW)
+        self.assertIn("视觉对比（左 main / 右 PR）", b.sent[-1])
+        self.assertTrue(any(j.image for j in b.sent_jobs), "应向主人发送视觉对比预览图")
+
+        # 检测到冲突 -> 排入第 1 轮自动 Rebase
+        b.autopilot.record(51, {"event": "conflict_detected"}, now=NOW + 10)
+        q = b.autopilot.queue(NOW + 15)
+        self.assertEqual([r["id"] for r in q["work"]], [51])
+        self.assertTrue(q["watch"][0]["conflict_pending"])
+
+        b.autopilot.record(51, {"event": "rebase_start"}, now=NOW + 20)
+        self.assertEqual(b.autopilot.queue(NOW + 25)["work"], [], "Rebase 进行中不重复派单")
+        b.autopilot.record(51, {"event": "rebased", "reviewed_sha": "sha_rebased"}, now=NOW + 30)
+        w = b.autopilot.queue(NOW + 35)["watch"][0]
+        self.assertEqual(w["reviewed_sha"], "sha_rebased")
+        self.assertNotIn("conflict_pending", w)
+
+        # 第 2 次再冲突超过 REBASE_MAX=1 -> 自动转人工 merge_hold
+        b.autopilot.record(51, {"event": "conflict_detected"}, now=NOW + 40)
+        self.assertEqual(b.autopilot.queue(NOW + 45)["work"], [])
+        self.assertTrue(b.feedback.get(51)["autopilot"]["merge_hold"])
+
+    def test_v3_post_beta_sync_injects_kernel_memo(self):
+        b = FakeBridge([item(51)], feedback_groups={"g@chatroom"})
+        b.cfg.set("assistant_groups", ["g@chatroom"])
+        memo_calls = []
+        b.memo = type("Memo", (), {"bot_sent": staticmethod(lambda chat, text="", source="": memo_calls.append((chat, text, source)))})()
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.4", "prev_tag": "v0.3.16-beta.3",
+                          "items": [51], "text": "- 修复深色边框"}, now=NOW)
+        deadline = time.time() + 2.0
+        while not memo_calls and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(any(c == "g@chatroom" and "v0.3.16-beta.4" in t for c, t, _ in memo_calls))
+
+    def test_v4_slop_meter_and_module_cooldown_freeze(self):
+        it1 = item(71, status="reopened", reopened_at=NOW - 1000, autopilot={
+            "pr": 1610, "finished_at": NOW - 7200, "released_at": NOW - 3600, "reopened_at": NOW - 1000,
+            "ci_rounds": 1, "triage": {"files": ["src/features/tray/TrayMenu.tsx"]},
+        })
+        it2 = item(72, status="reopened", reopened_at=NOW - 500, autopilot={
+            "pr": 1611, "finished_at": NOW - 7000, "released_at": NOW - 3500, "reopened_at": NOW - 500,
+            "ci_rounds": 0, "triage": {"files": ["src/features/tray/trayIcon.ts"]},
+        })
+        b = FakeBridge([it1, it2])
+        q = b.autopilot.queue(NOW)
+        self.assertIn("src/features/tray", q["cooled_modules"])
+        self.assertEqual(q["health"]["ci_first_pass_rate_7d"], 0.5)
+        self.assertEqual(q["health"]["slop_rate_7d"], 1.0)
+        st = b.autopilot.status(NOW)
+        self.assertIn("Slop Meter", st)
+        self.assertIn("src/features/tray", st)
+
+    def test_v4_auto_yank_sentinel_and_manual_yank_resume_commands(self):
+        for cmd in ("/撤回beta", "/恢复beta"):
+            self.assertIn(cmd, control.COMMANDS)
+
+        b = FakeBridge([item(51)])
+        b.cfg.set("autopilot_mode", "beta")
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.4", "prev_tag": "v0.3.16-beta.3",
+                          "items": [51]}, now=NOW)
+        self.assertIsNone(b.autopilot.queue(NOW + 60)["yank_due"], "无崩溃报告时不触发撤回")
+
+        # 只有 1 位用户报告闪退 -> 尚不触发自动撤回（防个例误伤）
+        b.feedback.items.append(item(80, title="更新完直接闪退打不开", last_seen=NOW + 120,
+                                     reporters=[{"wxid": "u_crash_1", "name": "甲"}]))
+        self.assertIsNone(b.autopilot.queue(NOW + 130)["yank_due"])
+
+        # 第 2 位独立用户也在 GitHub 报白屏崩溃 -> 立即触发 yank_due！
+        b.fuyu.issues[1700] = gh_issue(1700, user="bob", title="beta.4 启动白屏崩溃",
+                                       updated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW + 180)))
+        yank_req = b.autopilot.queue(NOW + 200)["yank_due"]
+        self.assertIsNotNone(yank_req)
+        self.assertEqual(yank_req["bad_tag"], "v0.3.16-beta.4")
+        self.assertEqual(yank_req["good_tag"], "v0.3.16-beta.3")
+        self.assertEqual(yank_req["reporter_count"], 2)
+
+        # 守护进程执行撤回回写 yanked -> 自动降级为 pr 模式并告警
+        b.autopilot.beta({"event": "yanked", "bad_tag": "v0.3.16-beta.4", "good_tag": "v0.3.16-beta.3",
+                          "text": "2 位用户确认更新后启动闪退"}, now=NOW + 220)
+        self.assertEqual(b.cfg.get("autopilot_mode"), "pr")
+        self.assertIn("紧急止损", b.sent[-1])
+        self.assertIsNone(b.autopilot.queue(NOW + 230)["yank_due"], "单版本幂等只撤一次")
+
+        # 主人发 /恢复beta 恢复原模式
+        res = b.autopilot.resume_beta()
+        self.assertEqual(b.cfg.get("autopilot_mode"), "beta")
+        self.assertIn("自动合并并自动发 beta", res)
+
+        # 主人手动 /撤回beta
+        res2 = b.autopilot.request_yank("0.3.16-beta.2", now=NOW + 300)
+        self.assertIn("v0.3.16-beta.2", res2)
+        self.assertEqual(b.autopilot.queue(NOW + 310)["yank_due"]["good_tag"], "v0.3.16-beta.2")
+
+    def test_v4_urgent_fast_track_beta_and_stable_graduation(self):
+        b = FakeBridge([item(51, issue=1401)], gh_issues=[gh_issue(1402)])
+        b.cfg.set("autopilot_mode", "beta")
+        # 中午 12:00（远早于 21:00），但合入了一条 severity=high 的 bug 修复 -> 立即触发加急 beta_due！
+        b.autopilot.record(51, {"event": "triage", "triage": {**TRIAGE, "kind": "bug", "severity": "high"},
+                                "gate": "auto_fix"}, now=NOW)
+        b.autopilot.record(51, {"event": "merged", "sha": "urgent_sha"}, now=NOW + 10)
+        self.assertTrue(b.autopilot.queue(NOW + 20)["beta_due"], "高危崩溃修复合入不等 21:00 直接发加急车")
+
+        # 若因 main 有主人未发提交而 skipped，不应消耗今晚 21:00 的常规车次名额
+        b.autopilot.beta({"event": "skipped", "text": "main 上有主人的提交"}, now=NOW + 30)
+        self.assertFalse(b.autopilot.queue(NOW + 40)["beta_due"], "同一条不重复死循环触发加急")
+        evening = NOW + 9 * 3600 + 10 * 60   # 21:10
+        self.assertTrue(b.autopilot.queue(evening)["beta_due"], "晚间常规车次仍正常触发")
+
+        # 发布测试版后，再发布正式版 v0.3.16 -> 自动毕业关单
+        b.autopilot.record_gh(1402, {"event": "released", "tag": "v0.3.16-beta.4"}, now=evening + 60)
+        b.autopilot.record(51, {"event": "released", "tag": "v0.3.16-beta.4"}, now=evening + 60)
+        cnt = b.autopilot.on_stable_release("v0.3.16", now=evening + 3600)
+        self.assertEqual(cnt, 2)
+        self.assertEqual(b.feedback.get(51)["fixed_in"], "v0.3.16")
+        grad = b.autopilot.queue(evening + 3610)["graduate_due"]
+        self.assertEqual(grad["tag"], "v0.3.16")
+        self.assertEqual(sorted(x["issue"] for x in grad["items"]), [1401, 1402])
+        b.autopilot.record_graduate({"tag": "v0.3.16", "closed_issues": [1401, 1402]}, now=evening + 3620)
+        self.assertIsNone(b.autopilot.queue(evening + 3630)["graduate_due"])
+        self.assertEqual(b.autopilot.get_gh(1402)["autopilot"]["stage"], "closed")
+
+    def test_v4_nightly_review_and_plugin_routing_card(self):
+        b = FakeBridge([item(91, issue=1801), item(92)])
+        b.cfg.set("autopilot_mode", "beta")
+        # 插件分流卡片展示
+        b.autopilot.record(92, {"event": "triage", "triage": {**TRIAGE, "kind": "feature", "route": "official-plugin"},
+                                "gate": "propose"}, now=NOW)
+        self.assertIn("浮屿 v3 插件扩展", b.sent[-1])
+
+        # 构造一条卡死案例 + 一条返工案例
+        b.autopilot.record(91, {"event": "stuck", "reason": "多屏 DPI 无法在无头环境复现"}, now=NOW + 60)
+        b.autopilot.record(92, {"event": "pr", "pr": 1802, "auto_merge": False}, now=NOW + 70)
+        b.autopilot.record(92, {"event": "ci_failed", "checks": "lint"}, now=NOW + 80)
+        b.autopilot.record(92, {"event": "ci_fix_start"}, now=NOW + 90)
+
+        night = time.mktime((2026, 12, 5, 3, 35, 0, 0, 0, -1))
+        self.assertTrue(b.autopilot.queue(night)["nightly_due"])
+        mat = b.autopilot.nightly_material(night)
+        self.assertEqual([x["code"] for x in mat["impossible"]], ["FB-91"])
+        self.assertEqual([x["code"] for x in mat["friction"]], ["FB-92"])
+
+        b.autopilot.record_nightly({
+            "event": "opened",
+            "pr_url": "https://github.com/TixXin/Fuyu/pull/1805",
+            "lessons_changed": 1,
+            "archived_codes": ["FB-91"],
+            "promotions": ["- **[style]** 零注释规则 *(Seen 3×, 2026-12-05)*。"],
+            "summary": "沉淀 1 条样式防呆教训",
+        }, now=night + 30)
+        self.assertFalse(b.autopilot.queue(night + 60)["nightly_due"], "当天只跑一次夜审")
+        self.assertEqual(b.autopilot.nightly_material(night + 60)["impossible"], [], "已归档条目不重复入池")
+        self.assertIn("累计触发 ≥ 3 次", b.sent[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

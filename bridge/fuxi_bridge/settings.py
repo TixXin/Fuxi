@@ -111,6 +111,12 @@ ITEMS: list[Item] = [
          "把浮屿 GitHub 仓库里别人直接提的新 issue（排除仓库主人自己提的、微信群开的、带 wontfix/invalid/autopilot-skip 标签的）也纳入自动驾驶队列"),
     Item("autopilot_beta_notify", "测试版回群通知", "bool", True,
          "自动 beta 发布并核对安装包齐备后，自动在反馈群 @ 反馈人通知可切测试通道体验"),
+    Item("autopilot_auto_yank", "自动撤回异常beta", "bool", True,
+         "自动驾驶发出的测试版在 48 小时内若有多位用户独立反馈严重崩溃/无法启动，经核实后自动把 beta-channel 清单切回上一健康版本并降档为只出 PR"),
+    Item("autopilot_urgent_beta", "严重崩溃加急beta", "bool", True,
+         "分诊判定高危（severity=high）的严重 bug 修复合入 main 且满 3 小时冷却后，不等晚间定时车次直接触发加急 beta"),
+    Item("autopilot_nightly_review_time", "自动驾驶夜审时间", "text", "03:30",
+         "每天几点自动复盘过去 24 小时返工/重开与卡死案例，提纯文档 PR 更新浮屿 LESSONS.md 与 IMPOSSIBLE.md；空 = 关闭"),
     Item("autopilot_deny_paths", "自动修复禁区", "list",
          [".github/", "scripts/release/", "src-tauri/capabilities/", "src-tauri/tauri.conf.json", "package.json",
           "pnpm-lock.yaml", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "updater", "plugin_kernel/"],
@@ -226,7 +232,7 @@ def parse(item: Item, raw) -> object:
     s = str(raw).strip()
     if s.lower() in _EMPTY:
         return ""
-    if item.key in ("digest_time", "group_summary_time", "autopilot_beta_time") and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", s):
+    if item.key in ("digest_time", "group_summary_time", "autopilot_beta_time", "autopilot_nightly_review_time") and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", s):
         raise ValueError(f"{item.label} 格式：12:00")
     if item.key == "agent_token_expires" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         raise ValueError(f"{item.label} 格式：2027-11-24")

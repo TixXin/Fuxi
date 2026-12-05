@@ -25,6 +25,11 @@
                                        text | template+vars, image_base64?} → {item}
   GET  /schedule                     {pending, recent}；POST /schedule/<id>/cancel 取消
   GET  /templates                    消息模板 [{name, text, vars}]（在管理台「发送」页维护）
+  GET  /tasks?limit=20 · /tasks/<id> 后台任务（调研等，见 jobs.py）
+  POST /tasks/claim {kinds, host, wait}  电脑端长轮询领任务 → {job | null}
+  POST /tasks/<id>/heartbeat {stage}     心跳 → {status, cancelled}（cancelled=主人取消了，停手）
+  POST /tasks/<id>/finish {ok, summary, report, error, budget_error, meta}  回传结果，桥接私发主人
+  POST /tasks/<id>/cancel               取消
 """
 
 from __future__ import annotations
@@ -140,6 +145,15 @@ def serve(bridge: "Bridge") -> None:
                 snap = bridge.remote.nodes_snapshot() if hasattr(bridge, "remote") else {}
                 active = dict(bridge.remote.active) if hasattr(bridge, "remote") and bridge.remote.active else None
                 return self._json(200, {"ok": True, "nodes": snap, "active": active})
+            if u.path == "/tasks":
+                lim = max(1, min(int((parse_qs(u.query).get("limit") or ["20"])[0]), 200))
+                return self._json(200, {"ok": True, "items": [bridge.tasks.public(i) for i in bridge.tasks.list(lim)]})
+            m_task = re.fullmatch(r"/tasks/(\d+)", u.path)
+            if m_task:
+                it = bridge.tasks.get(m_task.group(1))
+                if not it:
+                    return self._json(404, {"ok": False, "error": f"没有任务 #{m_task.group(1)}"})
+                return self._json(200, {"ok": True, "item": bridge.tasks.public(it)})
             if u.path == "/autopilot":
                 return self._json(200, {"ok": True, **bridge.autopilot.queue()})
             if u.path == "/autopilot/nightly":
@@ -341,6 +355,35 @@ def serve(bridge: "Bridge") -> None:
                 )
                 return self._json(200, res)
             path = urlparse(self.path).path
+            if path == "/tasks/claim":
+                body = self._body()
+                if body is None:
+                    return
+                kinds = body.get("kinds") if isinstance(body.get("kinds"), list) else ["research"]
+                job = bridge.tasks.claim([str(k) for k in kinds], host=str(body.get("host") or ""),
+                                         wait=float(body.get("wait") or 0))
+                return self._json(200, {"ok": True, "job": bridge.tasks.public(job) if job else None})
+            m_task = re.fullmatch(r"/tasks/(\d+)/(heartbeat|finish|cancel)", path)
+            if m_task:
+                from .jobs import JobError
+                body = self._body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                if body is None:
+                    return
+                jid, act = m_task.group(1), m_task.group(2)
+                try:
+                    if act == "heartbeat":
+                        it = bridge.tasks.heartbeat(jid, str(body.get("stage") or ""))
+                        return self._json(200, {"ok": True, "status": it["status"],
+                                                "cancelled": it["status"] == "cancelled"})
+                    if act == "cancel":
+                        return self._json(200, {"ok": True, "item": bridge.tasks.public(bridge.tasks.cancel(jid))})
+                    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+                    it = bridge.tasks.finish(jid, ok=bool(body.get("ok")), summary=str(body.get("summary") or ""),
+                                             report=str(body.get("report") or ""), error=str(body.get("error") or ""),
+                                             budget_error=bool(body.get("budget_error")), meta=meta)
+                    return self._json(200, {"ok": True, "status": it["status"], "ignored": bool(it.get("ignored"))})
+                except JobError as e:
+                    return self._json(e.code, {"ok": False, "error": str(e)})
             if path == "/feedback/classify":
                 try:
                     res = bridge.feedback.classify(__import__("time").time() + 31)

@@ -233,6 +233,13 @@ class PromiseGuardTest(unittest.TestCase):
         self.assertIs(b2._guard_promise("wxid_owner", dm("调研下"), resp, time.time()), resp)
         self.assertTrue(promise.job_created_this_turn(state_bridge(), "wxid_owner", time.time(), {"fuxi_job": "J1"}))
         self.assertFalse(promise.job_created_this_turn(state_bridge(), "wxid_owner", time.time(), {}))
+        b = state_bridge()
+        since = time.time() - 1
+        b.tasks = mock.Mock()
+        b.tasks.created_this_turn.return_value = [{"id": 3, "created_at": since + 0.5}]
+        self.assertTrue(promise.job_created_this_turn(b, "wxid_owner", since, {}))
+        b.tasks.created_this_turn.return_value = [{"id": 2, "created_at": since - 60}]
+        self.assertFalse(promise.job_created_this_turn(b, "wxid_owner", since, {}))
         # 群友、主人在群里没 @、开关关掉：都不动
         b3 = state_bridge()
         self.assertIs(b3._guard_promise("g@chatroom", grp("调研下", sender="wxid_u1"), resp, time.time()), resp)

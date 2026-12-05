@@ -129,6 +129,15 @@ ITEMS: list[Item] = [
          "自动驾驶分诊涉及、或改动碰到这些路径（前缀或包含）就不自动修，改成先问你"),
     Item("promise_guard", "拦空头承诺", "bool", True,
          "主人私聊或 @ 她时，回复里答应「跑完私发你 / 稍后给你」但这一轮没真的派出任务：删掉承诺，改问要不要派给 Mac 去办"),
+    Item("research_on", "联网调研", "bool", True,
+         "主人让浮汐「全网调研 XX 出报告」时建调研任务，交给 Mac 上的调研守护进程（fuxi-agent 带起）联网跑，"
+         "跑完把摘要和全文私发主人；关 = 不建任务、直说做不了"),
+    Item("research_daily_cap", "每日调研上限", "int", 3, "每天最多建几个调研任务（排队时就取消的不算）", min=0, max=20),
+    Item("research_engine", "调研引擎", "choice", "claude",
+         "Mac 上用什么跑调研：Claude Code（只开 WebSearch/WebFetch，花 Claude 额度）或 gemini-api 的 Deep Research "
+         "（花每月 $100 的 API 额度）",
+         {"claude": "Claude", "gemini": "Gemini Deep Research"}),
+    Item("research_timeout_min", "调研超时分钟", "int", 45, "单个调研任务最多跑多少分钟，超时判失败（不重跑）", min=5, max=180),
     Item("digest_time", "反馈摘要时间", "text", "12:00", "每天几点私聊主人发反馈摘要（过去 24 小时）；空 = 不发"),
     Item("group_summary_time", "群小结时间", "text", "20:00", "每天几点在反馈群发当天的反馈小结（不带人名，没有反馈不发）；空 = 不发"),
     Item("outreach", "群营业", "bool", True, "在反馈群里：新人进群欢迎、冷场时每天说一句、修好后 @ 反馈人"),

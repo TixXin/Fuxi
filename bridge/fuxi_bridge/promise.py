@@ -50,7 +50,7 @@ def job_created_this_turn(b: "Bridge", chat: str, since: float, payload: dict | 
     """这一轮（since 之后）是否真的建了后台任务或派了远程会话。
 
     认三处：payload 上的 fuxi_job / _job_id 标记（谁建了任务谁打标）、b.jobs.created_since(chat, since)
-    （jobs.py 上线后实现即可接上）、远程 agent 在 since 之后开的活跃会话。"""
+    、b.tasks.created_this_turn(chat)（调研等后台任务）、远程 agent 在 since 之后开的活跃会话。"""
     if payload and (payload.get("fuxi_job") or payload.get("_job_id")):
         return True
     jobs = getattr(b, "jobs", None)
@@ -58,6 +58,14 @@ def job_created_this_turn(b: "Bridge", chat: str, since: float, payload: dict | 
     if callable(fn):
         try:
             if fn(chat, since):
+                return True
+        except Exception:
+            pass
+    tasks = getattr(b, "tasks", None)
+    made = getattr(tasks, "created_this_turn", None) if tasks is not None else None
+    if callable(made):
+        try:
+            if any(float(t.get("created_at") or 0) >= since for t in made(chat)):
                 return True
         except Exception:
             pass

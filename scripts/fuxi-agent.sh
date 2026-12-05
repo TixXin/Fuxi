@@ -5,6 +5,8 @@
 #   - 使用 `claude -p --permission-mode auto --output-format stream-json --verbose` + `--resume`
 #     保持原生多轮上下文；每个会话使用独立 git worktree；
 #   - 收到会话时自动弹出 Ghostty 实时观测窗，主人发「退出 agent / 关闭终端」时精准关闭该窗口。
+#   - 同时带起联网调研守护进程 fuxi-research.py（scripts/research/，install 时复制过去）：
+#     领 research 任务、跑 claude -p（或 gemini-api Deep Research），把报告回传桥接私发主人。
 #
 # 配置（写入 ~/.fuxi-agent/.env，权限 600）：
 #   FUXI_HOST=jifang                # SSH 主机别名（留空则需直接指定 FUXI_REMOTE_URL）
@@ -48,6 +50,12 @@ install_agent() {
   # launchd 无法直接读取 ~/Desktop（macOS TCC 限制），复制到 ~/.fuxi-agent/
   cp "$0" "$WORK/fuxi-agent.sh"
   chmod +x "$WORK/fuxi-agent.sh"
+  local research_py
+  research_py="$(cd "$(dirname "$0")" && pwd)/research/fuxi-research.py"
+  if [ -f "$research_py" ]; then
+    cp "$research_py" "$WORK/fuxi-research.py"
+    chmod +x "$WORK/fuxi-research.py"
+  fi
   if [ ! -f "$ENV_FILE" ]; then
     cat > "$ENV_FILE" <<'EOF'
 # 浮汐远程 Agent 配置（chmod 600，切勿提交到仓库）
@@ -621,11 +629,16 @@ run_agent() {
     done
   fi
 
+  local research_pid=""
   cleanup() {
     if [ -n "$tunnel_pid" ]; then
       # 杀掉隧道守护子 shell 及其 ssh 子进程
       pkill -P "$tunnel_pid" 2>/dev/null || true
       kill "$tunnel_pid" 2>/dev/null || true
+    fi
+    if [ -n "$research_pid" ]; then
+      pkill -P "$research_pid" 2>/dev/null || true
+      kill "$research_pid" 2>/dev/null || true
     fi
   }
   trap cleanup EXIT INT TERM
@@ -635,6 +648,20 @@ run_agent() {
   export FUXI_API_TOKEN
   export FUXI_TARGET
   export FUXI_ALLOWED_REPOS
+
+  # 联网调研守护进程：挂了 5 秒后自动重启（跑到一半的任务桥接会按心跳超时判失败，不重跑）
+  if [ -f "$WORK/fuxi-research.py" ]; then
+    (
+      while true; do
+        python3 -u "$WORK/fuxi-research.py" || true
+        sleep 5
+      done
+    ) &
+    research_pid=$!
+    log "已带起联网调研守护进程（pid $research_pid）"
+  else
+    log "没有 $WORK/fuxi-research.py，跳过联网调研（重新 install 即可装上）"
+  fi
 
   python3 -u "$WORK/worker.py"
 }

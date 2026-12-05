@@ -6,6 +6,7 @@ docker build -q --platform linux/amd64 -t fuxi-bridge:dev "$root/bridge" >/dev/n
 docker run --rm --platform linux/amd64 -v "$root/bridge/tests:/app/tests:ro" -w /app \
   fuxi-bridge:dev python -m unittest discover -s tests -t . -v "$@"
 python3 -m unittest discover -s "$root/scripts/autopilot" -p "test_*.py" -v
+python3 -m unittest discover -s "$root/scripts/research" -p "test_*.py" -v
 sh -n "$root/watchdog/watchdog.sh"
 bash -n "$root/scripts/deploy.sh"
 bash -n "$root/scripts/sync-upstream.sh"

@@ -46,7 +46,8 @@ INTENT_HINT_RE = re.compile(
     r"问答|faq|资料|文档|知识库|同步|进度|仓库|插件|市场|pr|pull|"
     r"设置|配置|概率|冷却|静默|静音|暂停|恢复|状态|白名单|允许|禁止|拉黑|"
     r"定时|提醒我|群发|公告|发版|补发|重发|没发|分享图|忽略|归类|整理|汇总|列表|查一下|查下|看看.*反馈|"
-    r"mac|win|windows|ghostty|前台|后台|agent|claude|终端|源码|代码|审[查核]?|看下.*pr|私发|发群里|发到群|\bfb-?\d+|#\d+",
+    r"mac|win|windows|ghostty|前台|后台|agent|claude|终端|源码|代码|审[查核]?|看下.*pr|私发|发群里|发到群|\bfb-?\d+|#\d+|"
+    r"调研|研究|报告|research",
     re.I,
 )
 
@@ -83,8 +84,8 @@ CONTEXT_SEC = 86400      # 路由器看最近 24 小时里的最后几条消息�
 CONTEXT_MSGS = 12
 
 CAPABILITIES = ("查/整理群反馈、补截图、开 issue 和派修、合并浮屿 PR、查和补发发版公告、看运行状态、改设置、"
-                "暂停回复、定时消息、改人设规则、知识库问答、同步仓库、看自动驾驶进度和立即发 beta，"
-                "以及派给电脑上的 Claude 查代码、改代码或调研")
+                "暂停回复、定时消息、改人设规则、知识库问答、同步仓库、看自动驾驶进度和立即发 beta、联网调研出报告，"
+                "以及派给电脑上的 Claude 查代码、改代码")
 
 ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【主人指令路由器】。
 你的唯一任务是判断：主人发来的这句话是【普通聊天/讨论】，还是【明确要求操控浮汐自身执行动作】。
@@ -133,6 +134,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 - announce_resend: {"query":""} — 重发发送失败或过期的发版公告；query 写版本号或 key，留空 = 最近一条没发出去的
 - autopilot_status: {} — 查反馈自动驾驶的进度（在修什么、出了哪些 PR、今天合并 / 发版情况）和 Mac/Win 远程 agent 会话状态
 - autopilot_beta: {} — 让自动驾驶立即发一班浮屿 beta（先给主人确认）
+- research: {"topic":"调研主题（一句话说清要查什么）","scope":"范围、侧重点、要的产出（如「出分析报告和方案」），可空"} — 建联网调研任务：电脑上的 Claude 全网搜资料，整理成带来源的中文报告，跑完私发主人。主人说「调研 / 查查资料 / 出个分析报告」且主题要上网查（不是查浮屿仓库源码）时用；主题含糊时结合最近消息把主题写具体
 
 示例：
 - 主人说「别老是问别人系统和 fuyu 版本是啥」→ {"mode":"act","calls":[{"tool":"persona_add_rule","args":{"rule":"有人报 bug 或提建议时不要老追问系统版本、浮屿版本号或复现步骤，简短确认记下转给开发者即可"}}]}
@@ -151,6 +153,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 - 最近通知里有「【代理出 PR 了】… PR #1371」，主人说「看过了 没问题 合进去」→ {"mode":"act","calls":[{"tool":"pr_merge","args":{"repo":"TixXin/Fuyu","number":1371}}]}
 - 主人说「把 1360 那个 PR 合了」→ {"mode":"act","calls":[{"tool":"pr_merge","args":{"repo":"TixXin/Fuyu","number":1360}}]}
 - 主人说「昨晚上的发版分享图 没有发群里 什么原因 补发一次」→ {"mode":"act","calls":[{"tool":"announce_status","args":{"query":""}},{"tool":"announce_resend","args":{"query":""}}]}
+- 主人说「你全网调研 我想要你能全能 啥都能干 整理个分析报告和方案出来 私发给我」→ {"mode":"act","calls":[{"tool":"research","args":{"topic":"微信 AI 助手（浮汐）怎样做到全能：能力全景、同类产品、可接入的工具与实现方案","scope":"出分析报告和落地方案"}}]}
 - 主人说「把用户群的群名改成 浮屿交流群」→ {"mode":"unsupported","want":"改用户群的群名"}
 - 主人说「你能查 mac 正在跑的 agent 的任务进度吗」→ {"mode":"act","calls":[{"tool":"autopilot_status","args":{}}]}
 - 主人说「发 beta」「今晚发个测试版」→ {"mode":"act","calls":[{"tool":"autopilot_beta","args":{}}]}
@@ -908,6 +911,13 @@ class OwnerAgent:
                 "fn": lambda _k=key: self._announce_resend(_k),
             }
             return f"【确认】{b.announcer.describe(it)}\n\n即将{desc}。回复「好 / 确认 / y」执行，回「取消」放弃。"
+
+        # ---- Group F: 联网调研（建任务，Mac 跑完私发） ----
+        if tool == "research":
+            rs = getattr(b, "research", None)
+            if rs is None:
+                return "联网调研模块没初始化，没建任务。"
+            return rs.start(str(args.get("topic") or ""), str(args.get("scope") or ""), chat=chat)
 
         return f"不支持的操作：{tool}"
 

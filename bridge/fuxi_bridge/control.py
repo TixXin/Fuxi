@@ -31,6 +31,8 @@
   /cron /定时              等发的定时消息；/cron cancel 编号 取消
   /qr /换码                群二维码自动换的状态；/换码 预演 截图解码发给你；/换码 立即 现在检查并换
   /agent                   查看远程电脑节点（mac/win）与活跃会话；/agent stop 打断当前轮；/agent exit 结束并关窗
+  /任务 /tasks             最近的后台任务（调研等）；/任务 编号 看详情；/任务 停 编号 取消
+  /调研 /research 主题      建联网调研任务（主题后可加「| 范围或侧重点」），Mac 跑完把报告私发你
   /set /设置               查看/修改设置（/set 项名 值）
 """
 
@@ -520,6 +522,33 @@ class Control:
             return r.close_active()
         return f"远程 Agent：{r.brief()}\n用法：/agent（看状态）· /agent stop（打断当前轮）· /agent exit（退出并关窗）"
 
+    def tasks(self, arg: str) -> str:
+        t = getattr(self.b, "tasks", None)
+        if t is None:
+            return "后台任务未启用。"
+        parts = arg.split()
+        if parts and parts[0].lower() in ("停", "取消", "stop", "cancel"):
+            if len(parts) != 2 or not parts[1].lstrip("#").isdigit():
+                return "用法：/任务 停 编号"
+            from .jobs import JobError
+            try:
+                it = t.cancel(parts[1])
+            except JobError as e:
+                return str(e)
+            return f"已取消任务 #{it['id']}「{it['title']}」。" + ("电脑下次心跳时停手。" if it["started_at"] else "")
+        if parts and parts[0].lstrip("#").isdigit():
+            return t.detail(parts[0])
+        return t.listing()
+
+    def research(self, arg: str) -> str:
+        r = getattr(self.b, "research", None)
+        if r is None:
+            return "联网调研未启用。"
+        topic, _, scope = arg.partition("|")
+        if not topic.strip():
+            return "用法：/调研 主题 | 范围或侧重点（范围可省）"
+        return r.start(topic, scope, chat=self.b.owner_chat() if hasattr(self.b, "owner_chat") else "")
+
     def announce_cancel(self, arg: str) -> str:
         from .announce import AnnounceError
         try:
@@ -586,4 +615,6 @@ COMMANDS = {
     "/定时": "scheduled", "/cron": "scheduled", "/sched": "scheduled",
     "/换码": "group_qr", "/qr": "group_qr",
     "/agent": "remote_agent",
+    "/任务": "tasks", "/tasks": "tasks",
+    "/调研": "research", "/research": "research",
 }

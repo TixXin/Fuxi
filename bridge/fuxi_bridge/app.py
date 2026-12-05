@@ -28,6 +28,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
+from . import jobs, research
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -132,6 +133,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.community = community.CommunityWatcher(self, os.path.join(state, "community"))
         self.groupqr = groupqr.GroupQr(self, os.path.join(state, "groupqr"))
         self.remote = remote_agent.RemoteAgent(self, os.path.join(state, "remote"))
+        # 后台任务（调研等）：self.jobs 已被异步发送占用，这里叫 tasks
+        self.tasks = jobs.JobStore(os.path.join(state, "jobs"))
+        self.research = research.Research(self, self.tasks)
         self.autopilot = autopilot.Autopilot(self, os.path.join(state, "autopilot.json"))
         self.fixflow = issues.FixFlow(self.feedback, issues.Issues(lambda: self.cfg.get("knowledge_repo") or self.fuyu.repo))
         self.handoffs: collections.deque[tuple[float, str]] = collections.deque(maxlen=50)

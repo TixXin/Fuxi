@@ -245,6 +245,12 @@ class GroupWorkMixin:
                 pm.tick(now)
             except Exception:
                 log.exception("自动合并检查出错")
+        rs = getattr(self, "research", None)
+        if rs is not None:
+            try:
+                rs.tick(now)
+            except Exception:
+                log.exception("调研任务巡检出错")
         if not self.cfg.get("feedback_groups"):
             return
         fb, now = self.feedback, now or time.time()

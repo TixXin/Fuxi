@@ -609,9 +609,13 @@ def run_train(m, q: dict, dry: bool = False, force: bool = False) -> None:
         paused = []
         m.git("fetch", "-q", "origin", cwd=lane, logf=logf, timeout=600)
         m.git("checkout", "-q", "--detach", sha or "origin/main", cwd=lane, logf=logf)
-        out = must(m, ["pnpm", "release"], lane, logf, RELEASE_TIMEOUT, what="pnpm release")
-        if "Published" not in out:
+        rc_rel, out = sh(m, ["pnpm", "release"], lane, logf, RELEASE_TIMEOUT)
+        if f"Published v{version}" not in out and "Published" not in out:
+            if rc_rel != 0:
+                raise RuntimeError(f"pnpm release 失败：{out.strip()[-300:]}")
             raise RuntimeError("pnpm release 结束了但日志里没有 Published，去看日志：" + logf)
+        if rc_rel != 0:
+            m.log(f"pnpm release 主发布已完成（Published v{version}），收尾子步骤返回码 {rc_rel}，继续做双源清单核验与 Issue 回帖")
         tag_name = f"v{version}"
         release_url = verify_release_assets(m, tag_name, logf)
         ch_warn = verify_update_channels(m, version, logf)

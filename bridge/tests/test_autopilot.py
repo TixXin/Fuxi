@@ -517,6 +517,23 @@ class GitHubIssueTest(unittest.TestCase):
         b.cfg.set("autopilot_github_issues", False)
         self.assertEqual(b.autopilot.queue(NOW)["triage"], [])
 
+    def test_same_problem_from_group_and_github_is_only_worked_once(self):
+        b = FakeBridge([item(53, title="笔记隔天看不到")], gh_issues=[gh_issue(1473)])
+        b.cfg.set("autopilot_mode", "beta")
+        b.autopilot.record(53, {"event": "triage", "triage": {**TRIAGE, "duplicate_of": "#1473"}, "gate": "propose"},
+                           now=NOW)
+        b.autopilot.record_gh(1473, {"event": "triage", "triage": {**TRIAGE, "duplicate_of": "FB-53"},
+                                     "gate": "propose"}, now=NOW)
+        b.autopilot.approve("#1473", go=True)
+        b.autopilot.approve("53", go=True)
+        work = [(r["source"], r["id"]) for r in b.autopilot.queue(NOW + 10)["work"]]
+        self.assertEqual(work, [("feedback", 53)])
+
+        b.autopilot.record(53, {"event": "start", "branch": "autopilot/fb-53"}, now=NOW + 20)
+        b.autopilot.record(53, {"event": "pr", "pr": 1478, "url": "https://x/1478", "auto_merge": True}, now=NOW + 30)
+        self.assertEqual(b.autopilot.queue(NOW + 40)["work"], [])
+        self.assertEqual(b.autopilot._dup_busy(b.autopilot.get_gh(1473)), "FB-53")
+
     def test_gh_full_lifecycle_and_owner_commands(self):
         b = FakeBridge([item(51)], gh_issues=[gh_issue(1234)])
         b.cfg.set("autopilot_mode", "beta")

@@ -198,8 +198,11 @@ class PrMerge:
             why = checks["text"] if checks["known"] else f"GitHub 状态 {state or '未知'}"
             return (f"{head}：" + ("，".join(done) + "；" if done else "")
                     + f"现在还不能合（{why}），开自动合并也失败了：{msg}。等 CI 跑完再说「合并」。")
-        self._add_watch(number, sha, now)
-        done.append("CI 还没跑完，已开 GitHub 自动合并：检查全过了自动 squash 合并，合上了或没过我都会告诉你")
+        if str((pr.get("head") or {}).get("ref") or "").startswith("autopilot/"):
+            done.append("CI 还没跑完，已开 GitHub 自动合并：检查全过了自动 squash 合并；自动驾驶盯着 CI，没过会自己处理，结果它来告诉你")
+        else:
+            self._add_watch(number, sha, now)
+            done.append("CI 还没跑完，已开 GitHub 自动合并：检查全过了自动 squash 合并，合上了或没过我都会告诉你")
         return f"{head}：" + "；".join(done) + "。"
 
     # ---------- 盯自动合并 ----------

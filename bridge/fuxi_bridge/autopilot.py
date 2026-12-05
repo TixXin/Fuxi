@@ -466,6 +466,8 @@ class Autopilot:
         ap = self.ap(it)
         if it.get("status") == "ignored" or ap.get("rejected"):
             return False
+        if ap.get("stage") not in ("running", "pr") and self._dup_busy(it):
+            return False
         if ap.get("stage") == "running":
             return now - (ap.get("started_at") or 0) > STALE_RUN_SEC
         if ap.get("stage") == "pr":
@@ -1488,6 +1490,30 @@ class Autopilot:
             return None, fb.fb_code(num)
         return None, ""
 
+    def _dup_busy(self, it: dict) -> str:
+        """同一个问题的另一条（群反馈 ↔ 仓库 issue）已经在做或做完了，返回它的编号，免得两边各修一遍。"""
+        mine = item_code(it)
+        is_gh = it.get("source") == "github"
+        cands: list = []
+        dup = str((self.ap(it).get("triage") or {}).get("duplicate_of") or "")
+        for tok in re.findall(r"(?:FB-|GH-|#)\d+", dup, re.I):
+            cands.append(self._resolve_target(tok)[0])
+        if is_gh:
+            cands += [f for f in self.b.feedback.items if int(f.get("issue") or 0) == int(it["id"])]
+        elif it.get("issue"):
+            cands.append(self.get_gh(int(it["issue"])))
+        for c in cands:
+            if not c or item_code(c) == mine:
+                continue
+            a = self.ap(c)
+            if a.get("stage") in ("running", "pr", "merged", "released"):
+                return item_code(c)
+            if a.get("go") or a.get("stage") == "approved":
+                other_gh = c.get("source") == "github"
+                if (is_gh and not other_gh) or (is_gh == other_gh and int(c["id"]) < int(it["id"])):
+                    return item_code(c)
+        return ""
+
     def hold_merge(self, arg: str) -> str:
         parts = arg.strip().split()
         it, label = self._resolve_target(parts[0]) if parts else (None, "")
@@ -1540,6 +1566,8 @@ class Autopilot:
                 continue
             if ap.get("gate") == "auto_fix" and self.mode() in FIXING:
                 continue   # 本来就会自动修
+            if self._dup_busy(it):
+                continue
             seen = self.seen_at(it, now)
             if not seen or now - seen < wait:
                 continue

@@ -149,6 +149,20 @@ class MergeReplyTest(unittest.TestCase):
         self.assertIn("【已合并】PR #1371", b.notify_owner.call_args.args[0])
         self.assertEqual(b.prmerge.watch, [])
 
+    def test_autopilot_pr_is_left_to_the_autopilot_watcher(self):
+        b, ag = merge_bridge()
+        fake = b.gh_fake
+        fake.prs[1371] = make_pr(draft=False, mstate="blocked")
+        fake.prs[1371]["head"]["ref"] = "autopilot/fb-52"
+        fake.runs["sha1"] = [run(status="in_progress")]
+        b.memo.bot_sent("wxid_owner", text=NOTICE, source="control")
+
+        ag.maybe_handle("wxid_owner", dm("合并吧"))
+        res = ag.maybe_handle("wxid_owner", dm("y"))
+        self.assertIn("自动驾驶盯着 CI", res)
+        self.assertEqual(len(fake.graphql("enablePullRequestAutoMerge")), 1)
+        self.assertEqual(b.prmerge.watch, [])
+
     def test_behind_main_updates_branch_then_auto_merges(self):
         b, ag = merge_bridge()
         fake = b.gh_fake

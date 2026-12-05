@@ -938,11 +938,27 @@ class _Shot:
 
     TITLE_BOX = (610, 80, 1400, 150)  # 聊天标题栏（窗口坐标，2 倍缩放）
 
+    def list_edge(self) -> int:
+        """会话列表（灰底）和聊天区（白底）的分界 x。列表宽度能被拖动，也会随微信版本变；找不到返回 0。"""
+        import numpy as np
+
+        y = self.TITLE_BOX[1] + 5
+        if y >= self.h:
+            return 0
+        white = (np.abs(self.bgr[y].astype(np.int16) - 250) <= 6).all(axis=1)
+        for x in range(200, min(self.w - 40, 1000)):
+            if not white[x - 1] and white[x:x + 40].all():
+                return x
+        return 0
+
     def title_bgr(self):
-        """把聊天标题栏裁成 BGR 数组（numpy），喂给 OCR。"""
+        """把聊天标题栏裁成 BGR 数组（numpy），喂给 OCR。左边从列表分界算起，列表变窄时不会切掉标题开头。"""
         import numpy as np
 
         x0, y0, x1, y1 = self.TITLE_BOX
+        edge = self.list_edge()
+        if edge:
+            x0 = edge + 10
         return np.ascontiguousarray(self.bgr[y0:min(y1, self.h), x0:min(x1, self.w)])
 
     def dropdown_bottom(self) -> int:
@@ -952,7 +968,9 @@ class _Shot:
             c = self.bgr[self.TOP_Y:, col].astype(np.int16)
             return (np.abs(c - 250) <= 6).all(axis=1)
 
-        mask = ~near_white(self.LIST_EDGE_X) & near_white(self.DROPDOWN_ONLY_X)
+        edge = self.list_edge()
+        list_x = edge - 20 if edge else self.LIST_EDGE_X
+        mask = ~near_white(list_x) & near_white(self.DROPDOWN_ONLY_X)
         run = 0
         for i, v in enumerate(mask):
             run = run + 1 if v else 0

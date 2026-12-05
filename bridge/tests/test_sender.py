@@ -89,6 +89,24 @@ class TitleCropTest(unittest.TestCase):
         self.assertEqual(tuple(a[25, 100]), (30, 20, 10))   # BGR
 
 
+class ListEdgeTest(unittest.TestCase):
+    def test_narrow_list_keeps_the_first_title_character(self):
+        c = Canvas()
+        c.rect(122, 0, 550, H, (232, 230, 230))       # 会话列表被拖窄到 550
+        c.rect(580, 100, 600, 120, (10, 20, 30))      # 标题第一个字落在旧裁切线 610 左边
+        s = _Shot(c.xwd())
+        self.assertEqual(s.list_edge(), 550)
+        a = s.title_bgr()
+        self.assertEqual(a.shape[1], 1400 - 560)
+        self.assertEqual(tuple(a[25, 25]), (30, 20, 10))
+
+    def test_dropdown_bottom_reads_the_list_left_of_a_narrow_edge(self):
+        c = Canvas()
+        c.rect(122, 0, 550, 150, (232, 230, 230))     # 标题栏高度上的列表
+        c.rect(122, 740, 550, H, (232, 230, 230))     # 下拉框（白）盖住列表到 740
+        self.assertIn(_Shot(c.xwd()).dropdown_bottom(), (739, 740))
+
+
 class OcrEngineTest(unittest.TestCase):
     def test_engine_loads_and_runs(self):
         from fuxi_bridge.sender import _ocr

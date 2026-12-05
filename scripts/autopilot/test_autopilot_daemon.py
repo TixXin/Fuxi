@@ -588,6 +588,42 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
                 visual_diff.pick_regression_page(FakeVisM, "/tmp", "/tmp/v.log", files=["src/features/todos/island/TodoIslandRow.tsx"]),
                 "todo-island.html",
             )
+
+            # 分层极速内层门禁：百页关联回归自动抽取核心页，少量页直接全跑
+            orig_as_auto = DAEMON.as_auto
+            try:
+                many_pages = "".join(f"  页 page-{i:02d}.html\n" for i in range(40)) + "  页 timer.html\n  页 todo-island.html\n"
+                DAEMON.as_auto = lambda args, **kw: (0, many_pages)
+                picked, total = DAEMON.pick_targeted_regression_pages(
+                    "/tmp", ["src/features/todos/useTodos.ts", "tests/regression/timer.tsx"], "/tmp/g.log"
+                )
+                self.assertEqual(total, 42)
+                self.assertEqual(picked, ["timer.html", "todo-island.html"])
+            finally:
+                DAEMON.as_auto = orig_as_auto
+
+            # 非测试业务代码行数判定：详尽补测试不应触发自动合并超行阻断
+            hard, soft = DAEMON.merge_blockers(
+                {"mode": "beta", "cooled_modules": []},
+                {"autopilot": {"gate": "auto_fix"}},
+                ["src/features/timer/reminders.ts", "tests/unit/timer.test.mjs", "tests/regression/timer.tsx"],
+                420,
+                "Release note: 修提醒\n",
+                {"verdict": "approve", "suspicious": False},
+                prod_files=["src/features/timer/reminders.ts"],
+                prod_lines=95,
+            )
+            self.assertEqual(hard, [])
+            self.assertEqual(soft, [], "业务代码仅 95 行时，测试代码多写 325 行不应阻断自动合并")
+
+            # 快慢双车道调度：L 级任务走 heavy，S/M 级走 fast，互不阻塞；无 L 积压时 heavy 协助跑第 2 条 S/M
+            it_l = {"id": 52, "source": "feedback", "autopilot": {"triage": {"effort": "L"}}}
+            it_m1 = {"id": 1468, "source": "github", "autopilot": {"triage": {"effort": "M"}}}
+            it_s2 = {"id": 53, "source": "feedback", "autopilot": {"triage": {"effort": "S"}}}
+            plan1 = DAEMON.select_dual_lane_work([it_l, it_m1, it_s2], fast_busy=False, heavy_busy=False)
+            self.assertEqual([(ln, x["id"]) for ln, x in plan1], [("fast", 1468), ("heavy", 52)])
+            plan2 = DAEMON.select_dual_lane_work([it_m1, it_s2], fast_busy=False, heavy_busy=False)
+            self.assertEqual([(ln, x["id"]) for ln, x in plan2], [("fast", 1468), ("heavy", 53)])
         finally:
             DAEMON.agy_json = orig_agy_json
             DAEMON.auto_commits = orig_auto_commits

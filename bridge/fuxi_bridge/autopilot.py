@@ -444,8 +444,17 @@ class Autopilot:
             times_sorted = sorted(times)
             if len(times_sorted) >= 2 and any(times_sorted[i] - times_sorted[i - 1] <= YANK_WINDOW_SEC for i in range(1, len(times_sorted))):
                 cooled.append(mod)
+        prs_24h = sum(1 for it in items if self.ap(it).get("pr") and float(self.ap(it).get("finished_at") or 0) > now - 86400)
+        merged_24h = sum(1 for it in items if self.ap(it).get("stage") in ("merged", "released") and float(self.ap(it).get("merged_at") or self.ap(it).get("released_at") or 0) > now - 86400)
+        timed_prs = [self.ap(it).get("metrics") for it in pr_items if isinstance(self.ap(it).get("metrics"), dict) and int((self.ap(it).get("metrics") or {}).get("total_sec") or 0) > 0]
+        avg_cycle_min = round(sum(float(m["total_sec"]) for m in timed_prs) / 60.0 / len(timed_prs), 1) if timed_prs else 0.0
+        avg_rounds = round(sum(int(m.get("rounds") or 0) for m in timed_prs) / len(timed_prs), 1) if timed_prs else 0.0
         return {
             "pr_total_7d": pr_total,
+            "prs_24h": prs_24h,
+            "merged_24h": merged_24h,
+            "avg_cycle_min_7d": avg_cycle_min,
+            "avg_rounds_7d": avg_rounds,
             "ci_first_pass_rate_7d": round(ci_rate, 3),
             "released_total_7d": len(released_recent),
             "slop_count_7d": len(slop_items),
@@ -536,13 +545,24 @@ class Autopilot:
                 merged.append({"source": "github", "id": it["id"], "issue": it["id"],
                                "pr": ap.get("pr"), "sha": ap.get("merge_sha", ""), "title": it.get("title", "")})
         health = self.health_metrics(now)
+        manual_beta = bool(self.meta.get("manual_beta_due"))
+        idle_ok = bool(
+            self.b.cfg.get("autopilot_idle_backlog")
+            and mode in FIXING
+            and not triage and not work
+            and not any(self.ap(x).get("stage") == "running" for x in self._all_items())
+            and (now - float(self.meta.get("idle_patrol_at") or 0)) >= 12 * 3600
+        )
         return {"mode": mode, "daily_cap": cap, "started_today": self.started_today(now),
                 "deny_paths": list(self.b.cfg.get("autopilot_deny_paths") or []),
                 "cooled_modules": health["cooled_modules"],
                 "health": health,
                 "repo": self.repo(),
-                "triage": triage[:5], "work": work[:3], "gh_followup": gh_followup[:5],
-                "beta_due": self.beta_due(now),
+                "triage": triage[:5], "work": work[:6], "gh_followup": gh_followup[:5],
+                "beta_due": manual_beta or self.beta_due(now),
+                "beta_force": manual_beta,
+                "allow_noted_others": bool(self.b.cfg.get("autopilot_beta_ride_along")),
+                "idle_due": idle_ok,
                 "yank_due": self._check_auto_yank_due(now),
                 "graduate_due": self._graduate_due(),
                 "nightly_due": self.nightly_due(now),
@@ -564,27 +584,59 @@ class Autopilot:
                 return True
         return False
 
+    def _has_batch_merged(self, now: float) -> bool:
+        batch_n = int(self.b.cfg.get("autopilot_beta_batch") or 0)
+        if batch_n <= 0:
+            return False
+        last_at = float((self.meta.get("beta_last") or {}).get("at") or 0)
+        if last_at and now - last_at < URGENT_BETA_COOLDOWN_SEC:
+            return False
+        cnt = sum(1 for it in self._all_items() if self.ap(it).get("stage") == "merged" and not self.ap(it).get("batch_attempted"))
+        return cnt >= batch_n
+
+    @staticmethod
+    def _parse_beta_slots(raw: str) -> list[tuple[int, int]]:
+        slots: list[tuple[int, int]] = []
+        for part in re.split(r"[,，]+", (raw or "").strip()):
+            part = part.strip()
+            if re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", part):
+                h, m = (int(x) for x in part.split(":"))
+                if (h, m) not in slots:
+                    slots.append((h, m))
+        slots.sort()
+        return slots
+
+    def _active_beta_slot_key(self, now: float) -> tuple[str, int]:
+        slots = self._parse_beta_slots(self.b.cfg.get("autopilot_beta_time") or "")
+        if not slots:
+            return "", 0
+        lt = time.localtime(now)
+        reached = [s for s in slots if (lt.tm_hour, lt.tm_min) >= s]
+        if not reached:
+            return "", len(slots)
+        h, m = reached[-1]
+        return f"{time.strftime('%Y-%m-%d', lt)}@{h:02d}:{m:02d}", len(slots)
+
     def beta_due(self, now: float | None = None) -> bool:
-        """beta 模式下：到了每日「自动 beta 时间」且今天未跑过，或有高危崩溃修复合入需加急发车。"""
+        """beta 模式下：到了每日定时窗口（支持多班次如 12:30,21:00）、攒满指定合并数、或有高危崩溃修复合入时自动发车。"""
         now = now or time.time()
         if self.mode() != "beta":
             return False
-        if self._has_urgent_merged(now):
+        if self._has_urgent_merged(now) or self._has_batch_merged(now):
             return True
-        at = (self.b.cfg.get("autopilot_beta_time") or "").strip()
-        if not at:
+        slot_key, n_slots = self._active_beta_slot_key(now)
+        if not slot_key:
             return False
-        lt = time.localtime(now)
-        h, m = (int(x) for x in at.split(":"))
-        return (lt.tm_hour, lt.tm_min) >= (h, m) and self.meta.get("beta_day") != time.strftime("%Y-%m-%d", lt)
+        day_str = slot_key.split("@", 1)[0]
+        if self.meta.get("beta_slot") == slot_key:
+            return False
+        if n_slots == 1 and not self.meta.get("beta_slot") and self.meta.get("beta_day") == day_str:
+            return False
+        return True
 
     def _is_scheduled_beta_window(self, now: float) -> bool:
-        at = (self.b.cfg.get("autopilot_beta_time") or "").strip()
-        if not at:
-            return True
-        lt = time.localtime(now)
-        h, m = (int(x) for x in at.split(":"))
-        return (lt.tm_hour, lt.tm_min) >= (h, m)
+        slot_key, n_slots = self._active_beta_slot_key(now)
+        return True if n_slots == 0 else bool(slot_key)
 
     def beta(self, body: dict, now: float | None = None) -> dict:
         """Mac 回写 beta 车次与紧急撤回：started / skipped / released / failed / yanked / yank_dismissed / yank_failed。"""
@@ -592,14 +644,18 @@ class Autopilot:
         ev = str(body.get("event") or "")
         tag = _clip(body.get("tag"), 40)
         text = _clip(body.get("text"), 900)
+        slot_key, _ = self._active_beta_slot_key(now)
         if ev in ("started", "skipped"):
             with self._lock:
-                # 若是在晚间定时点之前触发的加急车次被跳过，保留今日定时名额，仅标记当前 merged 条目已尝试加急
+                self.meta.pop("manual_beta_due", None)
+                # 若是在定时窗口内（或已正式 started），记下当前班次防止同窗口重复发车
                 if ev == "started" or self._is_scheduled_beta_window(now):
                     self.meta["beta_day"] = time.strftime("%Y-%m-%d", time.localtime(now))
+                    if slot_key:
+                        self.meta["beta_slot"] = slot_key
                 for it in self._all_items():
                     if self.ap(it).get("stage") == "merged":
-                        self._set(it, urgent_attempted=True)
+                        self._set(it, urgent_attempted=True, batch_attempted=True)
                 prev_last = self.meta.get("beta_last") or {}
                 prev_good = prev_last.get("tag") if prev_last.get("event") == "released" else prev_last.get("prev_tag", "")
                 self.meta["beta_last"] = {"event": ev, "tag": tag, "prev_tag": prev_good, "at": now, "text": text}
@@ -610,14 +666,19 @@ class Autopilot:
             ids = [int(x) for x in body.get("items") or [] if str(x).isdigit()]
             gh_ids = [int(x) for x in body.get("gh_items") or [] if str(x).isdigit()]
             prev_tag = _clip(body.get("prev_tag"), 40)
+            dur_sec = int(body.get("duration_sec") or 0)
             for iid in ids:
                 if self.b.feedback.get(iid):
                     self.record(iid, {"event": "released", "tag": tag}, now)
             for num in gh_ids:
                 self.record_gh(num, {"event": "released", "tag": tag}, now)
             with self._lock:
+                self.meta.pop("manual_beta_due", None)
                 self.meta["beta_day"] = time.strftime("%Y-%m-%d", time.localtime(now))
-                self.meta["beta_last"] = {"event": ev, "tag": tag, "prev_tag": prev_tag, "at": now, "text": text}
+                if slot_key:
+                    self.meta["beta_slot"] = slot_key
+                self.meta["beta_last"] = {"event": ev, "tag": tag, "prev_tag": prev_tag, "at": now,
+                                          "duration_sec": dur_sec, "text": text}
                 self._save_meta()
             codes = "、".join([fb.fb_code(i) for i in ids] + [gh_code(i) for i in gh_ids])
             self.notice(f"🤖 自动 beta {tag} 已发布" + (f"，带上了 {codes}" if codes else "") + (f"\n{text}" if text else ""), now)
@@ -626,6 +687,7 @@ class Autopilot:
             self._trigger_post_beta_sync(tag, text, ids, gh_ids)
         elif ev == "failed":
             with self._lock:
+                self.meta.pop("manual_beta_due", None)
                 prev_last = self.meta.get("beta_last") or {}
                 self.meta["beta_last"] = {"event": ev, "tag": tag, "prev_tag": prev_last.get("prev_tag", ""),
                                           "at": now, "text": text}
@@ -793,6 +855,23 @@ class Autopilot:
             }
             self._save_meta()
         return f"已排入紧急撤回任务：Mac 守护进程下一轮将把 beta-channel 清单切回 {good_tag} 并降级自动驾驶模式。"
+
+    def request_beta(self, _arg: str = "", now: float | None = None) -> str:
+        now = now or time.time()
+        if self.mode() == "off":
+            return "自动驾驶已暂停，请先 /autopilot 恢复。"
+        with self._lock:
+            self.meta["manual_beta_due"] = True
+            self.meta["manual_beta_at"] = now
+            self._save_meta()
+        return "好，已排入立即发 beta 车次：Mac 守护进程下一轮轮询（≤60s）即启动打包发布。"
+
+    def record_idle_patrol(self, _body: dict, now: float | None = None) -> dict:
+        now = now or time.time()
+        with self._lock:
+            self.meta["idle_patrol_at"] = now
+            self._save_meta()
+        return {"idle_patrol_at": now}
 
     def resume_beta(self, _arg: str = "") -> str:
         with self._lock:
@@ -1095,9 +1174,16 @@ class Autopilot:
             elif ev == "pr":
                 pr = int(body.get("pr") or 0)
                 vis_url = _clip(body.get("visual_url"), 240)
+                raw_m = body.get("metrics")
+                clean_m = {}
+                if isinstance(raw_m, dict):
+                    for mk in ("total_sec", "code_sec", "gate_sec", "visual_sec", "review_sec", "rounds", "prod_lines"):
+                        if str(raw_m.get(mk, "")).lstrip("-").isdigit():
+                            clean_m[mk] = max(0, int(raw_m[mk]))
                 ap = self._set(it, **base_extra, stage="pr", pr=pr, pr_url=_clip(body.get("url"), 200), finished_at=now,
                                reviewed_sha=_clip(body.get("reviewed_sha"), 64),
                                visual_url=vis_url,
+                               **({"metrics": clean_m} if clean_m else {}),
                                review=_clip(body.get("review"), 300), tests=_clip(body.get("tests"), 300),
                                auto_merge=bool(body.get("auto_merge")), why_manual=_clip(body.get("why_manual"), 200),
                                silence_merge=not body.get("auto_merge") and self.merge_wait() > 0
@@ -1588,10 +1674,11 @@ class Autopilot:
         merged = [f"{item_code(it)}→#{self.ap(it)['pr']}" for it in items if self.ap(it).get("stage") == "merged"]
         cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
         health = self.health_metrics(now)
-        lines = [f"自动驾驶：{MODES[self.mode()]}；今天开工 {self.started_today(now)}/{cap}",
+        lines = [f"自动驾驶：{MODES[self.mode()]}；今天开工 {self.started_today(now)}/{cap}（24h 出 PR {health['prs_24h']}，合并 {health['merged_24h']}）",
                  "近 7 天分诊：" + ("，".join(f"{DECISIONS.get(k, k)} {v}" for k, v in by_gate.items()) or "无"),
                  f"健康度（Slop Meter）：首轮 CI 绿灯 {int(round(health['ci_first_pass_rate_7d'] * 100))}%"
-                 f"，重开/回退率 {int(round(health['slop_rate_7d'] * 100))}%"]
+                 f"，重开/回退率 {int(round(health['slop_rate_7d'] * 100))}%"
+                 + (f"，均耗时 {health['avg_cycle_min_7d']}m（均 {health['avg_rounds_7d']} 轮）" if health.get("avg_cycle_min_7d") else "")]
         if health["cooled_modules"]:
             lines.append("❄️ 冷却冻结自动合并模块：" + "、".join(health["cooled_modules"]))
         if running:

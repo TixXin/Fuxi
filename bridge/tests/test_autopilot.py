@@ -912,6 +912,51 @@ class V3AndV4FactoryTest(unittest.TestCase):
         self.assertEqual(b.autopilot.queue(NOW + 150)["work"], [], "冷却期内暂缓领活")
         self.assertEqual([w["id"] for w in b.autopilot.queue(NOW + 250)["work"]], [52], "冷却结束后自动重回队列")
 
+    def test_24h_dual_beta_slots_batch_trigger_manual_ship_and_cycle_telemetry(self):
+        b = FakeBridge([item(61), item(62), item(63)])
+        b.cfg.set("autopilot_mode", "beta")
+        b.cfg.set("autopilot_beta_time", "12:30,21:00")
+        b.cfg.set("autopilot_beta_batch", 2)
+
+        t_1210 = time.mktime((2026, 12, 5, 12, 10, 0, 0, 0, -1))
+        t_1235 = time.mktime((2026, 12, 5, 12, 35, 0, 0, 0, -1))
+        t_1400 = time.mktime((2026, 12, 5, 14, 0, 0, 0, 0, -1))
+        t_2105 = time.mktime((2026, 12, 5, 21, 5, 0, 0, 0, -1))
+
+        # 1. 双班定时发车：12:10 未到 -> 12:35 午间班触发 -> 14:00 不重复 -> 21:05 晚间班再次触发
+        self.assertFalse(b.autopilot.queue(t_1210)["beta_due"])
+        self.assertTrue(b.autopilot.queue(t_1235)["beta_due"])
+        b.autopilot.beta({"event": "skipped", "text": "暂无合并"}, now=t_1235)
+        self.assertFalse(b.autopilot.queue(t_1400)["beta_due"])
+        self.assertTrue(b.autopilot.queue(t_2105)["beta_due"])
+        b.autopilot.beta({"event": "skipped", "text": "暂无合并"}, now=t_2105)
+
+        # 2. 攒单满 2 条自动发车（满 3h 冷却后不等定时点） + 阶段耗时遥测入库
+        t_next = t_2105 + 4 * 3600
+        for iid, sec, rnd in ((61, 1800, 1), (62, 2400, 2)):
+            b.autopilot.record(iid, {"event": "pr", "pr": 1500 + iid, "url": f"https://x/{iid}",
+                                     "metrics": {"total_sec": sec, "rounds": rnd, "prod_lines": 80}}, now=t_next)
+            b.autopilot.record(iid, {"event": "merged", "sha": f"sha{iid}"}, now=t_next + 60)
+        q_batch = b.autopilot.queue(t_next + 120)
+        self.assertTrue(q_batch["beta_due"], "攒满 2 条合并且过冷却期应立即触发自动 beta")
+        hm = q_batch["health"]
+        self.assertEqual(hm["prs_24h"], 2)
+        self.assertEqual(hm["merged_24h"], 2)
+        self.assertEqual(hm["avg_cycle_min_7d"], 35.0)
+        self.assertEqual(hm["avg_rounds_7d"], 1.5)
+        self.assertIn("均耗时 35.0m", b.autopilot.status(t_next + 120))
+
+        # 3. 主人私聊 /发beta 手动强制发车
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.5", "items": [61, 62], "duration_sec": 920}, now=t_next + 300)
+        self.assertFalse(b.autopilot.queue(t_next + 400)["beta_due"])
+        ctl = control.Control(b)
+        reply = ctl.autopilot_ship_beta("")
+        self.assertIn("立即发 beta", reply)
+        q_manual = b.autopilot.queue(t_next + 410)
+        self.assertTrue(q_manual["beta_due"])
+        self.assertTrue(q_manual["beta_force"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

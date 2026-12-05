@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -62,12 +63,13 @@ NO_UI = os.environ.get("AUTOPILOT_NO_UI", "") == "1"
 TRIAGE_MODEL = os.environ.get("AUTOPILOT_TRIAGE_MODEL", "gemini-4-neon-high")
 IMPL_MODEL = os.environ.get("AUTOPILOT_IMPL_MODEL", "gemini-4-carbon-high")
 REVIEW_MODEL = os.environ.get("AUTOPILOT_REVIEW_MODEL", "")
-POLL_SEC = 120
+POLL_SEC = 60
 MIN_GEMINI_PCT = 20
 MAX_DIFF_LINES = 600
 OWNER_MAX_DIFF_LINES = 3000
 AUTO_MERGE_LINES = 300
 AUTO_MERGE_FILES = 8
+INNER_FAST_MAX_PAGES = 6
 TRIAGE_TIMEOUT = 20 * 60
 IMPL_TIMEOUT = 60 * 60
 WRAPUP_TIMEOUT = 15 * 60
@@ -77,18 +79,68 @@ MAX_AUTO_RETRIES = 2
 NAME_PREFIX = re.compile(r"^(\d{1,2}:\d{2})\s*[^：:]{1,24}[：:]")
 
 
-CUR_LIVE = None   # 当前任务的实时窗口；log() 同时写进去
+CUR_LIVE = None   # 主线程兼容引用；并发双车道优先走线程局部 _TLS.live
+_TLS = threading.local()
+PUSH_LOCK = threading.RLock()
+CLONE_LOCK = threading.RLock()
+STATE_LOCK = threading.RLock()
+
+
+class SleepGuard:
+    """24 小时无人模式防休眠守护：只要有在途任务且接了电源，持有 caffeinate -ims 阻止 macOS 空闲挂起，全闲即放。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._refs = 0
+        self._proc: subprocess.Popen | None = None
+
+    def enter(self) -> None:
+        with self._lock:
+            self._refs += 1
+            if self._refs == 1 and self._proc is None and os.path.exists("/usr/bin/caffeinate"):
+                try:
+                    self._proc = subprocess.Popen(
+                        ["/usr/bin/caffeinate", "-ims", "-w", str(os.getpid())],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    self._proc = None
+
+    def exit(self) -> None:
+        with self._lock:
+            self._refs = max(0, self._refs - 1)
+            if self._refs == 0 and self._proc is not None:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=3)
+                except Exception:
+                    pass
+                self._proc = None
+
+    @property
+    def active_refs(self) -> int:
+        with self._lock:
+            return self._refs
+
+
+SLEEP_GUARD = SleepGuard()
+
+
+def _get_live():
+    return getattr(_TLS, "live", None) or CUR_LIVE
 
 
 def log(msg: str) -> None:
     print(f"{time.strftime('%F %T')} [autopilot] {msg}", flush=True)
-    if CUR_LIVE is not None:
-        CUR_LIVE.say(msg)
+    lv = _get_live()
+    if lv is not None:
+        lv.say(msg)
 
 
 def live_line(text: str) -> None:
-    if CUR_LIVE is not None:
-        CUR_LIVE.line("  \033[2m" + text[:400] + "\033[0m")
+    lv = _get_live()
+    if lv is not None:
+        lv.line("  \033[2m" + text[:400] + "\033[0m")
 
 
 # ---------- 配置与状态 ----------
@@ -113,28 +165,43 @@ TOKEN = ENV.get("FUXI_API_TOKEN", "")
 
 
 def load_state() -> dict:
-    try:
-        with open(STATE, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    with STATE_LOCK:
+        try:
+            with open(STATE, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
 
 
 def save_state(st: dict) -> None:
-    os.makedirs(WORK, exist_ok=True)
-    tmp = STATE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE)
+    with STATE_LOCK:
+        os.makedirs(WORK, exist_ok=True)
+        tmp = STATE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATE)
 
 
 # ---------- bridge API ----------
-def api(method: str, path: str, body: dict | None = None, timeout: float = 60, raw: bool = False):
+def api(method: str, path: str, body: dict | None = None, timeout: float = 60, raw: bool = False,
+        retries: int = 3):
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
-    req = urllib.request.Request(BASE + path, data=data, method=method,
-                                 headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        payload = r.read()
+    attempts = max(1, retries if method.upper() == "GET" else 1)
+    for idx in range(attempts):
+        req = urllib.request.Request(BASE + path, data=data, method=method,
+                                     headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                payload = r.read()
+            break
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500 or idx + 1 >= attempts:
+                raise
+            time.sleep(1.5 * (2 ** idx))
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            if idx + 1 >= attempts:
+                raise
+            time.sleep(1.5 * (2 ** idx))
     if raw:
         return payload
     res = json.loads(payload or b"{}")
@@ -577,39 +644,40 @@ def wt_has_uncommitted(wt: str, logf: str | None = None) -> bool:
 def auto_checkout(name: str, branch: str | None, logf: str, from_remote: bool = False,
                   allow_resume: bool = False) -> str:
     """在隔离用户的克隆里准备工作区：分诊用 detached，修复用新分支；allow_resume 为真时保留上一轮超时留下的已完成改动。"""
-    wt = os.path.join(AUTO_WT, name)
-    if not os.path.isdir(os.path.join(AUTO_CLONE, ".git")):
-        rc, out = as_auto(["git", "clone", "--filter=blob:none", f"https://github.com/{REPO}.git", AUTO_CLONE],
-                          timeout=1800, logf=logf)
+    with CLONE_LOCK:
+        wt = os.path.join(AUTO_WT, name)
+        if not os.path.isdir(os.path.join(AUTO_CLONE, ".git")):
+            rc, out = as_auto(["git", "clone", "--filter=blob:none", f"https://github.com/{REPO}.git", AUTO_CLONE],
+                              timeout=1800, logf=logf)
+            if rc != 0:
+                raise RuntimeError(f"克隆失败：{out[-300:]}")
+        rc, out = as_auto(["git", "fetch", "-q", "origin", "main"], cwd=AUTO_CLONE, timeout=600, logf=logf)
         if rc != 0:
-            raise RuntimeError(f"克隆失败：{out[-300:]}")
-    rc, out = as_auto(["git", "fetch", "-q", "origin", "main"], cwd=AUTO_CLONE, timeout=600, logf=logf)
-    if rc != 0:
-        raise RuntimeError(f"fetch 失败：{out[-300:]}")
-    sync_coverage_table(logf)
-    if allow_resume and branch and not from_remote and os.path.isdir(wt):
-        rc_b, cur_b = as_auto(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=wt, timeout=15)
-        if rc_b == 0 and cur_b.strip() == branch and not notes_of(wt):
-            if wt_has_uncommitted(wt, logf) or auto_commits(wt, logf) > 0:
-                log(f"检测到 {wt} 保留有上一轮未走完的改动，直接复用现有工作区继续收尾")
-                return wt
-    base = "origin/main"
-    if branch and from_remote:
-        rc, out = as_auto(["git", "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
-                          cwd=AUTO_CLONE, timeout=600, logf=logf)
+            raise RuntimeError(f"fetch 失败：{out[-300:]}")
+        sync_coverage_table(logf)
+        if allow_resume and branch and not from_remote and os.path.isdir(wt):
+            rc_b, cur_b = as_auto(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=wt, timeout=15)
+            if rc_b == 0 and cur_b.strip() == branch and not notes_of(wt):
+                if wt_has_uncommitted(wt, logf) or auto_commits(wt, logf) > 0:
+                    log(f"检测到 {wt} 保留有上一轮未走完的改动，直接复用现有工作区继续收尾")
+                    return wt
+        base = "origin/main"
+        if branch and from_remote:
+            rc, out = as_auto(["git", "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                              cwd=AUTO_CLONE, timeout=600, logf=logf)
+            if rc != 0:
+                raise RuntimeError(f"拉 PR 分支失败：{out[-300:]}")
+            base = f"origin/{branch}"
+        as_auto(["git", "worktree", "remove", "--force", wt], cwd=AUTO_CLONE, logf=logf)
+        as_auto(["git", "worktree", "prune"], cwd=AUTO_CLONE, logf=logf)
+        if branch:
+            args = ["git", "worktree", "add", "-q", "-B", branch, wt, base]
+        else:
+            args = ["git", "worktree", "add", "-q", "--detach", wt, "origin/main"]
+        rc, out = as_auto(args, cwd=AUTO_CLONE, logf=logf)
         if rc != 0:
-            raise RuntimeError(f"拉 PR 分支失败：{out[-300:]}")
-        base = f"origin/{branch}"
-    as_auto(["git", "worktree", "remove", "--force", wt], cwd=AUTO_CLONE, logf=logf)
-    as_auto(["git", "worktree", "prune"], cwd=AUTO_CLONE, logf=logf)
-    if branch:
-        args = ["git", "worktree", "add", "-q", "-B", branch, wt, base]
-    else:
-        args = ["git", "worktree", "add", "-q", "--detach", wt, "origin/main"]
-    rc, out = as_auto(args, cwd=AUTO_CLONE, logf=logf)
-    if rc != 0:
-        raise RuntimeError(f"建工作区失败：{out[-300:]}")
-    return wt
+            raise RuntimeError(f"建工作区失败：{out[-300:]}")
+        return wt
 
 
 def render(name: str, **kw) -> str:
@@ -696,7 +764,7 @@ def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, 
         os.chmod(dst, 0o644)
         args += ["--json-schema", dst]
     res: dict = {}
-    live = live or CUR_LIVE
+    live = live or _get_live()
     t0 = time.monotonic()
     last_ev = [t0]
     stop_hb = threading.Event()
@@ -789,13 +857,17 @@ def item_lock(n):
 def with_live(title: str, slug: str, key, fn, *args):
     """一个任务一个实时窗口；嵌套调用（修复前先补分诊）共用外层窗口。key 是锁名（反馈编号或 "beta"）。"""
     global CUR_LIVE
-    if CUR_LIVE is not None:
+    if getattr(_TLS, "live", None) is not None or CUR_LIVE is not None:
         return fn(*args)
     lock = item_lock(key)
     if lock is None:
         log(f"{key} 已有别的任务在跑，这次跳过")
         return None
-    CUR_LIVE = Live(title, slug)
+    lv = Live(title, slug)
+    _TLS.live = lv
+    if threading.current_thread() is threading.main_thread():
+        CUR_LIVE = lv
+    SLEEP_GUARD.enter()
     end = "任务结束"
     try:
         return fn(*args)
@@ -803,8 +875,11 @@ def with_live(title: str, slug: str, key, fn, *args):
         end = f"任务出错：{e}"
         raise
     finally:
-        live, CUR_LIVE = CUR_LIVE, None
-        live.close(end)
+        SLEEP_GUARD.exit()
+        _TLS.live = None
+        if CUR_LIVE is lv:
+            CUR_LIVE = None
+        lv.close(end)
         lock.close()
 
 
@@ -1143,42 +1218,74 @@ def extract_only_regression_flakes(out: str) -> list[str]:
     return pages
 
 
-def run_tests(wt: str, logf: str) -> tuple[bool, str]:
-    """对齐浮屿真实门禁：先跑 pnpm check（类型/lint/行数/零注释/Rust类型生成/文档死链/单测），再跑 test:changed，碰 Rust 且插电再跑 cargo check。"""
-    log("跑全套静态检查与单测：pnpm check")
-    rc1, out1 = as_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
-    if rc1 != 0:
-        return False, f"[pnpm check 没过]\n{summarize_test_failures(out1)}"
-    log("跑变更关联测试：pnpm test:changed --since origin/main")
-    rc2, out2 = as_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf,
-                        on_line=live_line)
-    if rc2 != 0:
-        flake_pages = extract_only_regression_flakes(out2)
-        if flake_pages:
-            remaining = list(flake_pages)
-            last_re_out = out2
-            for attempt in (1, 2, 3):
-                log(f"检测到 {len(remaining)} 个回归页未通过（{'、'.join(remaining)}），第 {attempt}/3 次 --jobs 1 单跑消抖复核")
-                rc_re, out_re = as_auto(
-                    ["pnpm", "heavy", "--label", "test:regression", "--", "node", "scripts/run-regression.mjs",
-                     "--jobs", "1", *remaining],
-                    cwd=wt, timeout=600, logf=logf, on_line=live_line,
-                )
-                last_re_out = out_re
-                if rc_re == 0:
-                    remaining = []
-                    break
-                still_bad = list(dict.fromkeys(REGRESSION_FAIL_RE.findall(out_re or "")))
-                remaining = still_bad if still_bad else remaining
-            if not remaining:
-                log("单浏览器三连消抖复核全部通过（已排除帧计时与并发抖动）")
-                out2 = out2[-1000:] + "\n" + last_re_out
-            else:
-                return False, f"[pnpm test:changed 回归页连续单跑复核仍未过]\n{summarize_test_failures(last_re_out)}"
-        else:
-            return False, f"[pnpm test:changed 没过]\n{summarize_test_failures(out2)}"
-    touched = changed_files_in_wt(wt, logf)
-    out3 = ""
+DRY_RUN_PAGE_RE = re.compile(r"^\s*页\s+(\S+)\s*$", re.M)
+
+
+def pick_targeted_regression_pages(wt: str, files: list[str], logf: str,
+                                   max_pages: int = INNER_FAST_MAX_PAGES) -> tuple[list[str], int]:
+    """分层极速门禁：当共享 i18n/types 将变更回归放大到百页时，内层轮次优先抽取直接关联的 <=max_pages 个核心页。"""
+    rc, out = as_auto(["pnpm", "test:changed", "--dry-run", "--since", "origin/main"], cwd=wt, timeout=120, logf=logf)
+    if rc != 0:
+        return [], -1
+    hits = [h.strip() for h in DRY_RUN_PAGE_RE.findall(out or "") if h.strip()]
+    total = len(hits)
+    if total <= max_pages:
+        return hits, total
+    picked: list[str] = []
+    for f in files or []:
+        if f.startswith("tests/regression/") and not f.startswith("tests/regression/snapshots/") and f.endswith((".tsx", ".ts", ".html")):
+            stem = os.path.splitext(os.path.basename(f))[0]
+            for h in hits:
+                if (h == f"{stem}.html" or h.startswith(f"{stem}.html?")) and h not in picked:
+                    picked.append(h)
+                    if len(picked) >= max_pages:
+                        return picked, total
+    feats: list[str] = []
+    for f in files or []:
+        parts = f.split("/")
+        if len(parts) >= 3 and parts[0] == "src" and parts[1] in ("features", "windows"):
+            tok = parts[2].lower()
+            for cand in (tok, tok.rstrip("s")):
+                if len(cand) >= 3 and cand not in feats:
+                    feats.append(cand)
+    for cand in feats:
+        for h in hits:
+            if h.startswith(cand) and h not in picked:
+                picked.append(h)
+                if len(picked) >= max_pages:
+                    return picked, total
+    return picked, total
+
+
+def run_regression_with_deflake(wt: str, cmd: list[str], label: str, logf: str) -> tuple[bool, str]:
+    rc2, out2 = as_auto(cmd, cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
+    if rc2 == 0:
+        return True, out2
+    flake_pages = extract_only_regression_flakes(out2)
+    if flake_pages:
+        remaining = list(flake_pages)
+        last_re_out = out2
+        for attempt in (1, 2, 3):
+            log(f"检测到 {len(remaining)} 个回归页未通过（{'、'.join(remaining)}），第 {attempt}/3 次 --jobs 1 单跑消抖复核")
+            rc_re, out_re = as_auto(
+                ["pnpm", "heavy", "--label", "test:regression", "--", "node", "scripts/run-regression.mjs",
+                 "--jobs", "1", *remaining],
+                cwd=wt, timeout=600, logf=logf, on_line=live_line,
+            )
+            last_re_out = out_re
+            if rc_re == 0:
+                remaining = []
+                break
+            still_bad = list(dict.fromkeys(REGRESSION_FAIL_RE.findall(out_re or "")))
+            remaining = still_bad if still_bad else remaining
+        if not remaining:
+            log("单浏览器三连消抖复核全部通过（已排除帧计时与并发抖动）")
+            return True, out2[-1000:] + "\n" + last_re_out
+        return False, f"[{label} 回归页连续单跑复核仍未过]\n{summarize_test_failures(last_re_out)}"
+    return False, f"[{label} 没过]\n{summarize_test_failures(out2)}"
+
+
+def _run_rust_clippy_if_needed(wt: str, touched: list[str], logf: str) -> tuple[bool, str]:
     if any(f.startswith("src-tauri/") for f in touched) and on_ac_power():
         log("改动涉及 src-tauri/，跑 cargo clippy --all-targets -- -D warnings")
         rc3, out3 = as_auto(
@@ -1188,6 +1295,56 @@ def run_tests(wt: str, logf: str) -> tuple[bool, str]:
         )
         if rc3 != 0:
             return False, f"[cargo clippy --all-targets 没过]\n{out3[-3000:]}"
+        return True, out3
+    return True, ""
+
+
+def run_inner_gate(wt: str, logf: str) -> tuple[bool, str, bool]:
+    """Tier-1 分层极速门禁：跑全量 pnpm check + 核心定向回归页 + cargo clippy；返回 (通过?, 摘要, 是否已跑完全量关联回归)。"""
+    log("跑全套静态检查与单测：pnpm check")
+    rc1, out1 = as_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
+    if rc1 != 0:
+        return False, f"[pnpm check 没过]\n{summarize_test_failures(out1)}", False
+    touched = changed_files_in_wt(wt, logf)
+    picked, total = pick_targeted_regression_pages(wt, touched, logf)
+    if 0 < len(picked) < total:
+        log(f"内层极速门禁：关联回归共 {total} 页，本轮先跑核心 {len(picked)} 页（{'、'.join(picked)}），全量留至终审通过后总闸")
+        reg_ok, out2 = run_regression_with_deflake(
+            wt, ["pnpm", "heavy", "--label", "test:regression", "--", "node", "scripts/run-regression.mjs", *picked],
+            "定向核心回归", logf,
+        )
+        ran_full = False
+    else:
+        log("跑变更关联测试：pnpm test:changed --since origin/main")
+        reg_ok, out2 = run_regression_with_deflake(
+            wt, ["pnpm", "test:changed", "--since", "origin/main"], "pnpm test:changed", logf,
+        )
+        ran_full = True
+    if not reg_ok:
+        return False, out2, ran_full
+    rust_ok, out3 = _run_rust_clippy_if_needed(wt, touched, logf)
+    if not rust_ok:
+        return False, out3, ran_full
+    combined = "\n".join(x for x in (out1[-1200:], out2[-1500:], out3[-800:]) if x).strip()
+    return True, combined[-3000:], ran_full
+
+
+def run_tests(wt: str, logf: str) -> tuple[bool, str]:
+    """对齐浮屿全量门禁：先跑 pnpm check，再跑全量 test:changed，碰 Rust 且插电再跑 cargo clippy。"""
+    log("跑全套静态检查与单测：pnpm check")
+    rc1, out1 = as_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
+    if rc1 != 0:
+        return False, f"[pnpm check 没过]\n{summarize_test_failures(out1)}"
+    log("跑变更关联测试：pnpm test:changed --since origin/main")
+    reg_ok, out2 = run_regression_with_deflake(
+        wt, ["pnpm", "test:changed", "--since", "origin/main"], "pnpm test:changed", logf,
+    )
+    if not reg_ok:
+        return False, out2
+    touched = changed_files_in_wt(wt, logf)
+    rust_ok, out3 = _run_rust_clippy_if_needed(wt, touched, logf)
+    if not rust_ok:
+        return False, out3
     combined = "\n".join(x for x in (out1[-1200:], out2[-1500:], out3[-800:]) if x).strip()
     return True, combined[-3000:]
 
@@ -1396,27 +1553,58 @@ def fetch_bundle(slug: str, wt: str, branch: str, logf: str) -> None:
     rc, out = as_auto(["git", "bundle", "create", bundle, f"origin/main..{branch}"], cwd=wt, logf=logf)
     if rc != 0:
         raise Stuck(f"打包提交失败：{out[-200:]}")
-    if not os.path.isdir(os.path.join(PUSH_CLONE, ".git")):
-        rc, out = run(["gh", "repo", "clone", REPO, PUSH_CLONE, "--", "--filter=blob:none"], timeout=1800, logf=logf)
+    with PUSH_LOCK:
+        if not os.path.isdir(os.path.join(PUSH_CLONE, ".git")):
+            rc, out = run(["gh", "repo", "clone", REPO, PUSH_CLONE, "--", "--filter=blob:none"], timeout=1800, logf=logf)
+            if rc != 0:
+                raise Stuck(f"克隆推送用仓库失败：{out[-200:]}")
+        git("fetch", "-q", "origin", "main", logf=logf, timeout=600)
+        rc, out = git("fetch", "-q", "--force", bundle, f"+refs/heads/{branch}:refs/heads/{branch}", logf=logf)
         if rc != 0:
-            raise Stuck(f"克隆推送用仓库失败：{out[-200:]}")
-    git("fetch", "-q", "origin", "main", logf=logf, timeout=600)
-    rc, out = git("fetch", "-q", "--force", bundle, f"+refs/heads/{branch}:refs/heads/{branch}", logf=logf)
-    if rc != 0:
-        raise Stuck(f"取回提交失败：{out[-200:]}")
+            raise Stuck(f"取回提交失败：{out[-200:]}")
 
 
 def branch_head_sha(branch: str) -> str:
-    rc, out = git("rev-parse", branch)
-    return out.strip() if rc == 0 else ""
+    with PUSH_LOCK:
+        rc, out = git("rev-parse", branch)
+        return out.strip() if rc == 0 else ""
+
+
+def is_test_or_doc_path(path: str) -> bool:
+    p = (path or "").strip().replace("\\", "/")
+    if p.startswith(("tests/", "docs/")) or p.endswith((".md", "tests.rs")) or "/tests/" in p:
+        return True
+    return bool(re.search(r"\.(?:test|spec)\.[mc]?[jt]sx?$", p))
+
+
+def prod_diff_stats(branch: str) -> tuple[list[str], int]:
+    """仅统计非测试、非文档的业务代码文件与变更行数，避免详尽补测试反而触发自动合并软阻断。"""
+    with PUSH_LOCK:
+        _, out = git("diff", "--numstat", f"origin/main...{branch}")
+    prod_files: list[str] = []
+    prod_lines = 0
+    for ln in (out or "").splitlines():
+        parts = ln.split("\t")
+        if len(parts) != 3:
+            continue
+        add_s, del_s, path = parts
+        if is_test_or_doc_path(path):
+            continue
+        prod_files.append(path)
+        if add_s.isdigit():
+            prod_lines += int(add_s)
+        if del_s.isdigit():
+            prod_lines += int(del_s)
+    return prod_files, prod_lines
 
 
 def diff_facts(branch: str) -> tuple[list[str], int, str]:
-    _, names = git("diff", "--name-only", f"origin/main...{branch}")
-    _, stat = git("diff", "--shortstat", f"origin/main...{branch}")
-    nums = [int(x) for x in re.findall(r"(\d+) (?:insertion|deletion)", stat)]
-    _, diff = git("diff", f"origin/main...{branch}")
-    _, msgs = git("log", "--format=%B%n----", f"origin/main..{branch}")
+    with PUSH_LOCK:
+        _, names = git("diff", "--name-only", f"origin/main...{branch}")
+        _, stat = git("diff", "--shortstat", f"origin/main...{branch}")
+        nums = [int(x) for x in re.findall(r"(\d+) (?:insertion|deletion)", stat)]
+        _, diff = git("diff", f"origin/main...{branch}")
+        _, msgs = git("log", "--format=%B%n----", f"origin/main..{branch}")
     return [x for x in names.splitlines() if x.strip()], sum(nums), msgs + "\n\n" + diff
 
 
@@ -1489,9 +1677,10 @@ def decide(kind: str, material: dict, logf: str) -> dict | None:
     return v
 
 
-def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, rv: dict) -> tuple[list[str], list[str]]:
+def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, rv: dict,
+                   prod_files: list[str] | None = None, prod_lines: int | None = None) -> tuple[list[str], list[str]]:
     """自动合并的条件。返回 (硬条件不满足的理由, 软条件不满足的理由)：硬的谁也不能越过；
-    软的（不是规则放行的、改动偏大、要真机确认）交给决策 agent 拍板。"""
+    软的（不是规则放行的、业务代码改动偏大、要真机确认）交给决策 agent 拍板。"""
     hard, soft = [], []
     if q.get("mode") not in ("merge", "beta"):
         hard.append("当前模式不自动合并")
@@ -1502,8 +1691,10 @@ def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, r
         hard.append("触及 7 天冷却冻结模块 " + "、".join(cooled[:3]))
     if (it.get("autopilot") or {}).get("gate") != "auto_fix":
         soft.append("不是规则直接放行的那类")
-    if lines > AUTO_MERGE_LINES or len(files) > AUTO_MERGE_FILES:
-        soft.append(f"改动 {len(files)} 个文件 {lines} 行，超过自动合并上限")
+    p_files = prod_files if prod_files is not None else [f for f in files if not is_test_or_doc_path(f)]
+    p_lines = prod_lines if prod_lines is not None else lines
+    if p_lines > AUTO_MERGE_LINES or len(p_files) > AUTO_MERGE_FILES:
+        soft.append(f"业务代码改动 {len(p_files)} 个文件 {p_lines} 行，超过自动合并上限")
     if re.search(r"^Manual check:", text, re.M):
         soft.append("提交里写了要真机确认")
     return hard, soft
@@ -1911,6 +2102,11 @@ def _work(it: dict, q: dict, st: dict) -> None:
         zh_note, en_note = "", ""
         vis_png, vis_page = "", ""
         files, lines, diff = [], 0, ""
+        prev_rev_sha = ""
+        prev_problems: list[str] = []
+        t_work0 = time.monotonic()
+        code_sec = gate_sec = visual_sec = review_sec = 0.0
+        rounds_used = 0
         resumed_committed = auto_commits(wt, logf) > 0 and not wt_has_uncommitted(wt, logf)
         resumed_uncommitted = auto_commits(wt, logf) == 0 and wt_has_uncommitted(wt, logf)
         if resumed_uncommitted:
@@ -1920,14 +2116,19 @@ def _work(it: dict, q: dict, st: dict) -> None:
             if rnd == 0:
                 log("第 0 轮（不占修复配额）：复用工作区已有的本地提交，直接进入外层门禁校验")
             else:
+                rounds_used = rnd
                 round_to = WRAPUP_TIMEOUT if (rnd == 1 and resumed_uncommitted) else IMPL_TIMEOUT
                 log(f"第 {rnd}/{MAX_IMPL_ROUNDS} 轮：agy {'快速收尾提交' if (rnd == 1 and resumed_uncommitted) else '写代码'}（{IMPL_MODEL}）")
+                t_c0 = time.monotonic()
                 implement_round(it, q, t, wt, inbox, issue, extra, logf, timeout=round_to)
+                code_sec += time.monotonic() - t_c0
             if not auto_commits(wt, logf):
                 raise Stuck(notes_of(wt) or "agent 没有提交任何修改，也没留说明")
-            log("跑本地全套门禁：pnpm check + pnpm test:changed")
-            tests_ok, tests = run_tests(wt, logf)
-            log("本地门禁" + ("通过" if tests_ok else "没过"))
+            log("跑内层分层门禁：pnpm check + 核心关联回归")
+            t_g0 = time.monotonic()
+            tests_ok, tests, ran_full_reg = run_inner_gate(wt, logf)
+            gate_sec += time.monotonic() - t_g0
+            log("内层门禁" + ("通过" if tests_ok else "没过"))
             if not tests_ok:
                 if rnd < MAX_IMPL_ROUNDS:
                     extra = f"## 上一轮的本地门禁没过，先修好并提交\n\n```\n{tests[-3000:]}\n```"
@@ -1942,7 +2143,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
                 raise Stuck(red_msg)
             red_summary = red_msg
             fetch_bundle(slug, wt, branch, logf)
-            strip_ai_trailers(branch, logf)
+            with PUSH_LOCK:
+                strip_ai_trailers(branch, logf)
             zh_note, en_note, note_err = extract_release_notes(branch, t)
             if note_err:
                 log(note_err)
@@ -1965,20 +2167,54 @@ def _work(it: dict, q: dict, st: dict) -> None:
                     extra = f"## 改动行数超限（当前 {lines} 行，上限 {max_lines} 行），请精简无关或冗余改动后再提交"
                     continue
                 raise Stuck(f"改动 {lines} 行，超过 {max_lines} 行上限")
+            t_v0 = time.monotonic()
             vis_png, vis_page = visual_diff.generate_before_after(sys.modules[__name__], slug, wt, branch, files, logf)
+            visual_sec += time.monotonic() - t_v0
             enrichment = visual_diff.build_review_enrichment(sys.modules[__name__], diff, vis_page, logf)
+            cur_head_sha = branch_head_sha(branch)
+            if prev_rev_sha and prev_problems and prev_rev_sha != cur_head_sha:
+                with PUSH_LOCK:
+                    _, round_inc = git("diff", f"{prev_rev_sha}..{branch}")
+                mem_sec = (
+                    f"# 多轮收敛复审记忆（上一轮提交 `{prev_rev_sha[:8]}` → 本轮 `{cur_head_sha[:8]}`）\n"
+                    "上一轮审查指出的待修问题清单：\n"
+                    + "\n".join(f"- {p}" for p in prev_problems)
+                    + f"\n\n本轮针对上述问题的增量改动（`{prev_rev_sha[:8]}..{cur_head_sha[:8]}`）：\n```diff\n"
+                    + (round_inc or "")[:30000]
+                    + "\n```"
+                )
+                enrichment = (f"{enrichment}\n\n{mem_sec}" if enrichment else mem_sec)
             log(f"交叉审查：Claude 读 diff 与契约/调用链证据（{len(files)} 个文件，{lines} 行）")
+            t_r0 = time.monotonic()
             rv = review(it, t, f"{tests}\n{red_summary}".strip(), diff, logf, enrichment=enrichment)
+            review_sec += time.monotonic() - t_r0
             log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
             if rv.get("suspicious"):
                 raise Stuck(f"交叉审查拦截可疑改动：{rv.get('summary')}")
             if rv["verdict"] in ("request_changes", "reject") and rnd < MAX_IMPL_ROUNDS:
-                probs = "\n".join(f"- {p}" for p in (rv.get("problems") or []))
+                prev_rev_sha = cur_head_sha
+                prev_problems = list(rv.get("problems") or [])
+                probs = "\n".join(f"- {p}" for p in prev_problems)
                 extra = (
                     f"## 交叉审查未通过（{rv['verdict']}：{rv.get('summary') or ''}），请逐条彻底修复后再提交\n\n"
                     f"{probs}"
                 ).strip()
                 continue
+            if rv.get("verdict") == "approve" and not ran_full_reg:
+                log("审查已通过，推 PR 前执行全量回归总闸：pnpm test:changed --since origin/main")
+                t_fg = time.monotonic()
+                full_ok, full_out = run_regression_with_deflake(
+                    wt, ["pnpm", "test:changed", "--since", "origin/main"], "pnpm test:changed", logf,
+                )
+                gate_sec += time.monotonic() - t_fg
+                if not full_ok:
+                    log("终审后全量回归总闸未通过")
+                    if rnd < MAX_IMPL_ROUNDS:
+                        prev_rev_sha = cur_head_sha
+                        prev_problems = ["修复终审后全量回归总闸暴露的跨模块测试失败"]
+                        extra = f"## 终审后全量回归（pnpm test:changed）未通过，请修复后再提交\n\n```\n{full_out[-3000:]}\n```"
+                        continue
+                    raise Stuck("终审后全量回归（pnpm test:changed）仍未通过")
             break
         if rv.get("verdict") != "approve":
             raise Stuck(f"{MAX_IMPL_ROUNDS} 轮后审查仍要求修改：{rv.get('summary')}")
@@ -1988,10 +2224,11 @@ def _work(it: dict, q: dict, st: dict) -> None:
             log(f"（演练）到此为止：分支 {branch}（{reviewed_sha[:8]}）在 {PUSH_CLONE}，{len(files)} 个文件 {lines} 行，{red_summary}，没推送、没开 PR")
             return
         log("推分支、开 draft PR")
-        rc, out = git("push", "-q", "-f", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
-        if rc != 0:
-            raise Stuck(f"推送失败：{out[-200:]}")
-        _, title = git("log", "--reverse", "--format=%s", f"origin/main..{branch}")
+        with PUSH_LOCK:
+            rc, out = git("push", "-q", "-f", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
+            if rc != 0:
+                raise Stuck(f"推送失败：{out[-200:]}")
+            _, title = git("log", "--reverse", "--format=%s", f"origin/main..{branch}")
         title = (title.splitlines() or [t.get("title_en") or f"fix: {code}"])[0][:120]
         bodyf = os.path.join(LOGS, f"{slug}-pr.md")
         with open(bodyf, "w", encoding="utf-8") as f:
@@ -2011,7 +2248,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
         url = out.strip().splitlines()[-1]
         sq_subj, sq_body = build_squash_commit(it, t, issue, pr, branch, zh_note, en_note, red_summary)
         save_squash_meta(pr, sq_subj, sq_body)
-        hard, soft = merge_blockers(q, it, files, lines, diff, rv)
+        prod_files, prod_lines = prod_diff_stats(branch)
+        hard, soft = merge_blockers(q, it, files, lines, diff, rv, prod_files=prod_files, prod_lines=prod_lines)
         why = hard + soft
         dm = None
         if not hard and soft:
@@ -2020,7 +2258,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
                                                "detail": sanitize_untrusted_text(it.get("detail") or "", 2000)},
                                   "triage": t,
                                   "review": rv, "tests": "通过" if tests_ok else "未通过", "files": files,
-                                  "lines": lines, "why_not_automatic": soft, "commits_and_diff": diff[:60000]}, logf)
+                                  "lines": lines, "prod_files": len(prod_files), "prod_lines": prod_lines,
+                                  "why_not_automatic": soft, "commits_and_diff": diff[:60000]}, logf)
             if dm and dm["verdict"] == "merge":
                 why = []
         if not why:
@@ -2032,11 +2271,21 @@ def _work(it: dict, q: dict, st: dict) -> None:
                 why = [err]
         if why:
             log("不自动合并：" + "；".join(why))
+        metrics = {
+            "total_sec": int(time.monotonic() - t_work0),
+            "code_sec": int(code_sec),
+            "gate_sec": int(gate_sec),
+            "visual_sec": int(visual_sec),
+            "review_sec": int(review_sec),
+            "rounds": int(rounds_used),
+            "prod_lines": int(prod_lines),
+        }
         post_event(n, "pr", source=src, pr=pr, url=url, reviewed_sha=reviewed_sha,
                    visual_url=vis_url, visual_base64=vis_b64 if vis_b64 else "",
                    review=f"{rv['verdict']}，{rv.get('summary')}",
                    tests="通过" if tests_ok else "未通过", auto_merge=not why, why_manual="；".join(why),
-                   decided_merge=(dm or {}).get("verdict", ""), decided_reason=(dm or {}).get("reason", ""))
+                   decided_merge=(dm or {}).get("verdict", ""), decided_reason=(dm or {}).get("reason", ""),
+                   metrics=metrics)
         log(f"{code} → PR #{m.group(1)}")
     except AuthNeeded as e:
         log(f"{code} 因 agy 未登录暂停并放回待修队列：{e}")
@@ -2087,12 +2336,101 @@ def nightly_run(q: dict, dry: bool = False) -> None:
               "nightly", "nightly", nightly.run_nightly, sys.modules[__name__], q, dry)
 
 
-# ---------- 循环 ----------
+# ---------- 快慢双车道并发池与循环 ----------
 REPO = "TixXin/Fuyu"
 
 
-def tick(st: dict) -> None:
+def item_lane(it: dict) -> str:
+    effort = (((it.get("autopilot") or {}).get("triage") or {}).get("effort") or "").upper()
+    return "heavy" if effort == "L" else "fast"
+
+
+class LanePool:
+    """快慢双车道隔离执行器：
+    - fast 车道专跑 S/M 级日常修复与小优化，绝不被 L 级巨石任务阻塞；
+    - heavy 车道承载 L 级复杂特性（若无 L 级积压且队列有多条 S/M，也可协助分担第 2 条）；
+    - aux 车道承载分诊、CI 修复、Rebase、Beta 发车与凌晨夜审，保持主轮询每 60s 实时响应 watch_prs。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._lanes: dict[str, tuple[threading.Thread, str]] = {}
+
+    def reap(self) -> None:
+        with self._lock:
+            dead = [k for k, (th, _) in self._lanes.items() if not th.is_alive()]
+            for k in dead:
+                self._lanes.pop(k, None)
+
+    def is_busy(self, lane: str) -> bool:
+        self.reap()
+        with self._lock:
+            return lane in self._lanes
+
+    def is_slug_active(self, slug: str) -> bool:
+        self.reap()
+        with self._lock:
+            return any(s == slug for _, s in self._lanes.values())
+
+    def active_count(self) -> int:
+        self.reap()
+        with self._lock:
+            return len(self._lanes)
+
+    def dispatch(self, lane: str, slug: str, fn, *args) -> bool:
+        self.reap()
+        with self._lock:
+            if lane in self._lanes or any(s == slug for _, s in self._lanes.values()):
+                return False
+
+            def _runner():
+                try:
+                    fn(*args)
+                except Exception as e:
+                    log(f"[{lane}车道:{slug}] 异常：{e}")
+
+            th = threading.Thread(target=_runner, name=f"lane-{lane}-{slug}", daemon=False)
+            self._lanes[lane] = (th, slug)
+            th.start()
+            return True
+
+
+LANE_POOL = LanePool()
+
+
+def idle_patrol() -> None:
+    """闲时主动研发巡航：队列连续空闲且模型额度充裕时，尝试用最新工具链重拾 1 条历史挂起项。"""
+    import nightly
+    with_live("浮汐自动驾驶 · 闲时主动研发巡航", "idle-patrol", "idle",
+              nightly.retry_impossible, sys.modules[__name__], 1, False)
+    try:
+        api_retry("POST", "/autopilot/idle_patrol", {"ok": True})
+    except Exception:
+        pass
+
+
+def select_dual_lane_work(candidates: list[dict], fast_busy: bool, heavy_busy: bool) -> list[tuple[str, dict]]:
+    """按快慢车道挑选本轮可并发派发的任务列表 [(lane, item), ...]。"""
+    fast_items = [x for x in candidates if item_lane(x) == "fast"]
+    heavy_items = [x for x in candidates if item_lane(x) == "heavy"]
+    picked: list[tuple[str, dict]] = []
+    used_slugs: set[str] = set()
+    if not fast_busy and fast_items:
+        it0 = fast_items[0]
+        picked.append(("fast", it0))
+        used_slugs.add(item_slug(it0))
+    if not heavy_busy:
+        if heavy_items:
+            picked.append(("heavy", heavy_items[0]))
+        else:
+            rem_fast = [x for x in fast_items if item_slug(x) not in used_slugs]
+            if rem_fast:
+                picked.append(("heavy", rem_fast[0]))
+    return picked
+
+
+def tick(st: dict, async_lanes: bool = False) -> None:
     global REPO
+    LANE_POOL.reap()
     q = api("GET", "/autopilot")
     REPO = q.get("repo") or REPO
     if q.get("yank_due"):
@@ -2106,12 +2444,22 @@ def tick(st: dict) -> None:
         for fu in q["gh_followup"]:
             handle_gh_followup(fu, q)
     if q.get("beta_due"):
-        beta(q)
+        b_force = bool(q.get("beta_force"))
+        if async_lanes:
+            if LANE_POOL.active_count() == 0:
+                LANE_POOL.dispatch("aux", "beta", beta, q, False, b_force)
+        else:
+            beta(q, force=b_force)
         return
     if q.get("nightly_due"):
-        nightly_run(q)
+        if async_lanes:
+            if not LANE_POOL.is_busy("aux"):
+                LANE_POOL.dispatch("aux", "nightly", nightly_run, q)
+        else:
+            nightly_run(q)
         return
-    if q["mode"] == "off" or not (q["triage"] or q["work"]):
+    has_idle_due = bool(q.get("idle_due"))
+    if q["mode"] == "off" or not (q["triage"] or q["work"] or has_idle_due):
         return
     pct, auth_err = gemini_pct()
     if pct is None:
@@ -2126,30 +2474,70 @@ def tick(st: dict) -> None:
         log(f"agy Gemini 额度只剩 {pct}%，暂停")
         return
     if q["triage"]:
-        triage(q["triage"][0], q, st)
-        return
+        t0 = q["triage"][0]
+        slug = f"triage-{item_slug(t0)}"
+        if async_lanes:
+            if not LANE_POOL.is_busy("aux") and not LANE_POOL.is_slug_active(slug):
+                LANE_POOL.dispatch("aux", slug, triage, t0, q, st)
+        else:
+            triage(t0, q, st)
+            return
     rebases = [
         x for x in q["work"]
         if (x.get("autopilot") or {}).get("stage") == "pr"
         and ((x.get("autopilot") or {}).get("rebase_due") or (x.get("autopilot") or {}).get("rebasing"))
+        and not LANE_POOL.is_slug_active(item_slug(x))
     ]
     if rebases:   # 自动解冲突不占每天的新开工名额
-        rebase_conflict(rebases[0], q, st)
-        return
-    ci = [x for x in q["work"] if (x.get("autopilot") or {}).get("stage") == "pr"]
+        if async_lanes:
+            if not LANE_POOL.is_busy("aux"):
+                LANE_POOL.dispatch("aux", item_slug(rebases[0]), rebase_conflict, rebases[0], q, st)
+        else:
+            rebase_conflict(rebases[0], q, st)
+            return
+    ci = [
+        x for x in q["work"]
+        if (x.get("autopilot") or {}).get("stage") == "pr"
+        and not LANE_POOL.is_slug_active(item_slug(x))
+    ]
     if ci:   # 修 CI 不占每天的开工名额
-        ci_fix(ci[0], q, st)
+        if async_lanes:
+            if not LANE_POOL.is_busy("aux"):
+                LANE_POOL.dispatch("aux", item_slug(ci[0]), ci_fix, ci[0], q, st)
+        else:
+            ci_fix(ci[0], q, st)
+            return
+    fresh_work = [
+        x for x in q["work"]
+        if (x.get("autopilot") or {}).get("stage") != "pr"
+        and not LANE_POOL.is_slug_active(item_slug(x))
+    ]
+    if not fresh_work:
+        if has_idle_due and pct >= 50 and on_ac_power() and LANE_POOL.active_count() == 0:
+            if async_lanes:
+                LANE_POOL.dispatch("aux", "idle-patrol", idle_patrol)
+            else:
+                idle_patrol()
         return
     manual_go = [
-        x for x in q["work"]
+        x for x in fresh_work
         if (x.get("autopilot") or {}).get("go") and not (x.get("autopilot") or {}).get("decided_go")
     ]
-    if not manual_go and q["started_today"] >= q["daily_cap"]:
+    auto_go = [x for x in fresh_work if x not in manual_go]
+    rem_cap = max(0, int(q.get("daily_cap") or 0) - int(q.get("started_today") or 0))
+    eligible = manual_go + auto_go[:rem_cap]
+    if not eligible:
         return
     if not on_ac_power():
         log("没接电源，修复先等等")
         return
-    work((manual_go or q["work"])[0], q, st)
+    if not async_lanes:
+        work(eligible[0], q, st)
+        return
+    dispatches = select_dual_lane_work(eligible, LANE_POOL.is_busy("fast"), LANE_POOL.is_busy("heavy"))
+    for lane_name, target_it in dispatches:
+        if LANE_POOL.dispatch(lane_name, item_slug(target_it), work, target_it, q, st):
+            log(f"派发 {item_code(target_it)} 进入 [{lane_name}] 车道并行执行")
 
 
 def main_loop(once: bool = False) -> None:
@@ -2167,7 +2555,7 @@ def main_loop(once: bool = False) -> None:
     while True:
         st = load_state()
         try:
-            tick(st)
+            tick(st, async_lanes=not once)
         except Exception as e:
             log(f"本轮出错：{e}")
         if once:

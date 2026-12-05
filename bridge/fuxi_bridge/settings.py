@@ -97,14 +97,20 @@ ITEMS: list[Item] = [
          {"off": "关闭", "triage": "只分诊", "pr": "分诊并自动出 PR", "merge": "自动出 PR 并自动合并",
           "beta": "自动合并并自动发 beta"}),
     Item("autopilot_beta_time", "自动beta时间", "text", "21:00",
-         "自动驾驶模式为「自动合并并自动发 beta」时，每天几点检查要不要发 beta（只在有自动驾驶合并的修复、且 main 上没有别的待发改动时发）；空 = 不发"),
+         "自动驾驶模式为「自动合并并自动发 beta」时，每天几点检查要不要发 beta（支持多个时间点如 12:30,21:00）；空 = 不按定时发"),
+    Item("autopilot_beta_batch", "攒单自动发beta", "int", 0,
+         "自动合并满几条修复且距上一班满 3 小时后不等定时点直接自动发 beta；0 = 只按定时点或加急发", min=0, max=20),
+    Item("autopilot_beta_ride_along", "合乘发beta", "bool", False,
+         "main 上有你本人通过 mq:land 合入且已写好规范中英文 Release note 的提交时，允许随自动 beta 车次一起发；关 = 拦下等你手发"),
+    Item("autopilot_idle_backlog", "闲时主动巡航", "bool", False,
+         "队列连续空闲满 2 小时且模型额度充足（>50%）时，自动重拾 1 条此前挂起的技术债尝试提 Draft PR"),
     Item("autopilot_auto_go", "自动开工等待", "int", 60,
          "自动驾驶发给你的「先问你」卡片（和只分诊模式下的「直接修」）送到后，多少秒没回复就按分诊推荐的方案自动开工；"
          "这类出了 PR 也不自动合并。夜里暂存的卡片从早上发出时算起；0 = 关闭，一直等你回", min=0, max=86400),
     Item("autopilot_merge_wait", "自动合并等待", "int", 60,
          "自动驾驶的 PR 要你回「合并」时，通知送到后多少秒没回复就开 GitHub 自动合并（CI 全过才合，不绕过检查）；"
          "回 /别合 编号 可拦下；0 = 关闭，一直等你回", min=0, max=86400),
-    Item("autopilot_daily_cap", "自动修复上限", "int", 3, "自动驾驶每天最多开工修几条（含你 /做 批准的）", min=0, max=20),
+    Item("autopilot_daily_cap", "自动修复上限", "int", 15, "自动驾驶每天最多开工修几条（你 /做 批准的不占名额）", min=0, max=50),
     Item("autopilot_gh_author_daily_cap", "单账号日自动修复上限", "int", 1,
          "同一个外部 GitHub 账号每天最多自动开工修几条（超出的改为先问你，防刷单耗尽额度）；0 = 不单独限制", min=0, max=20),
     Item("autopilot_github_issues", "自动处理仓库issue", "bool", True,
@@ -232,7 +238,12 @@ def parse(item: Item, raw) -> object:
     s = str(raw).strip()
     if s.lower() in _EMPTY:
         return ""
-    if item.key in ("digest_time", "group_summary_time", "autopilot_beta_time", "autopilot_nightly_review_time") and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", s):
+    if item.key == "autopilot_beta_time":
+        slots = [x.strip() for x in re.split(r"[,，]+", s) if x.strip()]
+        if not slots or any(not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", x) for x in slots):
+            raise ValueError(f"{item.label} 格式：21:00 或 12:30,21:00")
+        return ",".join(slots)
+    if item.key in ("digest_time", "group_summary_time", "autopilot_nightly_review_time") and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", s):
         raise ValueError(f"{item.label} 格式：12:00")
     if item.key == "agent_token_expires" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         raise ValueError(f"{item.label} 格式：2027-11-24")

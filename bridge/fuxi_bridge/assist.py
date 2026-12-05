@@ -523,10 +523,17 @@ class AssistMixin:
                     parts.append("5. 近期自动驾驶已完成修复合入：" + "；".join(shipped[:5]))
                 if active:
                     parts.append("6. 当前正在后台推进的任务：" + "；".join(active[:5]))
+                if callable(getattr(ap_mgr, "health_metrics", None)):
+                    hm = ap_mgr.health_metrics(now)
+                    if hm.get("prs_24h") or hm.get("avg_cycle_min_7d"):
+                        parts.append(
+                            f"7. 自动化吞吐与效率：近 24 小时开出 PR {hm.get('prs_24h', 0)} 个、合入 {hm.get('merged_24h', 0)} 个"
+                            + (f"，近 7 天单任务平均交付耗时 {hm['avg_cycle_min_7d']} 分钟" if hm.get("avg_cycle_min_7d") else "")
+                        )
                 meta = getattr(ap_mgr, "meta", None) or {}
                 nl = meta.get("nightly_last") if isinstance(meta, dict) else None
                 if isinstance(nl, dict) and nl.get("event") == "opened" and float(nl.get("at") or 0) > now - 3 * 86400:
-                    parts.append(f"7. 夜间自进化复盘：已自动总结案例更新 LESSONS.md（{nl.get('pr_url') or ''}）")
+                    parts.append(f"8. 夜间自进化复盘：已自动总结案例更新 LESSONS.md（{nl.get('pr_url') or ''}）")
             except Exception as e:
                 log.debug("汇总自动驾驶工作状态出错：%s", e)
         return "\n".join(parts)

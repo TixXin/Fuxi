@@ -72,6 +72,16 @@ def docs_only(m, sha: str) -> bool:
     return bool(files) and all(f.startswith("docs/") or f.endswith(".md") for f in files)
 
 
+def _commit_has_safe_notes(m, sha: str) -> bool:
+    _, body = m.git("log", "-1", "--format=%B", sha)
+    found = NOTE_RE.findall(body or "")
+    if not found:
+        return False
+    has_zh = any(not lang for lang, _ in found)
+    has_en = any(bool(lang) for lang, _ in found)
+    return has_zh and has_en and all(not UNSAFE_NOTE.search(txt) and len(txt) <= 240 for _, txt in found)
+
+
 def plan(m, q: dict, force: bool = False) -> dict:
     m.git("fetch", "-q", "--tags", "--force", "origin", timeout=600)
     m.git("fetch", "-q", "origin", "main", timeout=600)
@@ -79,11 +89,14 @@ def plan(m, q: dict, force: bool = False) -> dict:
     _, out = m.git("log", "--no-merges", "--format=%H%x1f%s", f"{tag}..origin/main")
     commits = [line.split("\x1f", 1) for line in out.splitlines() if "\x1f" in line]
     ours = {x["sha"]: x for x in q.get("merged") or [] if x.get("sha")}
+    allow_ride_along = bool(q.get("allow_noted_others", False))
     mine, others = [], []
     for sha, subject in commits:
         if sha in ours:
             mine.append((sha, subject))
         elif subject.startswith("chore(release)") or docs_only(m, sha):
+            continue
+        elif allow_ride_along and _commit_has_safe_notes(m, sha):
             continue
         else:
             others.append(subject)
@@ -554,6 +567,7 @@ def comment_issues_released(m, tag: str, release_url: str, issue_records: list[d
 
 
 def run_train(m, q: dict, dry: bool = False, force: bool = False) -> None:
+    t0 = time.monotonic()
     logf = os.path.join(m.LOGS, f"beta-{time.strftime('%m%d%H%M')}.log")
     try:
         ensure_clone(m, logf)
@@ -623,6 +637,7 @@ def run_train(m, q: dict, dry: bool = False, force: bool = False) -> None:
         final_text = changes[:520] + (f"\n\n{ch_warn}" if ch_warn else "")
         m.api_retry("POST", "/autopilot/beta", {"event": "released", "tag": tag_name, "prev_tag": p["tag"],
                                                 "items": p["items"], "gh_items": p.get("gh_items") or [],
+                                                "duration_sec": int(time.monotonic() - t0),
                                                 "text": final_text[:700]})
         m.log(f"beta {tag_name} 已发布并通过安装包与双源清单校验")
     except Exception as e:

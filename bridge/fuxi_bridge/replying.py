@@ -6,6 +6,7 @@ import base64
 import logging
 import os
 import random
+import re
 import time
 
 from . import timing
@@ -27,6 +28,10 @@ FUYU_VISION_PROMPT = (
     "3. 若图片纯白、全黑或过于模糊看不清文字：直接写「图片过模糊或空白，无法辨认细节」，绝不猜测编造。\n"
     "最后一行用一句话总结核心内容。"
 )
+
+
+BLANK_RE = re.compile(r"过模糊|空白|纯白|全黑|无法辨认")
+THUMB_ONLY = "只收到缩略图，原图还没下载下来，看不清细节；别猜图里有什么，请对方说下截图里是什么或再发一次原图"
 
 
 class ReplyMixin:
@@ -92,26 +97,38 @@ class ReplyMixin:
     def _recognize(self, chat: str, kind: str, media: str) -> str:
         if kind == "image":
             jpeg, src = self.images.load(chat, media)
-            prompt = FUYU_VISION_PROMPT if hasattr(self, "is_assistant_group") and self.is_assistant_group(chat) else ""
-            try:
-                b64 = base64.b64encode(jpeg).decode()
-                text = self.kernel.vision(b64, prompt=prompt) if prompt else self.kernel.vision(b64)
-            except KernelError as e:
-                ocr = self._ocr_jpeg(jpeg)
-                if ocr:
-                    log.info("看图降级本地 OCR %s：%s（%d 字，原错：%s）", self.name_of(chat), src, len(ocr), e)
-                    return f"截图文字(OCR)：{ocr}"
-                raise
-            if not text:
-                ocr = self._ocr_jpeg(jpeg)
-                if ocr:
-                    log.info("看图返回空，降级本地 OCR %s：%s（%d 字）", self.name_of(chat), src, len(ocr))
-                    return f"截图文字(OCR)：{ocr}"
-            log.info("看图 %s：%s（%d 字）", self.name_of(chat), src, len(text))
+            text = self._see(chat, jpeg, src)
+            if src == "t" and (not text or BLANK_RE.search(text)):
+                # 原图 5 秒内没下完只拿到缩略图：桌面截图缩小后几乎全白，看图会说「空白」。多等原图再看一次
+                jpeg, src = self.images.load(chat, media, wait=25.0)
+                if src == "t":
+                    log.info("看图只有缩略图且看不清 %s，不当作空白图", self.name_of(chat))
+                    return THUMB_ONLY
+                log.info("缩略图看不清，等到原图重看 %s：%s", self.name_of(chat), src)
+                return self._see(chat, jpeg, src)
             return text
         wav = self.voices.load(chat, int(media))
         text = self.kernel.asr(base64.b64encode(wav).decode())
         log.info("语音识别 %s：%.1f 秒 → %d 字", self.name_of(chat), (len(wav) - 44) / 32000, len(text))
+        return text
+
+    def _see(self, chat: str, jpeg: bytes, src: str) -> str:
+        prompt = FUYU_VISION_PROMPT if hasattr(self, "is_assistant_group") and self.is_assistant_group(chat) else ""
+        try:
+            b64 = base64.b64encode(jpeg).decode()
+            text = self.kernel.vision(b64, prompt=prompt) if prompt else self.kernel.vision(b64)
+        except KernelError as e:
+            ocr = self._ocr_jpeg(jpeg)
+            if ocr:
+                log.info("看图降级本地 OCR %s：%s（%d 字，原错：%s）", self.name_of(chat), src, len(ocr), e)
+                return f"截图文字(OCR)：{ocr}"
+            raise
+        if not text:
+            ocr = self._ocr_jpeg(jpeg)
+            if ocr:
+                log.info("看图返回空，降级本地 OCR %s：%s（%d 字）", self.name_of(chat), src, len(ocr))
+                return f"截图文字(OCR)：{ocr}"
+        log.info("看图 %s：%s（%d 字）", self.name_of(chat), src, len(text))
         return text
 
     def _deliver(self, chat: str, batch: list[Message], resp: dict, tr: "timing.Trace", k0: float) -> bool:

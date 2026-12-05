@@ -164,6 +164,24 @@ class SeeImagesTest(unittest.TestCase):
         self.assertEqual(batch[0].text, "[图片]")
         self.assertEqual(len(b.media_cache), 0)
 
+    def test_blank_thumbnail_waits_for_the_original_and_looks_again(self):
+        b = self.bridge()
+        b.images.load.side_effect = [(b"thumb", "t"), (b"orig", "full")]
+        b.kernel.vision.side_effect = ["图片过模糊或空白，无法辨认细节", "Windows 桌面顶部，浮屿岛离屏幕上沿空了一截"]
+        batch = [img_msg(1)]
+        b._understand("wxid_a", batch, timing.Trace(0, 0))
+        self.assertIn("空了一截", batch[0].text)
+        self.assertEqual(b.images.load.call_args_list[1].kwargs, {"wait": 25.0})
+
+    def test_thumbnail_only_is_not_reported_as_a_blank_picture(self):
+        b = self.bridge()
+        b.images.load.return_value = (b"thumb", "t")
+        b.kernel.vision.return_value = "图片过模糊或空白，无法辨认细节"
+        batch = [img_msg(1)]
+        b._understand("wxid_a", batch, timing.Trace(0, 0))
+        self.assertIn("只收到缩略图", batch[0].text)
+        self.assertNotIn("空白，无法辨认", batch[0].text)
+
     def test_modes_and_other_senders(self):
         b = self.bridge()
         b.vision_mode = "private"

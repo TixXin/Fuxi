@@ -16,7 +16,8 @@
   GET  /fuyu                         浮屿仓库同步状态 {brief, version, latest, events}；?issue=N 查进度；?q=文字 找相关 issue
   GET  /chats?q=关键词                按备注/昵称/群名模糊搜，返回 [{chat_id, name, remark, isGroup}]
   POST /send                         {"to": "群名或备注" | "chat_id": "xxx@chatroom",
-                                       "text": "...", "image_base64": "...", "image_name": "a.png"}
+                                       "text": "...", "image_base64": "...", "image_name": "a.png",
+                                       "at": "群昵称"（可选，群里真 @ 这个人）}
        → {ok, chat_id, verified}     verified=发送后在数据库里看到了这条消息
        text 可以换成 {"template": "模板名", "vars": {...}}；加 "async": true 立即返回 202 {job}，再查 GET /jobs/<id>
   GET  /jobs/<id>                    异步发送的结果 {status: queued|running|done|failed, ok, verified, error}
@@ -483,7 +484,7 @@ def serve(bridge: "Bridge") -> None:
                 if img_path:
                     jobs.append(SendJob(chat=chat, image=img_path, source="api"))
                 if text:
-                    jobs.append(SendJob(chat=chat, text=text, source="api"))
+                    jobs.append(SendJob(chat=chat, text=text, at=str(body.get("at") or "").strip(), source="api"))
                 return jobs
 
             def cleanup():

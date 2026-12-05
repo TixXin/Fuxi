@@ -34,6 +34,7 @@ log = logging.getLogger("fuxi.outreach")
 
 WELCOME_WAIT = 60
 WELCOME_MAX_AGE = 18 * 3600
+WELCOME_RETRIES = 3          # 没发出去（标题核对不过、熔断等）就过一会儿再试：10 分钟、30 分钟、90 分钟后
 SUMMARY_GAP = 3600
 
 WELCOME = ("欢迎{who}！我是浮汐，浮屿的群助手，24 小时在线～用浮屿遇到问题、有想法或建议，直接在群里说就行，"
@@ -207,6 +208,15 @@ class Outreach:
             log.info("已欢迎 %s 的 %d 位新人", self.b.name_of(chat), len(joined))
         else:
             log.warning("进群欢迎没发出去：%s", job.error)
+            now = now or time.time()
+            tries = max(int(j.get("tries") or 0) for j in joined) + 1 if joined else WELCOME_RETRIES + 1
+            if tries <= WELCOME_RETRIES:
+                delay = 600 * 3 ** (tries - 1)
+                with self._lock:
+                    self.state["joins"].setdefault(chat, []).extend(
+                        {**j, "ts": now + delay - WELCOME_WAIT, "tries": tries} for j in joined)
+                    self._save()
+                log.info("进群欢迎 %d 分钟后再试（第 %d 次）", delay // 60, tries)
 
     def _near_summary(self, now: float) -> bool:
         hm = fb._parse_time(self.b.cfg.get("group_summary_time"))

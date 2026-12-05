@@ -100,6 +100,31 @@ class WelcomeTest(unittest.TestCase):
         b.outreach.tick(DAY + 10 * 3600 + 200)
         self.assertEqual(b.send.call_count, 1)
 
+    def test_failed_welcome_is_retried_later_then_given_up(self):
+        b = bridge()
+        b.send.return_value = mock.Mock(ok=False, error="打开的会话标题不符，放弃发送")
+        b.outreach.observe(msg(SCAN, typ="system"))
+        t = DAY + 10 * 3600 + 70
+        b.outreach.tick(t)
+        self.assertEqual(b.send.call_count, 1)
+        b.outreach.tick(t + 300)
+        self.assertEqual(b.send.call_count, 1)                 # 10 分钟后才重试
+        b.send.return_value = mock.Mock(ok=True)
+        b.outreach.tick(t + 601)
+        self.assertEqual(b.send.call_count, 2)
+        self.assertEqual(b.send.call_args.args[0].at, "阿杰")
+        b.outreach.tick(t + 5000)
+        self.assertEqual(b.send.call_count, 2)                 # 发出去了就不再发
+
+        b.send.reset_mock()
+        b.send.return_value = mock.Mock(ok=False, error="x")
+        b.outreach.observe(msg(SCAN, typ="system", ts=DAY + 86400 + 10 * 3600))
+        t = DAY + 86400 + 10 * 3600 + 70
+        for dt in (0, 601, 601 + 1801, 601 + 1801 + 5401, 601 + 1801 + 5401 + 20000):
+            b.outreach.tick(t + dt)
+        welcomes = [c for c in b.send.call_args_list if c.args[0].text.startswith("欢迎")]
+        self.assertEqual(len(welcomes), 4)                     # 首发 + 重试 3 次，之后放弃
+
     def test_many_joins_text_at_and_quiet_hours(self):
         b = bridge()
         # 营业时段外（23:00）没开静默 → 等 1 分钟后立刻欢迎，不等到第二天早上 10 点

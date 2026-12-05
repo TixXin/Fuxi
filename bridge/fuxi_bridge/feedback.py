@@ -467,7 +467,15 @@ class Feedback:
             role = {"owner": "（主人）", "bot": "（bot）"}.get(m.get("role") or "", "")
             hint = f"（这条是在追问已有条目 #{follow[m['mid']][0]}）" if follow and m["mid"] in follow else ""
             lines.append(f"[{n}] {_hm(m['ts'])} {m.get('name') or '群友'}{role}：{m['text']}{hint}")
-        raw = self.complete(SYSTEM.format(existing=existing), "\n".join(lines))
+        prompt_user = "\n".join(lines)
+        try:
+            raw = self.complete(SYSTEM.format(existing=existing), prompt_user)
+        except Exception as e:
+            if any(k in str(e).lower() for k in ("502", "503", "504", "timeout", "timed out")):
+                time.sleep(3)
+                raw = self.complete(SYSTEM.format(existing=existing), prompt_user)
+            else:
+                raise
         data = _json_block(raw)
         out = []
         for it in data.get("items") or []:

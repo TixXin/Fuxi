@@ -170,10 +170,11 @@ X / Discord 上的反馈进 issue 由 agent 修，每个 tag 等 CI 全绿才发
   - `beta_train.py` 在 `pnpm release` 后通过 `gh release view` 轮询校验 `isDraft == false` 且 macOS/Windows 安装包与 `latest.json` 齐全（**Tag ≠ Release**）；
   - 校验通过后自动在所有关联 Issue 下回复 beta 版本与更新方式并打 `fixed-in-beta` 标签（保持开启等反馈人确认），同时由 bridge 在微信群 `@` 反馈人（受 `autopilot_beta_notify` 开关控制）。
 - **质量护栏**：分诊/实现/审查模板接入 **物理证伪（Red Check，守护进程机械验证测试在旧代码上必红）**、**查同胞（Sibling Check）**、**完整读完 Issue 所有评论**、**先找害处（Look for harm first）**、**调用点与 `contracts.md` 契约切片注入**、**UI 前后回归截图拼图与私聊预览** 以及读取仓库 `LESSONS.md`。
-- **v2.0–v4.0 全自动软件工厂增强**（详见 [autopilot-prd.md](autopilot-prd.md)）：
-  - **零漏检输入与防冲突**：15 分钟动态归类与原图等待、`FB↔GH` 同故障绑定、`needs-info` / `fixed-in-beta` 新评论自动唤醒（≤ 2 次）、不可信文本确定性清洗、兼容 `updateBehind.mjs` 纯主干同步刷新 `reviewed_sha`、`CONFLICTING` 分支单轮沙盒自动 Rebase；
-  - **双源核验与自愈回滚**：`beta_train.py` 校验 GitHub `beta-channel` / `stable` 与 `fuyu.tix.xin` 双源更新清单，发版后实时刷新浮汐知识库与群记忆；48h 哨兵检测到坏测试版崩溃自动回退 `beta-channel/latest.json` 并降档告警（支持 `/撤回beta`、`/恢复beta`），严重崩溃支持 3h 冷却加急 Beta 车次，正式版发布自动关单毕业；
-  - **自进化飞轮与品味分流**：`Slop Meter` 健康度面板与模块 7 天冷却熔断，每日 03:30 `nightly.py` 自动复盘更新 `Fuyu/LESSONS.md`（`Seen 3×` 晋升提醒）与 `Fuyu/IMPOSSIBLE.md`（支持 `retry-impossible` 新模型重跑），非核心功能建议分流至 `official-plugin` 候选池。
+- **v2.0–v5.0 24 小时全自动软件工厂增强**（详见 [autopilot-prd.md](autopilot-prd.md)）：
+  - **零漏检输入与跨渠道自动并轨**：15 分钟动态归类与原图等待、`FB↔GH` 同故障自动绑定与分诊同源识别并轨（一方已在修或已合并时自动并轨，避免重复开 PR，发 beta 时双端 Issue 与微信群同步回帖通知）、`needs-info` / `fixed-in-beta` 新评论自动唤醒（≤ 2 次）、不可信文本确定性清洗、兼容 `updateBehind.mjs` 纯主干同步刷新 `reviewed_sha`、`CONFLICTING` 分支单轮沙盒自动 Rebase；
+  - **快慢双车道并发与分层极速门禁（v5.0）**：60s 实时轮询 + `fast`（S/M 级快修）/ `heavy`（L 级大特性）/ `aux`（分诊、CI 自愈、Beta 发车、夜审）三车道隔离并发，L 级任务永不阻塞日常快修；内层迭代轮仅跑 `pnpm check` + 最多 6 个核心关联回归页 + `cargo clippy --all-targets -- -D warnings`，全量 `test:changed` 留作终审放行前总闸；多轮返工自动向 Claude 注入上轮待修清单与 `prev_sha..HEAD` 增量记忆；`launchd` 开启 `ProcessType=Interactive` + `LegacyTimers` 消除后台浏览器计时器节流，任务执行期自动持有 `caffeinate -ims` 防休眠；
+  - **双源核验与自愈回滚**：`beta_train.py` 支持午晚双班定时（`12:30,21:00`）、攒满 N 单自动发车、合乘人工带规范 `Release note:` 的提交及 `/发beta` 手动发车；自动校验 GitHub `beta-channel` / `stable` 与 `fuyu.tix.xin` 双源更新清单，发版后实时刷新浮汐知识库与群记忆；48h 哨兵检测到坏测试版崩溃自动回退 `beta-channel/latest.json` 并降档告警（支持 `/撤回beta`、`/恢复beta`），严重崩溃支持 3h 冷却加急 Beta 车次，正式版发布自动关单毕业；
+  - **自进化飞轮与耗时遥测**：`Slop Meter` 健康度面板、阶段秒级耗时遥测与模块 7 天冷却熔断，每日 03:30 `nightly.py` 自动复盘更新 `Fuyu/LESSONS.md`（`Seen 3×` 晋升提醒）与 `Fuyu/IMPOSSIBLE.md`（空闲且额度充足时自动触发闲时巡航重拾挂起项），非核心功能建议分流至 `official-plugin` 候选池。
 
 ## 四、安全（最重要）
 
@@ -195,8 +196,11 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 | 键（遥控里的名字） | 默认 | 说明 |
 |---|---|---|
 | `autopilot_mode`（自动驾驶） | `triage` | `off` 关 / `triage` 只分诊、私聊报告 / `pr` 闸门放行的直接修并出 draft PR / `merge` 再开自动合并 / `beta` 再每天自动发 beta |
-| `autopilot_beta_time`（自动beta时间） | `21:00` | beta 模式下每天几点检查要不要发（桥接时区） |
-| `autopilot_daily_cap`（自动修复上限） | 3 | 每天最多开工几条（含 `/做` 批准的） |
+| `autopilot_beta_time`（自动beta时间） | `21:00`（线上 `12:30,21:00`） | beta 模式下每天检查发车的时间点，支持逗号分隔多班次 |
+| `autopilot_beta_batch`（攒单自动发beta） | `0`（线上 `3`） | 合并满几条修复且过 3h 冷却后不等定时点直接自动发 beta；`0` = 只按定时或加急发 |
+| `autopilot_beta_ride_along`（合乘发beta） | `False`（线上 `True`） | `main` 上有维护者已写规范中英文 `Release note:` 的提交时允许随自动 beta 一起发出 |
+| `autopilot_idle_backlog`（闲时主动巡航） | `False`（线上 `True`） | 队列空闲且额度 ≥ 50% 时自动重拾 1 条历史挂起项提 Draft PR |
+| `autopilot_daily_cap`（自动修复上限） | `15` | 每天最多自动开工几条（`/做` 手动批准的不占名额） |
 | `autopilot_github_issues`（自动处理GitHub Issue） | `True` | 开启后仓库近 7 天新 Issue（`GH-N`）与微信群反馈共用同一套自动驾驶流水线 |
 | `autopilot_beta_notify`（测试版回群通知） | `True` | beta 车次发完并校验通过后，是否在微信反馈群自动 `@` 原反馈人 |
 | `autopilot_gh_author_daily_cap`（单GitHub作者日上限） | `1` | 同一外部 GitHub 账号每天最多自动开工几条，超出自动降为 `propose` 等主人拍板 |
@@ -213,6 +217,7 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 
 - `/autopilot`（`/自动驾驶`）：模式、健康度（首轮 CI 率、返工率、冷却模块）、今天开工几条、近 7 天分诊结论分布、在修、等你拍板、出了 PR 的。
 - `/做 51 [补充说明]` / `/别做 51` / `/别合 51`：对方案拍板或撤回远端 PR 自动合并。
+- `/发beta`（`/shipbeta`）：立即排入一班自动 beta 发车（60 秒内由 Mac 守护进程启动打包发布）。
 - `/撤回beta [vX.Y.Z]` / `/恢复beta`：立即回退 `beta-channel/latest.json` 到上一健康版并降档 `pr`，或解除撤回冻结恢复原模式。
 - `/autopilot 暂停|恢复|模式 pr`；`fuxi-fb show 51` 的 `autopilot` 字段有完整分诊结果。
 - 每条分诊结果一张卡片（批量，遵守 `owner_notify_hours`）：结论、理由、方案一句话、预计改动量。

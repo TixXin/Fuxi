@@ -973,6 +973,41 @@ class V3AndV4FactoryTest(unittest.TestCase):
         self.assertTrue(q_manual["beta_due"])
         self.assertTrue(q_manual["beta_force"])
 
+    def test_cross_channel_same_issue_coalesces_in_flight_and_syncs_merge_for_dual_beta_notify(self):
+        b = FakeBridge([item(54, title="美化桌面下浮屿置顶无法与外层边界对齐", issue=1475)], gh_issues=[
+            gh_issue(1474, user="ext_user", title="Windows 使用 MyDockFinder 时岛屿无法贴到屏幕最顶边"),
+        ])
+        b.cfg.set("autopilot_mode", "beta")
+        # FB-54 先开工进入 running
+        b.autopilot.record(54, {"event": "triage", "triage": {**TRIAGE, "decision": "auto_fix", "product_call": False},
+                                "gate": "auto_fix"}, now=NOW)
+        b.autopilot.record(54, {"event": "start", "branch": "autopilot/fb-54"}, now=NOW + 10)
+        b.autopilot.record(54, {"event": "pr", "pr": 1476, "url": "https://x/1476", "auto_merge": True}, now=NOW + 20)
+
+        # 随后 GH-1474 分诊在 reason 中识别出「与 FB-54 为同一问题」-> 自动并轨为 coalesced，不进待修队列，也不留等你拍板
+        b.autopilot.record_gh(1474, {
+            "event": "triage",
+            "author": "ext_user",
+            "triage": {**TRIAGE, "reason": "现象与代码根因完全对上（并与近期待处理群反馈 FB-54 为同一问题）"},
+            "gate": "propose",
+            "decided": {"verdict": "go", "reason": "可做", "choice": "加开关"},
+        }, now=NOW + 30)
+        ap_gh = b.autopilot.get_gh(1474)["autopilot"]
+        self.assertEqual(ap_gh["stage"], "coalesced")
+        self.assertEqual(ap_gh["coalesced_to"], "FB-54")
+        self.assertEqual(b.autopilot.queue(NOW + 120)["work"], [], "已并轨条目不应重复派发开工")
+
+        # 当 FB-54 的 PR #1476 合并时，GH-1474 自动同步为 merged 并共享同一 merge_sha，随下一班 beta 双端通知
+        b.autopilot.record(54, {"event": "merged", "sha": "780ccf43"}, now=NOW + 200)
+        ap_gh_merged = b.autopilot.get_gh(1474)["autopilot"]
+        self.assertEqual(ap_gh_merged["stage"], "merged")
+        self.assertEqual(ap_gh_merged["pr"], 1476)
+        self.assertEqual(ap_gh_merged["merge_sha"], "780ccf43")
+        merged_rows = b.autopilot.queue(NOW + 210)["merged"]
+        self.assertEqual(sorted((r["source"], r["id"], r["issue"]) for r in merged_rows),
+                         [("feedback", 54, 1475), ("github", 1474, 1474)])
+
+
 
 
 if __name__ == "__main__":

@@ -1636,11 +1636,23 @@ def claude_json(prompt: str, body: str, schema_file: str, logf: str, timeout: in
 
 def review(it: dict, t: dict, tests: str, diff: str, logf: str, enrichment: str = "") -> dict:
     ap = it.get("autopilot") or {}
+    is_approved = bool(ap.get("go") or ap.get("auto_go") or ap.get("gate") == "auto_fix")
+    if ap.get("decided_go"):
+        ap_src = "decision_agent"
+    elif ap.get("go"):
+        ap_src = "owner_command"
+    elif ap.get("auto_go"):
+        ap_src = "silence_auto_go"
+    elif ap.get("gate") == "auto_fix":
+        ap_src = "auto_fix_rule"
+    else:
+        ap_src = "pending"
     approval = {
         "gate": ap.get("gate") or "",
-        "go": bool(ap.get("go")),
+        "go": is_approved,
+        "approval_source": ap_src,
         "decided_by_agent": bool(ap.get("decided_go")),
-        "approved_scope_or_note": ap.get("note") or "",
+        "approved_scope_or_note": ap.get("note") or ("按分诊推荐方案执行" if is_approved else ""),
         "decided_reason": (ap.get("decided_reason") or "") if ap.get("stage") != "pr" else "",
     }
     extra_sec = f"\n\n{enrichment}" if enrichment else ""

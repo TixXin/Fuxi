@@ -578,16 +578,39 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
             class FakeVisM:
                 @staticmethod
                 def as_auto(args, **kw):
-                    return 0, "  页 agent-alert-card.html\n  页 timer.html\n  页 todo-island.html\n"
+                    return 0, "  页 agent-alert-card.html\n  页 i18n.html?test=1\n  页 timer.html\n  页 todo-island.html\n"
 
             self.assertEqual(
-                visual_diff.pick_regression_page(FakeVisM, "/tmp", "/tmp/v.log", files=["src/features/todos/api.ts", "tests/regression/todo-island.tsx"]),
+                visual_diff.pick_regression_page(
+                    FakeVisM, "/tmp", "/tmp/v.log",
+                    files=["src/features/todos/api.ts", "tests/regression/i18n.tsx", "tests/regression/todo-island.tsx"],
+                ),
                 "todo-island.html",
+                "同时改到 i18n.tsx 与业务回归页时，应优先截取真实 UI 回归页而非纯字典校验页",
             )
             self.assertEqual(
                 visual_diff.pick_regression_page(FakeVisM, "/tmp", "/tmp/v.log", files=["src/features/todos/island/TodoIslandRow.tsx"]),
                 "todo-island.html",
             )
+
+            # auto_go 静默自动开工时 review() 注入的 approval.go 也必须为 True，避免与获批范围自相矛盾
+            captured_auto_go = []
+            orig_claude_json2 = DAEMON.claude_json
+            try:
+                DAEMON.claude_json = lambda sys_p, body, schema, logf, **kw: (
+                    captured_auto_go.append(body) or {"verdict": "approve", "summary": "ok", "problems": [], "suspicious": False}
+                )
+                DAEMON.review(
+                    {"title": "历史笔记", "detail": "只读回看", "autopilot": {"gate": "propose", "go": False, "auto_go": True, "note": "只做只读回看"}},
+                    {"decision": "propose", "product_call": True},
+                    "check ok",
+                    "diff --git a/x b/x",
+                    "/tmp/rv2.log",
+                )
+                self.assertIn('"go": true', captured_auto_go[0])
+                self.assertIn('"approval_source": "silence_auto_go"', captured_auto_go[0])
+            finally:
+                DAEMON.claude_json = orig_claude_json2
 
             # 分层极速内层门禁：百页关联回归自动抽取核心页，少量页直接全跑
             orig_as_auto = DAEMON.as_auto

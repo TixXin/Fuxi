@@ -88,11 +88,14 @@ def plan(m, q: dict, force: bool = False) -> dict:
     tag = last_tag(m)
     _, out = m.git("log", "--no-merges", "--format=%H%x1f%s", f"{tag}..origin/main")
     commits = [line.split("\x1f", 1) for line in out.splitlines() if "\x1f" in line]
-    ours = {x["sha"]: x for x in q.get("merged") or [] if x.get("sha")}
+    ours_by_sha: dict[str, list[dict]] = {}
+    for x in q.get("merged") or []:
+        if x.get("sha"):
+            ours_by_sha.setdefault(x["sha"], []).append(x)
     allow_ride_along = bool(q.get("allow_noted_others", False))
     mine, others = [], []
     for sha, subject in commits:
-        if sha in ours:
+        if sha in ours_by_sha:
             mine.append((sha, subject))
         elif subject.startswith("chore(release)") or docs_only(m, sha):
             continue
@@ -131,21 +134,23 @@ def plan(m, q: dict, force: bool = False) -> dict:
         raise Skip("本机已有 pnpm release 在跑")
     fb_items, gh_items, issue_records = [], [], []
     for sha, subject in mine:
-        rec = ours[sha]
-        src = rec.get("source") or "feedback"
-        if src == "github":
-            gh_items.append(rec["id"])
-            issue_num = int(rec.get("issue") or rec["id"])
-        else:
-            fb_items.append(rec["id"])
-            issue_num = int(rec.get("issue") or 0)
-        if issue_num > 0:
-            issue_records.append({
-                "issue": issue_num,
-                "pr": int(rec.get("pr") or 0),
-                "subject": subject,
-                "note": commit_note.get(sha, ""),
-            })
+        for rec in ours_by_sha[sha]:
+            src = rec.get("source") or "feedback"
+            if src == "github":
+                if rec["id"] not in gh_items:
+                    gh_items.append(rec["id"])
+                issue_num = int(rec.get("issue") or rec["id"])
+            else:
+                if rec["id"] not in fb_items:
+                    fb_items.append(rec["id"])
+                issue_num = int(rec.get("issue") or 0)
+            if issue_num > 0:
+                issue_records.append({
+                    "issue": issue_num,
+                    "pr": int(rec.get("pr") or 0),
+                    "subject": subject,
+                    "note": commit_note.get(sha, ""),
+                })
     return {"tag": tag, "version": next_beta(tag), "commits": mine, "notes": notes,
             "items": fb_items, "gh_items": gh_items, "issue_records": issue_records}
 

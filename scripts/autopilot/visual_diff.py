@@ -48,6 +48,9 @@ def needs_visual_diff(files: list[str]) -> bool:
     )
 
 
+META_PAGE_RE = re.compile(r"^(?:i18n|builtins-off|settings-feature-off|version-history)(?:\.html|$)")
+
+
 def pick_regression_page(m, wt: str, logf: str, files: list[str] | None = None) -> str:
     rc, out = m.as_auto(["pnpm", "test:changed", "--dry-run", "--since", "origin/main"],
                         cwd=wt, timeout=120, logf=logf)
@@ -56,12 +59,16 @@ def pick_regression_page(m, wt: str, logf: str, files: list[str] | None = None) 
     hits = [h.strip() for h in PAGE_LINE_RE.findall(out or "") if h.strip()]
     if not hits:
         return ""
+    direct_hits: list[str] = []
     for f in files or []:
         if f.startswith("tests/regression/") and not f.startswith("tests/regression/snapshots/") and f.endswith((".tsx", ".ts", ".html")):
             stem = os.path.splitext(os.path.basename(f))[0]
             for h in hits:
-                if h == f"{stem}.html" or h.startswith(f"{stem}.html?"):
-                    return h
+                if (h == f"{stem}.html" or h.startswith(f"{stem}.html?")) and h not in direct_hits:
+                    direct_hits.append(h)
+    if direct_hits:
+        ui_direct = [h for h in direct_hits if not META_PAGE_RE.match(h)]
+        return ui_direct[0] if ui_direct else direct_hits[0]
     feats: list[str] = []
     for f in files or []:
         parts = f.split("/")
@@ -70,11 +77,16 @@ def pick_regression_page(m, wt: str, logf: str, files: list[str] | None = None) 
             for cand in (tok, tok.rstrip("s")):
                 if len(cand) >= 3 and cand not in feats:
                     feats.append(cand)
+    feat_hits: list[str] = []
     for cand in feats:
         for h in hits:
-            if h.startswith(cand):
-                return h
-    return hits[0]
+            if h.startswith(cand) and h not in feat_hits:
+                feat_hits.append(h)
+    if feat_hits:
+        ui_feat = [h for h in feat_hits if not META_PAGE_RE.match(h)]
+        return ui_feat[0] if ui_feat else feat_hits[0]
+    ui_any = [h for h in hits if not META_PAGE_RE.match(h)]
+    return ui_any[0] if ui_any else hits[0]
 
 
 def _capture_page_png(m, wt: str, page: str, out_png: str, logf: str) -> bool:

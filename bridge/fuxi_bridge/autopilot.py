@@ -62,6 +62,21 @@ MEDIA_WAIT_SEC = 360       # 群反馈附件还在等高清原图 / 视频时最
 MAX_GH_WAKEUPS = 2         # 单个 GitHub Issue 因新评论自动唤醒重跑的上限，防对话死循环
 CROSS_DUP_DAYS = 14        # 跨渠道 FB-N ↔ GH-N 同故障自动绑定回看天数
 CROSS_DUP_SCORE = 0.62     # 跨渠道标题 / 描述分词 Dice 重合度阈值
+CROSS_DUP_CUE_RE = re.compile(r"(?:同一(?:个)?问题|同故障|同源|重复|duplicate)", re.I)
+
+
+def _extract_cross_dup_target(is_gh: bool, t: dict) -> int:
+    dup_raw = str(t.get("duplicate_of") or "")
+    pat = r"\bFB-(\d+)\b" if is_gh else r"(?:\bGH-(\d+)\b|#(\d+)\b)"
+    m = re.search(pat, dup_raw, re.I)
+    if m:
+        return int(next(g for g in m.groups() if g))
+    blob = f"{t.get('reason') or ''}\n{t.get('summary') or ''}"
+    if CROSS_DUP_CUE_RE.search(blob):
+        m2 = re.search(pat, blob, re.I)
+        if m2:
+            return int(next(g for g in m2.groups() if g))
+    return 0
 STALE_RUN_SEC = 3 * 3600   # 开工 3 小时没回写，当作 Mac 那边断了，可以重新领
 TEXT_LIMIT = 600
 
@@ -479,7 +494,7 @@ class Autopilot:
                 or ap.get("rebase_due")
                 or (rebasing and now - rebasing > STALE_RUN_SEC)
             )
-        if ap.get("stage") in ("stuck", "merged", "closed", "released"):
+        if ap.get("stage") in ("stuck", "merged", "closed", "released", "coalesced"):
             return False
         if float(ap.get("retry_after") or 0) > now:
             return False
@@ -1106,12 +1121,41 @@ class Autopilot:
                 gate = str(body.get("gate") or t.get("decision") or "propose")
                 gate = gate if gate in DECISIONS else "propose"
                 why = [_clip(x, 120) for x in (body.get("gate_why") or [])[:6]]
-                if is_gh and t.get("duplicate_of"):
-                    m_dup_fb = re.search(r"\bFB-(\d+)\b", str(t.get("duplicate_of")), re.I)
-                    if m_dup_fb:
-                        fb_hit = self.b.feedback.get(int(m_dup_fb.group(1)))
-                        if fb_hit and not fb_hit.get("issue"):
+                peer_extra: dict = {}
+                dup_target = _extract_cross_dup_target(is_gh, t)
+                if is_gh and dup_target:
+                    fb_hit = self.b.feedback.get(dup_target)
+                    if fb_hit and fb_hit.get("status") != "ignored":
+                        ap_fb = self.ap(fb_hit)
+                        self._set(fb_hit, peer_gh=iid)
+                        peer_extra["peer_fb"] = dup_target
+                        fb_stage = ap_fb.get("stage")
+                        if not fb_hit.get("issue") and fb_stage not in ("running", "pr", "merged", "released"):
                             self.b.feedback.set_fields(fb_hit, issue=iid)
+                        elif fb_stage == "merged":
+                            peer_extra.update(
+                                stage="merged", go=False, pr=ap_fb.get("pr"), pr_url=ap_fb.get("pr_url", ""),
+                                merged_at=ap_fb.get("merged_at") or now, merge_sha=ap_fb.get("merge_sha", ""),
+                                coalesced_to=fb.fb_code(dup_target),
+                            )
+                        elif fb_stage in ("running", "pr") or ap_fb.get("go"):
+                            peer_extra.update(stage="coalesced", go=False, coalesced_to=fb.fb_code(dup_target))
+                elif not is_gh and dup_target:
+                    gh_hit = self.get_gh(dup_target)
+                    if gh_hit:
+                        ap_gh = self.ap(gh_hit)
+                        self._set(gh_hit, peer_fb=iid)
+                        peer_extra["peer_gh"] = dup_target
+                        gh_stage = ap_gh.get("stage")
+                        if gh_stage == "merged":
+                            peer_extra.update(
+                                stage="merged", go=False, pr=ap_gh.get("pr"), pr_url=ap_gh.get("pr_url", ""),
+                                merged_at=ap_gh.get("merged_at") or now, merge_sha=ap_gh.get("merge_sha", ""),
+                                coalesced_to=gh_code(dup_target),
+                            )
+                            self.b.feedback.done(iid, pr=ap_gh.get("pr"), note=f"并轨至 GH-{dup_target} PR #{ap_gh.get('pr')}")
+                        elif gh_stage in ("running", "pr") or ap_gh.get("go"):
+                            peer_extra.update(stage="coalesced", go=False, coalesced_to=gh_code(dup_target))
                 author_capped = False
                 if is_gh:
                     author = str(base_extra.get("author") or "").strip()
@@ -1133,12 +1177,14 @@ class Autopilot:
                                triaged_at=now, stage="triaged", model=_clip(body.get("model"), 60))
                 d = body.get("decided") or {}
                 verdict = d.get("verdict") if d.get("verdict") in ("go", "skip", "hold") else ""
-                if verdict and not ap.get("rejected") and not ap.get("go"):
+                if peer_extra.get("coalesced_to"):
+                    ap = self._set(it, **peer_extra)
+                elif verdict and not ap.get("rejected") and not ap.get("go"):
                     if author_capped and verdict == "go":
-                        extra = {"decided": "hold",
+                        extra = {"decided": "hold", **peer_extra,
                                  "decided_reason": f"同一账号 @{base_extra.get('author')} 今日已达自动修复上限，需你手动回 /做 {ref} 确认"}
                     else:
-                        extra = {"decided": verdict, "decided_reason": _clip(d.get("reason"), 300),
+                        extra = {"decided": verdict, **peer_extra, "decided_reason": _clip(d.get("reason"), 300),
                                  "decided_choice": _clip(d.get("choice"), 300)}
                         if verdict == "go":
                             extra.update(go=True, stage="approved", decided_go=True,
@@ -1146,6 +1192,8 @@ class Autopilot:
                         elif verdict == "skip":
                             extra.update(rejected=True)
                     ap = self._set(it, **extra)
+                elif peer_extra:
+                    ap = self._set(it, **peer_extra)
                 self._notify(it, self.card(it, ap), now)
             elif ev == "gh_replied":
                 prev_cmts = int(self.ap(it).get("triaged_comments") or it.get("comments") or 0)
@@ -1244,9 +1292,24 @@ class Autopilot:
                     if not is_gh:
                         self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
             elif ev == "merged":
-                ap = self._set(it, **base_extra, stage="merged", merged_at=now, merge_sha=_clip(body.get("sha"), 64))
+                m_sha = _clip(body.get("sha"), 64)
+                ap = self._set(it, **base_extra, stage="merged", merged_at=now, merge_sha=m_sha)
                 if not is_gh:
                     self.b.feedback.done(iid, pr=ap.get("pr"), note=f"自动驾驶 PR #{ap.get('pr')} 已合并")
+                    peer_gh = int(ap.get("peer_gh") or 0)
+                    if peer_gh > 0:
+                        gh_peer = self.get_gh(peer_gh)
+                        if gh_peer and self.ap(gh_peer).get("stage") not in ("released", "closed"):
+                            self._set(gh_peer, stage="merged", go=False, pr=ap.get("pr"), pr_url=ap.get("pr_url", ""),
+                                      merged_at=now, merge_sha=m_sha, coalesced_to=code)
+                else:
+                    peer_fb = int(ap.get("peer_fb") or 0)
+                    if peer_fb > 0:
+                        fb_peer = self.b.feedback.get(peer_fb)
+                        if fb_peer and self.ap(fb_peer).get("stage") not in ("released", "closed"):
+                            self._set(fb_peer, stage="merged", go=False, pr=ap.get("pr"), pr_url=ap.get("pr_url", ""),
+                                      merged_at=now, merge_sha=m_sha, coalesced_to=code)
+                            self.b.feedback.done(peer_fb, pr=ap.get("pr"), note=f"并轨 {code} PR #{ap.get('pr')} 已合并")
                 nxt = "，会随下一班 beta 发出" if self.mode() == "beta" else "，等你发版"
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已合并{nxt}：{it.get('title', '')}", now)
             elif ev == "closed":
@@ -1622,7 +1685,9 @@ class Autopilot:
         if d:
             lines.append(f"🧠 决策 agent：{VERDICTS.get(d, d)}。{ap.get('decided_reason') or ''}"
                          + (f"\n选的方案：{ap['decided_choice']}" if d == "go" and ap.get("decided_choice") else ""))
-        if d == "go":
+        if ap.get("coalesced_to"):
+            lines.append(f"🔗 已自动并轨至同源任务 {ap['coalesced_to']} 统一修复与发版回帖，无需重复开工")
+        elif d == "go":
             lines.append(f"已排队开工，出了 PR 告诉你；不想做回 /别做 {ref}")
         elif d == "skip":
             lines.append(f"不做了；要做回 /做 {ref}")

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import math
@@ -158,7 +159,13 @@ class Fuyu:
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
-                return r.status, dict(r.headers), r.read(8 << 20)
+                raw = r.read(8 << 20)
+                clen = r.headers.get("Content-Length")
+                if clen and clen.isdigit() and len(raw) < int(clen):
+                    raise http.client.IncompleteRead(raw, int(clen) - len(raw))
+                if "gzip" in (r.headers.get("Content-Encoding") or "").lower():
+                    raw = gzip.decompress(raw)
+                return r.status, dict(r.headers), raw
         except urllib.error.HTTPError as e:
             if e.code == 304:
                 return 304, dict(e.headers), b""
@@ -169,17 +176,18 @@ class Fuyu:
 
     def _get_json(self, url: str, etag: str = ""):
         # 跨境链路偶尔读到一半断开：有时抛异常，有时悄悄返回半截（解码或 JSON 解析才失败），都重试
-        for attempt in range(4):
+        for attempt in range(5):
             try:
                 status, headers, body = self.http(url, etag)
                 if status == 304:
                     return 304, headers, None
                 return status, headers, json.loads((body or b"null").decode("utf-8"))
             except (OSError, http.client.HTTPException, ValueError) as e:
-                if attempt == 3:
+                if attempt == 4:
                     raise RuntimeError(f"网络中断（{type(e).__name__}）") from None
-                log.info("浮屿仓库：%s 读取不完整，%d 秒后重试", url.split("?")[0].rsplit("/", 1)[-1], 3 * (attempt + 1))
-                time.sleep(3 * (attempt + 1))
+                wait_s = 2 * (attempt + 1)
+                log.info("浮屿仓库：%s 读取不完整，%d 秒后重试", url.split("?")[0].rsplit("/", 1)[-1], wait_s)
+                time.sleep(wait_s)
 
     # ---- 同步 ----
     def sync(self, repo: str | None = None) -> str:

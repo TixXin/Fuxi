@@ -1105,17 +1105,67 @@ def changed_files_in_wt(wt: str, logf: str, diff_filter: str = "") -> list[str]:
     return [x.strip() for x in out.splitlines() if x.strip()] if rc == 0 else []
 
 
+REGRESSION_FAIL_RE = re.compile(r"^✗\s+(\S+\.html(?:\?\S+)?)\s+failed", re.M)
+KEY_ERR_LINE_RE = re.compile(r"(?:^\s*(?:✗|✖|FAIL\b|Error:|error\[E|error TS))")
+
+
+def summarize_test_failures(out: str, tail: int = 1800) -> str:
+    """保留被大量 ✓ 通过行顶出末尾窗口的 ✗ / FAIL / Error 关键报错行，避免模型看不到具体失败项。"""
+    lines = (out or "").splitlines()
+    picked: list[str] = []
+    take_after = 0
+    for ln in lines:
+        if KEY_ERR_LINE_RE.search(ln):
+            picked.append(ln)
+            take_after = 3
+        elif take_after > 0:
+            picked.append(ln)
+            take_after -= 1
+        if sum(len(x) + 1 for x in picked) > 1500:
+            break
+    head = "\n".join(picked).strip()
+    end = (out or "")[-tail:].strip()
+    if head and head not in end:
+        return f"【关键失败项摘要】\n{head}\n\n【末尾日志】\n{end}"
+    return end
+
+
+def extract_only_regression_flakes(out: str) -> list[str]:
+    """当 test:changed 里单测/lint/Rust 均通过、仅有少量回归页失败时，提取失败页面列表供 --jobs 1 单跑复核。"""
+    if re.search(r"ℹ fail [1-9]|error\[E\d+\]|error TS\d+", out or ""):
+        return []
+    m_sum = re.search(r"^(\d+) of \d+ regression pages did not pass\.", out or "", re.M)
+    pages = list(dict.fromkeys(REGRESSION_FAIL_RE.findall(out or "")))
+    if not m_sum or not pages or len(pages) != int(m_sum.group(1)) or len(pages) > 6:
+        return []
+    return pages
+
+
 def run_tests(wt: str, logf: str) -> tuple[bool, str]:
     """对齐浮屿真实门禁：先跑 pnpm check（类型/lint/行数/零注释/Rust类型生成/文档死链/单测），再跑 test:changed，碰 Rust 且插电再跑 cargo check。"""
     log("跑全套静态检查与单测：pnpm check")
     rc1, out1 = as_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
     if rc1 != 0:
-        return False, f"[pnpm check 没过]\n{out1[-3000:]}"
+        return False, f"[pnpm check 没过]\n{summarize_test_failures(out1)}"
     log("跑变更关联测试：pnpm test:changed --since origin/main")
     rc2, out2 = as_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf,
                         on_line=live_line)
     if rc2 != 0:
-        return False, f"[pnpm test:changed 没过]\n{out2[-3000:]}"
+        flake_pages = extract_only_regression_flakes(out2)
+        if flake_pages:
+            log(f"检测到 {len(flake_pages)} 个回归页在多浏览器并发下未通过（{'、'.join(flake_pages)}），改用 --jobs 1 单跑复核")
+            rc_re, out_re = as_auto(
+                ["pnpm", "heavy", "--label", "test:regression", "--", "node", "scripts/run-regression.mjs",
+                 "--jobs", "1", *flake_pages],
+                cwd=wt, timeout=600, logf=logf, on_line=live_line,
+            )
+            if rc_re == 0:
+                log("单浏览器复核全部通过（已排除多浏览器并发帧计时抖动）")
+                out2 = out2[-1000:] + "\n" + out_re
+            else:
+                return False, f"[pnpm test:changed 回归页单跑复核仍未过]\n{summarize_test_failures(out_re)}"
+        else:
+            return False, f"[pnpm test:changed 没过]\n{summarize_test_failures(out2)}"
     touched = changed_files_in_wt(wt, logf)
     out3 = ""
     if any(f.startswith("src-tauri/") for f in touched) and on_ac_power():

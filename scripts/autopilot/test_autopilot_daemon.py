@@ -524,6 +524,18 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
             self.assertIn("issue", gh_runs[0])
             self.assertEqual(gh_events[0][1], "gh_replied")
             self.assertEqual(gh_events[0][2]["kind"], "ack")
+
+            # 多浏览器并发回归页抖动提取与关键报错摘要保留
+            noisy = (
+                "✗ agent-alerts.html  failed, 22 checks, 18.4s\n"
+                "    FAIL Error: 过了设定时间还在等\n"
+                + ("✓ todo-island.html  passed, 87 checks, 1.1s\n" * 80)
+                + "Snapshots: 243 unchanged.\n1 of 125 regression pages did not pass.\n"
+            )
+            self.assertEqual(DAEMON.extract_only_regression_flakes(noisy), ["agent-alerts.html"])
+            summary = DAEMON.summarize_test_failures(noisy, tail=300)
+            self.assertIn("✗ agent-alerts.html", summary)
+            self.assertIn("过了设定时间还在等", summary)
         finally:
             DAEMON.agy_json = orig_agy_json
             DAEMON.auto_commits = orig_auto_commits

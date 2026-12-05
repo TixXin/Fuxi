@@ -2273,7 +2273,7 @@ if __name__ == "__main__":
         q = api("GET", "/autopilot")
         REPO = q.get("repo") or REPO
         if "--now" in sys.argv:
-            beta(q)
+            beta(q, force="--force" in sys.argv)
         else:
             beta(q, dry=True, force="--force" in sys.argv)
     elif cmd == "nightly":

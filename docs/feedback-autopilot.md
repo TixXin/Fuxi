@@ -3,6 +3,7 @@
 > 2026-12-04 起草；同日主人拍板：beta 完全自动（D 阶段）、agy Gemini 写 + Claude 审、单独 macOS 用户隔离、先上线 A+B。目标：群里新出一条反馈（FB-N）后，Mac 本机用 `agy` 自动审查、分析，由 agent 判断要不要处理；
 > 要处理就自动修、自动提 PR，攒够了自动发浮屿 beta。是 [feedback-loop.md](feedback-loop.md)（F1–F3）的下一步：
 > 把现在要主人手动下的 `/修 N` 换成「agent 先判断，规则兜底」。
+> **后续演进规格与实施排期**：见 [autopilot-prd.md](autopilot-prd.md)（v2.0–v4.0 PRD）与 [autopilot-plan.md](autopilot-plan.md)（分阶段实施计划）。
 
 ## 一、和现有链路的关系
 

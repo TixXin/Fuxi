@@ -591,6 +591,121 @@ class GitHubIssueTest(unittest.TestCase):
         self.assertEqual(b.autopilot.queue(NOW + 10)["watch"][0]["reviewed_sha"], "aaa111")
         b.autopilot.record(51, {"event": "ci_fix_pushed", "reviewed_sha": "bbb222"}, now=NOW + 20)
         self.assertEqual(b.autopilot.queue(NOW + 30)["watch"][0]["reviewed_sha"], "bbb222")
+        b.autopilot.record(51, {"event": "sha_refreshed", "reviewed_sha": "ccc333"}, now=NOW + 40)
+        self.assertEqual(b.autopilot.queue(NOW + 50)["watch"][0]["reviewed_sha"], "ccc333")
+
+    def test_media_pending_holds_triage_up_to_six_minutes_then_releases(self):
+        it = item(51, first_seen=NOW - 120, last_seen=NOW - 120, images=["shot1.jpg"])
+        b = FakeBridge([it])
+        b.feedback.pend_media("shot1.jpg", "m1", "g@chatroom", "raw1", "image", now=NOW - 120)
+        self.assertEqual(b.autopilot.queue(NOW)["triage"], [], "原图未就绪且不足 6 分钟时暂缓分诊")
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 300)["triage"]], [51], "超 6 分钟放行防饿死")
+        # 原图提前升级完成后立即放行
+        b2 = FakeBridge([item(52, first_seen=NOW - 60, last_seen=NOW - 60, images=["shot2.jpg"])])
+        b2.feedback.pend_media("shot2.jpg", "m2", "g@chatroom", "raw2", "image", now=NOW - 60)
+        self.assertEqual(b2.autopilot.queue(NOW)["triage"], [])
+        b2.feedback.media_upgraded("shot2.jpg", "shot2.jpg")
+        self.assertEqual([r["id"] for r in b2.autopilot.queue(NOW)["triage"]], [52])
+
+    def test_cross_channel_dedup_binds_matching_fb_instead_of_opening_second_pipeline(self):
+        fb_it = item(60, category="bug", title="深色模式下设置页分割线看不清", detail="macOS 深色模式设置页分割线太淡")
+        b = FakeBridge([fb_it], gh_issues=[gh_issue(1288, title="深色模式下设置页分割线看不清")])
+        q = b.autopilot.queue(NOW)
+        # 只保留 FB-60 一条进分诊，且已自动关联到 #1288
+        self.assertEqual([(r["source"], r["id"]) for r in q["triage"]], [("feedback", 60)])
+        self.assertEqual(b.feedback.get(60)["issue"], 1288)
+        self.assertEqual(b.feedback.get(60)["status"], "new")
+
+    def test_gh_needs_info_wakes_up_on_new_comments_and_respects_wakeup_cap(self):
+        gh = gh_issue(1301, comments=0)
+        b = FakeBridge([], gh_issues=[gh])
+        b.autopilot.record_gh(1301, {"event": "triage", "triage": {**TRIAGE, "decision": "needs_info"},
+                                     "gate": "needs_info", "comments": 0}, now=NOW)
+        b.autopilot.record_gh(1301, {"event": "gh_replied", "kind": "needs_info", "comments": 1}, now=NOW + 5)
+        b.fuyu.issues[1301]["comments"] = 1
+        self.assertEqual(b.autopilot.queue(NOW + 10)["triage"], [], "机器人自己的追问评论不触发唤醒")
+
+        # 提单人补充第 2 条评论 -> 自动唤醒第 1 次
+        b.fuyu.issues[1301]["comments"] = 2
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 20)["triage"]], [1301])
+        b.autopilot.record_gh(1301, {"event": "triage", "triage": {**TRIAGE, "decision": "needs_info"},
+                                     "gate": "needs_info", "comments": 2}, now=NOW + 30)
+        self.assertEqual(b.autopilot.get_gh(1301)["autopilot"]["wakeup_count"], 1)
+
+        # 再次补充评论 -> 自动唤醒第 2 次
+        b.fuyu.issues[1301]["comments"] = 4
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 40)["triage"]], [1301])
+        b.autopilot.record_gh(1301, {"event": "triage", "triage": {**TRIAGE, "decision": "needs_info"},
+                                     "gate": "needs_info", "comments": 4}, now=NOW + 50)
+        self.assertEqual(b.autopilot.get_gh(1301)["autopilot"]["wakeup_count"], 2)
+
+        # 超过 MAX_GH_WAKEUPS (2) 后不再无限唤醒
+        b.fuyu.issues[1301]["comments"] = 6
+        self.assertEqual(b.autopilot.queue(NOW + 60)["triage"], [])
+
+    def test_gh_fixed_in_beta_followup_close_and_reopen_flows(self):
+        gh = gh_issue(1305, labels=["bug", "fixed-in-beta"], comments=2)
+        b = FakeBridge([], gh_issues=[gh])
+        b.autopilot.record_gh(1305, {"event": "released", "tag": "v0.3.16-beta.3", "comments": 2}, now=NOW)
+        self.assertEqual(b.autopilot.queue(NOW + 10)["gh_followup"], [])
+
+        # 用户发表新评论 -> 进入 gh_followup
+        b.fuyu.issues[1305]["comments"] = 3
+        q = b.autopilot.queue(NOW + 20)
+        self.assertEqual([r["id"] for r in q["gh_followup"]], [1305])
+
+        # 情况 A：反馈未修好 -> reopened 重新进入分诊队列
+        b.autopilot.record_gh(1305, {"event": "reopened", "comments": 3, "reason": "深色模式还是看不清"}, now=NOW + 30)
+        b.fuyu.issues[1305]["labels"] = ["bug"]
+        q2 = b.autopilot.queue(NOW + 40)
+        self.assertEqual([r["id"] for r in q2["triage"]], [1305])
+        self.assertIn("重新排入调查", b.sent[-1])
+
+        # 情况 B：确认修好 -> gh_closed_resolved
+        gh2 = gh_issue(1306, labels=["bug", "fixed-in-beta"], comments=3)
+        b2 = FakeBridge([], gh_issues=[gh2])
+        b2.autopilot.record_gh(1306, {"event": "released", "tag": "v0.3.16-beta.3", "comments": 2}, now=NOW)
+        self.assertEqual([r["id"] for r in b2.autopilot.queue(NOW + 10)["gh_followup"]], [1306])
+        b2.autopilot.record_gh(1306, {"event": "gh_closed_resolved", "comments": 4}, now=NOW + 20)
+        self.assertEqual(b2.autopilot.get_gh(1306)["autopilot"]["stage"], "closed")
+        self.assertIn("自动关闭 Issue", b2.sent[-1])
+
+    def test_gh_external_author_daily_cap_downgrades_second_issue_until_owner_approves(self):
+        b = FakeBridge([], gh_issues=[
+            gh_issue(1310, user="spammer", title="第一个问题"),
+            gh_issue(1311, user="spammer", title="完全无关的第二个窗口闪烁问题"),
+        ])
+        b.cfg.set("autopilot_mode", "pr")
+        b.autopilot.record_gh(1310, {"event": "triage", "author": "spammer",
+                                     "triage": {**TRIAGE, "decision": "auto_fix", "product_call": False},
+                                     "gate": "auto_fix"}, now=NOW)
+        # 同一作者同日第 2 单即使模型判 auto_fix + 决策判 go，也会被单作者配额拦下等人工 /做
+        b.autopilot.record_gh(1311, {"event": "triage", "author": "spammer",
+                                     "triage": {**TRIAGE, "decision": "auto_fix", "product_call": False},
+                                     "gate": "auto_fix",
+                                     "decided": {"verdict": "go", "reason": "小改动", "choice": ""}}, now=NOW + 10)
+        ap2 = b.autopilot.get_gh(1311)["autopilot"]
+        self.assertEqual(ap2["gate"], "propose")
+        self.assertTrue(ap2["author_capped"])
+        self.assertEqual(ap2["decided"], "hold")
+        # 即使过 5 分钟也不走静默自动开工
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 300)["work"]], [1310])
+        # 主人显式 /做 #1311 放行
+        b.autopilot.approve("#1311", go=True)
+        self.assertEqual(sorted(r["id"] for r in b.autopilot.queue(NOW + 310)["work"]), [1310, 1311])
+
+    def test_hold_merge_queues_remote_disable_when_auto_merge_already_enabled(self):
+        b = FakeBridge([item(51)])
+        b.autopilot.record(51, {"event": "pr", "pr": 1499, "auto_merge": True, "reviewed_sha": "sha999"}, now=NOW)
+        msg = b.autopilot.hold_merge("51")
+        self.assertIn("下一轮自动关掉 GitHub 自动合并", msg)
+        w = b.autopilot.queue(NOW + 10)["watch"][0]
+        self.assertTrue(w["disable_auto_merge"])
+        b.autopilot.record(51, {"event": "auto_merge_off"}, now=NOW + 20)
+        w2 = b.autopilot.queue(NOW + 30)["watch"][0]
+        self.assertFalse(w2["auto_merge"])
+        self.assertNotIn("disable_auto_merge", w2)
+        self.assertIn("已按你的 /别合 指令关掉", b.sent[-1])
 
 
 if __name__ == "__main__":

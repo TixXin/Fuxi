@@ -105,6 +105,8 @@ ITEMS: list[Item] = [
          "自动驾驶的 PR 要你回「合并」时，通知送到后多少秒没回复就开 GitHub 自动合并（CI 全过才合，不绕过检查）；"
          "回 /别合 编号 可拦下；0 = 关闭，一直等你回", min=0, max=86400),
     Item("autopilot_daily_cap", "自动修复上限", "int", 3, "自动驾驶每天最多开工修几条（含你 /做 批准的）", min=0, max=20),
+    Item("autopilot_gh_author_daily_cap", "单账号日自动修复上限", "int", 1,
+         "同一个外部 GitHub 账号每天最多自动开工修几条（超出的改为先问你，防刷单耗尽额度）；0 = 不单独限制", min=0, max=20),
     Item("autopilot_github_issues", "自动处理仓库issue", "bool", True,
          "把浮屿 GitHub 仓库里别人直接提的新 issue（排除仓库主人自己提的、微信群开的、带 wontfix/invalid/autopilot-skip 标签的）也纳入自动驾驶队列"),
     Item("autopilot_beta_notify", "测试版回群通知", "bool", True,

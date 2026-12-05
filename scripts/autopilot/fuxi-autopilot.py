@@ -237,8 +237,8 @@ def as_auto(args: list[str], cwd: str | None = None, **kw) -> tuple[int, str]:
     return run(head + args, cwd="/", **kw)
 
 
-def git(*args: str, cwd: str = PUSH_CLONE, logf: str | None = None, timeout: float = 300) -> tuple[int, str]:
-    return run(["git", *args], cwd=cwd, logf=logf, timeout=timeout)
+def git(*args: str, cwd: str | None = None, logf: str | None = None, timeout: float = 300) -> tuple[int, str]:
+    return run(["git", *args], cwd=cwd or PUSH_CLONE, logf=logf, timeout=timeout)
 
 
 def ensure_keychain(logf: str | None = None) -> None:
@@ -278,6 +278,36 @@ GH_IMG_RE = re.compile(
     re.I,
 )
 UNSAFE_GH_REPLY = re.compile(r"<\s*script|javascript:", re.I)
+HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+LONG_BLOB_RE = re.compile(r"(?<![/A-Za-z0-9])[A-Za-z0-9+/=_-]{240,}")
+NOTE_ZH_RE = re.compile(r"^Release note:\s*(.+)$", re.M)
+NOTE_EN_RE = re.compile(r"^Release note \(en\):\s*(.+)$", re.M)
+UNSAFE_NOTE_RE = re.compile(r"https?://|www\.|\]\(|!\[|<\s*[a-zA-Z/!]|javascript:", re.I)
+AI_TRAILER_RE = re.compile(
+    r"(?im)^(?:co-authored-by:\s*(?:claude|gemini|antigravity|openai|cursor|github copilot).*|"
+    r"🤖\s*generated with \[claude code\].*)\n?"
+)
+GH_RESOLVED_RE = re.compile(
+    r"(?:已(?:经)?(?:解决|修复|修好|正常|恢复|好使)|确认(?:已)?(?:修复|解决|好)|"
+    r"\b(?:works?\s+now|fixed\s+in|issue\s+is\s+resolved|solved)\b)",
+    re.I,
+)
+GH_BROKEN_RE = re.compile(
+    r"(?:还(?:是|没|没有)(?:有)?(?:修|好|解决|这样|那样|不行|没用|一样|老样子|会|出现|有问题)|"
+    r"(?:又|再次)(?:出现|这样|复现|坏了|不行)|依(?:旧|然)|仍(?:然|旧)|没(?:有)?(?:修好|修复|解决)|"
+    r"\b(?:still\s+(?:broken|happens|persists|failing|not\s+working)|not\s+fixed)\b)",
+    re.I,
+)
+
+
+def sanitize_untrusted_text(text: str, limit: int = 8000) -> str:
+    """剥离不可见 HTML 注释、零宽/双向控制字符与超长编码块，防隐藏提示词注入。"""
+    s = HTML_COMMENT_RE.sub("", text or "")
+    s = INVISIBLE_CHARS_RE.sub("", s)
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", s)
+    s = LONG_BLOB_RE.sub("[已省略长编码片段]", s)
+    return s.strip()[:limit]
 
 
 def _download_gh_images(texts: list[str], media_dir: str, logf: str) -> None:
@@ -323,37 +353,69 @@ def prepare_inbox(it: dict, repo: str, logf: str) -> str:
     ap = it.get("autopilot") or {}
     if src == "github":
         live = fetch_gh_issue_full(repo, n, logf)
+        raw_comments = (live.get("comments") or [])[-30:]
         comments = [
             {
                 "author": (c.get("author") or {}).get("login") or "",
                 "created_at": c.get("createdAt") or "",
-                "body": (c.get("body") or "")[:3000],
+                "body": sanitize_untrusted_text(c.get("body") or "", 3000),
             }
-            for c in (live.get("comments") or [])[-30:]
+            for c in raw_comments
         ]
-        body_text = (live.get("body") if live else it.get("detail")) or ""
+        raw_body = HTML_COMMENT_RE.sub("", (live.get("body") if live else it.get("detail")) or "")
         fbj = {
             "source": "github",
             "code": f"GH-{n}",
             "issue": n,
-            "title": (live.get("title") if live else it.get("title")) or "",
+            "title": sanitize_untrusted_text((live.get("title") if live else it.get("title")) or "", 300),
             "state": (live.get("state") if live else "OPEN") or "OPEN",
             "author": ((live.get("author") or {}).get("login") if live else it.get("author")) or "",
             "labels": [lb.get("name") for lb in (live.get("labels") or []) if isinstance(lb, dict)] if live else list(it.get("labels") or []),
             "url": (live.get("url") if live else it.get("html_url")) or "",
-            "body": body_text[:8000],
+            "body": sanitize_untrusted_text(raw_body, 8000),
             "comments": comments,
+            "total_comments": len(live.get("comments") or []) if live else int(it.get("comments") or 0),
             "owner_note": ap.get("note") or "",
         }
         with open(os.path.join(d, "feedback.json"), "w", encoding="utf-8") as f:
             json.dump(fbj, f, ensure_ascii=False, indent=1)
-        _download_gh_images([body_text] + [c["body"] for c in comments], os.path.join(d, "media"), logf)
+        _download_gh_images(
+            [raw_body] + [HTML_COMMENT_RE.sub("", c.get("body") or "") for c in raw_comments],
+            os.path.join(d, "media"),
+            logf,
+        )
     else:
         fbj = {k: it.get(k) for k in ("code", "category_zh", "title", "detail", "platform", "count", "status", "issue",
                                        "fixed_in", "progress")}
+        fbj["title"] = sanitize_untrusted_text(str(fbj.get("title") or ""), 300)
+        fbj["detail"] = sanitize_untrusted_text(str(fbj.get("detail") or ""), 2000)
         fbj["source"] = "feedback"
-        fbj["quotes"] = [strip_names(q) for q in it.get("quotes") or []]
+        fbj["quotes"] = [sanitize_untrusted_text(strip_names(q), 600) for q in it.get("quotes") or []]
         fbj["owner_note"] = ap.get("note") or ""
+        linked_issue = int(it.get("issue") or 0)
+        if linked_issue > 0:
+            live = fetch_gh_issue_full(repo, linked_issue, logf)
+            if live:
+                raw_comments = (live.get("comments") or [])[-20:]
+                raw_body = HTML_COMMENT_RE.sub("", live.get("body") or "")
+                fbj["linked_github_issue"] = {
+                    "issue": linked_issue,
+                    "title": sanitize_untrusted_text(live.get("title") or "", 300),
+                    "body": sanitize_untrusted_text(raw_body, 5000),
+                    "comments": [
+                        {
+                            "author": (c.get("author") or {}).get("login") or "",
+                            "created_at": c.get("createdAt") or "",
+                            "body": sanitize_untrusted_text(c.get("body") or "", 2000),
+                        }
+                        for c in raw_comments
+                    ],
+                }
+                _download_gh_images(
+                    [raw_body] + [HTML_COMMENT_RE.sub("", c.get("body") or "") for c in raw_comments],
+                    os.path.join(d, "media"),
+                    logf,
+                )
         with open(os.path.join(d, "feedback.json"), "w", encoding="utf-8") as f:
             json.dump(fbj, f, ensure_ascii=False, indent=1)
         for m in it.get("media") or []:
@@ -616,9 +678,12 @@ def triage(it: dict, q: dict, st: dict) -> dict | None:
                      slug, _triage, it, q, st)
 
 
-def maybe_reply_github_issue(it: dict, t: dict, g: str, logf: str) -> None:
-    """GitHub Issue 分诊为 needs_info / reply / duplicate 时，自动在对应 Issue 下回复并打标签。"""
-    if DRY or item_source(it) != "github" or (it.get("autopilot") or {}).get("gh_replied"):
+def maybe_reply_github_issue(it: dict, t: dict, g: str, logf: str, existing_comments: list[dict] | None = None) -> None:
+    """GitHub Issue 分诊为 needs_info / reply / duplicate 时，自动在对应 Issue 下回复并打标签（幂等防重复）。"""
+    if DRY or item_source(it) != "github":
+        return
+    ap = it.get("autopilot") or {}
+    if ap.get("gh_replied") and not ap.get("triaged_at"):
         return
     num = int(it["id"])
     text = ""
@@ -648,15 +713,28 @@ def maybe_reply_github_issue(it: dict, t: dict, g: str, logf: str) -> None:
         if not m.group(1).lower().startswith(f"github.com/{REPO.lower()}"):
             log(f"GH-{num} 自动评论草稿含外部链接，跳过自动评论")
             return
+    cmts = existing_comments or []
+    if any((c.get("body") or "").strip() == text.strip() for c in cmts):
+        return
     rc, out = run(["gh", "issue", "comment", str(num), "-R", REPO, "--body", text], timeout=60, logf=logf)
     if rc == 0:
         if label:
             run(["gh", "label", "create", label, "-R", REPO, "--color", "fbca04"], timeout=30)
             run(["gh", "issue", "edit", str(num), "-R", REPO, "--add-label", label], timeout=60, logf=logf)
-        post_event(num, "gh_replied", source="github", kind=kind)
+        post_event(num, "gh_replied", source="github", kind=kind, comments=len(cmts) + 1)
         log(f"GH-{num} 已在 GitHub Issue 自动回复（{kind}）")
     else:
         log(f"GH-{num} 自动评论失败：{out.strip()[-150:]}")
+
+
+def _is_bot_or_auto_comment(c: dict) -> bool:
+    login = str((c.get("author") or {}).get("login") or "")
+    body = c.get("body") or ""
+    if login.endswith("[bot]"):
+        return True
+    if "感谢反馈！为了更准确复现和定位" in body or "已在测试版 **" in body or "<!-- released:" in body:
+        return True
+    return False
 
 
 def _triage(it: dict, q: dict, st: dict) -> dict | None:
@@ -664,11 +742,31 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
     src = item_source(it)
     code = item_code(it)
     slug = item_slug(it)
+    ap = it.get("autopilot") or {}
     logf = os.path.join(LOGS, f"{slug}-triage-{time.strftime('%m%d%H%M')}.log")
+    live_comments: list[dict] = []
+    if src == "github" and ap.get("triaged_at") and ap.get("gate") == "needs_info":
+        live = fetch_gh_issue_full(q["repo"], n, logf)
+        live_comments = live.get("comments") or []
+        prev_cnt = int(ap.get("triaged_comments") or 0)
+        new_slice = live_comments[prev_cnt:] if prev_cnt < len(live_comments) else []
+        meaningful = [c for c in new_slice if not _is_bot_or_auto_comment(c)]
+        if not meaningful:
+            post_event(n, "gh_comments_synced", source="github", comments=len(live_comments))
+            log(f"{code} 新增评论均为自动回复，同步评论水位（{len(live_comments)}），不重复分诊")
+            return None
+        log(f"{code} 收到 {len(meaningful)} 条补充评论，移除 needs-info 并唤醒复诊")
+        if not DRY:
+            run(["gh", "issue", "edit", str(n), "-R", q["repo"], "--remove-label", "needs-info"],
+                timeout=60, logf=logf)
     log(f"{code} 开始分诊：{it.get('title')}")
     try:
         log("准备材料：原话/Issue 全部评论、截图、仓库近况")
         inbox = prepare_inbox(it, q["repo"], logf)
+        with open(os.path.join(inbox, "feedback.json"), encoding="utf-8") as f:
+            fb_loaded = json.load(f)
+        if src == "github" and not live_comments:
+            live_comments = [{"body": c.get("body") or ""} for c in fb_loaded.get("comments") or []]
         log("准备 main 分支只读检出")
         wt = auto_checkout("triage", None, logf)
         log(f"agy 分诊中（{TRIAGE_MODEL}）")
@@ -693,19 +791,94 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
     g, why = gate(t, q.get("deny_paths") or [])
     decided = None
     if g == "propose" and q.get("mode") != "off":
-        decided = decide("start", {"feedback": {"source": src, "code": code, "title": it.get("title"),
-                                                "detail": (it.get("detail") or "")[:2000],
-                                                "quotes": [strip_names(x) for x in it.get("quotes") or []][-6:],
+        decided = decide("start", {"feedback": {"source": src, "code": code,
+                                                "title": sanitize_untrusted_text(it.get("title") or "", 300),
+                                                "detail": sanitize_untrusted_text(it.get("detail") or "", 2000),
+                                                "quotes": [sanitize_untrusted_text(strip_names(x), 600) for x in it.get("quotes") or []][-6:],
                                                 "count": it.get("count")},
                                    "triage": t, "rules_held_back": why}, logf)
-    post_event(n, "triage", source=src, triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL, decided=decided or {})
+    extra_ev = {}
     if src == "github":
-        maybe_reply_github_issue(it, t, g, logf)
+        extra_ev["comments"] = int(fb_loaded.get("total_comments") or it.get("comments") or 0)
+        extra_ev["author"] = fb_loaded.get("author") or it.get("author") or ""
+    post_event(n, "triage", source=src, triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL,
+               decided=decided or {}, **extra_ev)
+    if src == "github":
+        maybe_reply_github_issue(it, t, g, logf, existing_comments=live_comments)
     log(f"{code} 分诊：{t.get('decision')} → {g} {why}")
     zh = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要补充信息", "reply": "回复就行", "ignore": "不用处理"}
     log(f"结论：{zh.get(g, g)}" + (f"（规则拦下：{'；'.join(why)}）" if why else "") + f"。{t.get('reason', '')[:200]}")
     log("卡片已交给浮汐私聊主人")
     return t
+
+
+def fallback_followup_verdict(comments: list[dict], reporter: str) -> tuple[str, str]:
+    """决策模型不可用时的确定性兜底：先认『还没好』重开，再认原提单人明确确认解决。"""
+    for c in reversed(comments):
+        txt = sanitize_untrusted_text(c.get("body") or "", 1000)
+        who = str((c.get("author") or {}).get("login") or "")
+        if GH_BROKEN_RE.search(txt):
+            return "reopen", f"@{who} 反馈：{txt[:120]}"
+        if GH_RESOLVED_RE.search(txt) and (not reporter or who.lower() == reporter.lower()):
+            return "resolved", f"提单人 @{who} 确认已解决"
+    return "ignore", "未明确给出复测结论"
+
+
+def handle_gh_followup(it: dict, q: dict) -> None:
+    """跟进带 fixed-in-beta 的开启态 GitHub Issue 新评论：确认修好则关单致谢，反馈未好则移除标签并重开复诊。"""
+    n = int(it["id"])
+    code = f"GH-{n}"
+    logf = os.path.join(LOGS, f"gh-{n}-followup-{time.strftime('%m%d%H%M')}.log")
+    live = fetch_gh_issue_full(q["repo"], n, logf)
+    if not live:
+        return
+    all_cmts = live.get("comments") or []
+    ap = it.get("autopilot") or {}
+    beta_idx = -1
+    for idx, c in enumerate(all_cmts):
+        if "已在测试版 **" in (c.get("body") or ""):
+            beta_idx = idx
+    start_idx = beta_idx + 1 if beta_idx >= 0 else max(0, int(ap.get("released_comments") or 1) - 1)
+    after = [c for c in all_cmts[start_idx:] if not _is_bot_or_auto_comment(c)]
+    if not after:
+        post_event(n, "gh_comments_synced", source="github", comments=len(all_cmts))
+        return
+    reporter = str((live.get("author") or {}).get("login") or it.get("author") or "")
+    material = {
+        "issue": n,
+        "title": sanitize_untrusted_text(live.get("title") or "", 300),
+        "reporter": reporter,
+        "released_in": ap.get("released_in") or "",
+        "new_comments": [
+            {"author": (c.get("author") or {}).get("login") or "", "body": sanitize_untrusted_text(c.get("body") or "", 1200)}
+            for c in after[-6:]
+        ],
+    }
+    d = decide("followup", material, logf)
+    if d and d.get("verdict") in ("resolved", "reopen", "ignore"):
+        verdict, reason = d["verdict"], d.get("reason") or ""
+    else:
+        verdict, reason = fallback_followup_verdict(after, reporter)
+    # 只有提单人本人（或仓库维护者）确认才自动关单，避免路人误关
+    owner_login = q["repo"].split("/")[0].lower()
+    authors_lower = {str((c.get("author") or {}).get("login") or "").lower() for c in after}
+    if verdict == "resolved" and reporter and reporter.lower() not in authors_lower and owner_login not in authors_lower:
+        verdict = "ignore"
+    if verdict == "resolved":
+        log(f"{code} 提单人确认测试版修复有效，礼貌回复并关闭 Issue")
+        if not DRY:
+            thanks = "感谢确认反馈！既然测试版中问题已经解决，这个 Issue 先关闭了，该修复也会随下个正式版一并发布。后续如有其他问题欢迎随时留言或新开 Issue。"
+            run(["gh", "issue", "comment", str(n), "-R", q["repo"], "--body", thanks], timeout=60, logf=logf)
+            run(["gh", "issue", "edit", str(n), "-R", q["repo"], "--remove-label", "fixed-in-beta"], timeout=60, logf=logf)
+            run(["gh", "issue", "close", str(n), "-R", q["repo"]], timeout=60, logf=logf)
+        post_event(n, "gh_closed_resolved", source="github", comments=len(all_cmts) + 1)
+    elif verdict == "reopen":
+        log(f"{code} 反馈测试版仍未修好（{reason}），移除 fixed-in-beta 并重开调查")
+        if not DRY:
+            run(["gh", "issue", "edit", str(n), "-R", q["repo"], "--remove-label", "fixed-in-beta"], timeout=60, logf=logf)
+        post_event(n, "reopened", source="github", comments=len(all_cmts), reason=reason)
+    else:
+        post_event(n, "gh_comments_synced", source="github", comments=len(all_cmts))
 
 
 # ---------- 修复 ----------
@@ -735,10 +908,238 @@ def notes_of(wt: str) -> str:
     return out.strip()[:600] if rc == 0 else ""
 
 
+def changed_files_in_wt(wt: str, logf: str, diff_filter: str = "") -> list[str]:
+    args = ["git", "diff", "--name-only"]
+    if diff_filter:
+        args.append(f"--diff-filter={diff_filter}")
+    args.append("origin/main...HEAD")
+    rc, out = as_auto(args, cwd=wt, logf=logf)
+    return [x.strip() for x in out.splitlines() if x.strip()] if rc == 0 else []
+
+
 def run_tests(wt: str, logf: str) -> tuple[bool, str]:
-    rc, out = as_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf,
-                      on_line=live_line)
-    return rc == 0, out[-3000:]
+    """对齐浮屿真实门禁：先跑 pnpm check（类型/lint/行数/零注释/Rust类型生成/文档死链/单测），再跑 test:changed，碰 Rust 且插电再跑 cargo check。"""
+    log("跑全套静态检查与单测：pnpm check")
+    rc1, out1 = as_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
+    if rc1 != 0:
+        return False, f"[pnpm check 没过]\n{out1[-3000:]}"
+    log("跑变更关联测试：pnpm test:changed --since origin/main")
+    rc2, out2 = as_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf,
+                        on_line=live_line)
+    if rc2 != 0:
+        return False, f"[pnpm test:changed 没过]\n{out2[-3000:]}"
+    touched = changed_files_in_wt(wt, logf)
+    out3 = ""
+    if any(f.startswith("src-tauri/") for f in touched) and on_ac_power():
+        log("改动涉及 src-tauri/，跑 cargo check --tests")
+        rc3, out3 = as_auto(
+            ["pnpm", "heavy", "--label", "autopilot-cargo", "--", "cargo", "check", "--tests",
+             "--manifest-path", "src-tauri/Cargo.toml"],
+            cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line,
+        )
+        if rc3 != 0:
+            return False, f"[cargo check --tests 没过]\n{out3[-3000:]}"
+    combined = "\n".join(x for x in (out1[-1200:], out2[-1500:], out3[-800:]) if x).strip()
+    return True, combined[-3000:]
+
+
+def verify_red_check(wt: str, branch: str, t: dict, logf: str) -> tuple[bool, str]:
+    """确定性机械物理证伪：修 bug 时必须有测试改动，且新增/修改的 Node 测试单独放到未修 origin/main 上必须失败（红）。"""
+    if t.get("kind") != "bug":
+        return True, "非 bug 类修复，免机械证伪"
+    _, msgs = as_auto(["git", "log", "--format=%B", "origin/main..HEAD"], cwd=wt, logf=logf)
+    if re.search(r"^Manual check:", msgs or "", re.M):
+        return True, "含 Manual check，免机械证伪"
+    active_files = changed_files_in_wt(wt, logf, diff_filter="ACMR")
+    all_files = changed_files_in_wt(wt, logf)
+    node_tests = [
+        f for f in active_files
+        if re.match(r"^(?:tests/.+\.test\.mjs|packages/[^/]+/test/.+\.test\.mjs)$", f)
+    ]
+    test_overlay = [
+        f for f in active_files
+        if f.startswith("tests/") or re.match(r"^packages/[^/]+/test/", f)
+    ]
+    _, full_diff = as_auto(["git", "diff", "origin/main...HEAD"], cwd=wt, logf=logf)
+    has_other_tests = (
+        any(f.startswith("tests/") or f.endswith("tests.rs") or "/tests/" in f for f in all_files)
+        or (any(f.endswith(".rs") for f in all_files) and bool(re.search(r"#\[(?:tokio::)?test\]", full_diff or "")))
+    )
+    if not node_tests and not has_other_tests:
+        return False, (
+            "物理证伪（Red Check）未通过：这是 bug 修复且未标注 Manual check，但分支没有新增或修改任何自动化测试文件"
+            "（如 tests/**/*.test.mjs 或 Rust #[test]）。请补写能复现该故障的回归测试。"
+        )
+    if not node_tests:
+        return True, "包含回归页或 Rust 测试变更"
+    rc_h, head_out = as_auto(["git", "rev-parse", "HEAD"], cwd=wt, logf=logf)
+    head_sha = head_out.strip()
+    if rc_h != 0 or not head_sha:
+        return False, "读取当前修复提交 SHA 失败"
+    log(f"机械物理证伪（Red Check）：将 {', '.join(node_tests[:3])} 放到 origin/main 验证必红")
+    rc_red = 0
+    try:
+        rc_co, out_co = as_auto(["git", "checkout", "-q", "--detach", "origin/main"], cwd=wt, logf=logf)
+        if rc_co != 0:
+            return False, f"切回 origin/main 做机械证伪失败：{out_co[-200:]}"
+        rc_ov, out_ov = as_auto(["git", "checkout", head_sha, "--", *test_overlay], cwd=wt, logf=logf)
+        if rc_ov != 0:
+            return False, f"检出测试文件做机械证伪失败：{out_ov[-200:]}"
+        rc_red, _ = as_auto(["node", "--test", *node_tests], cwd=wt, timeout=180, logf=logf)
+    finally:
+        as_auto(["git", "reset", "--hard", "-q"], cwd=wt, logf=logf)
+        as_auto(["git", "clean", "-fdq"], cwd=wt, logf=logf)
+        as_auto(["git", "checkout", "-q", "-B", branch, head_sha], cwd=wt, logf=logf)
+    if rc_red == 0:
+        return False, (
+            f"机械物理证伪（Red Check）未通过：新增/修改的测试（{'、'.join(node_tests)}）在未应用修复的 origin/main 代码上运行"
+            "竟然也全部通过（退出码 0），说明这是未能复现原故障的『假测试』。请重写断言，确保在修改前必红、修改后变绿。"
+        )
+    log(f"机械物理证伪通过：{len(node_tests)} 个测试文件在 origin/main 复现失败（红），在修复分支通过（绿）")
+    return True, f"机械 Red Check 通过（{'、'.join(node_tests[:3])} 红→绿）"
+
+
+def strip_ai_trailers(branch: str, logf: str) -> bool:
+    """确定性清洗 PUSH_CLONE 分支提交里的 AI 署名行（对齐浮屿 .githooks/commit-msg 无署名规范）。"""
+    _, all_msgs = git("log", "--format=%B", f"origin/main..{branch}")
+    if not AI_TRAILER_RE.search(all_msgs or ""):
+        return False
+    rc, revs = git("rev-list", "--reverse", f"origin/main..{branch}", logf=logf)
+    commits = [x.strip() for x in revs.splitlines() if x.strip()] if rc == 0 else []
+    if not commits:
+        return False
+    remap: dict[str, str] = {}
+    for c in commits:
+        _, tree = git("rev-parse", f"{c}^{{tree}}")
+        _, parents_raw = git("log", "-1", "--format=%P", c)
+        _, msg = git("log", "-1", "--format=%B", c)
+        clean_msg = AI_TRAILER_RE.sub("", msg or "").rstrip() + "\n"
+        p_args: list[str] = []
+        for p in parents_raw.split():
+            p_args += ["-p", remap.get(p, p)]
+        rc_ct, new_sha = run(["git", "commit-tree", tree.strip(), *p_args], cwd=PUSH_CLONE, stdin=clean_msg, logf=logf)
+        if rc_ct != 0 or not new_sha.strip():
+            return False
+        remap[c] = new_sha.strip()
+    last_new = remap.get(commits[-1])
+    if last_new:
+        git("update-ref", f"refs/heads/{branch}", last_new, logf=logf)
+        log(f"已清洗分支 {branch} 提交中的 AI 署名行")
+        return True
+    return False
+
+
+def _valid_note_line(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or s in ("…", "...", "-", "无", "none", "N/A"):
+        return False
+    if len(s) > 240 or UNSAFE_NOTE_RE.search(s):
+        return False
+    return True
+
+
+def extract_release_notes(branch: str, t: dict) -> tuple[str, str, str]:
+    """从提交说明或分诊结果提取并严格校验中英文 Release note，杜绝合并后阻塞晚 21:00 beta_train。"""
+    _, body = git("log", "--reverse", "--format=%B", f"origin/main..{branch}")
+    zh_hits = [x.strip() for x in NOTE_ZH_RE.findall(body or "") if x.strip()]
+    en_hits = [x.strip() for x in NOTE_EN_RE.findall(body or "") if x.strip()]
+    zh = zh_hits[0] if zh_hits else str(t.get("release_note") or "").strip()
+    en = en_hits[0] if en_hits else str(t.get("release_note_en") or "").strip()
+    if not _valid_note_line(zh):
+        return "", "", f"提交说明缺少合法的中文 `Release note: ...` 行（不得为空、不得含链接或 HTML、不超过 240 字，当前：{zh[:80]!r}）"
+    if not _valid_note_line(en):
+        return "", "", f"提交说明缺少合法的英文 `Release note (en): ...` 行（不得为空、不得含链接或 HTML、不超过 240 字，当前：{en[:80]!r}）"
+    return zh, en, ""
+
+
+def build_squash_commit(it: dict, t: dict, issue: int, pr: int, branch: str,
+                        zh_note: str, en_note: str, red_summary: str = "") -> tuple[str, str]:
+    """构造显式传给 gh pr merge --squash 的规范标题与正文，100% 保真 Release note 与关联号。"""
+    _, raw_titles = git("log", "--reverse", "--format=%s", f"origin/main..{branch}")
+    base_title = (raw_titles.splitlines() or [t.get("title_en") or f"fix: {item_code(it)}"])[0].strip()
+    base_title = re.sub(r"\s*\(#\d+\)\s*$", "", base_title)[:100]
+    subject = f"{base_title} (#{pr})"
+
+    _, all_body = git("log", "--reverse", "--format=%B", f"origin/main..{branch}")
+    verified_lines = re.findall(r"^Verified:\s*(.+)$", all_body or "", re.M)
+    sibling_lines = re.findall(r"^Siblings checked:\s*(.+)$", all_body or "", re.M)
+    manual_lines = re.findall(r"^Manual check:\s*(.+)$", all_body or "", re.M)
+
+    summary = (t.get("summary") or it.get("title") or "").strip()
+    root_cause = (t.get("root_cause") or "").strip()
+    parts = [p for p in (summary, root_cause) if p]
+    meta_lines = []
+    if verified_lines or red_summary:
+        meta_lines.append("Verified: " + (verified_lines[-1].strip() if verified_lines else red_summary))
+    if sibling_lines:
+        meta_lines.append("Siblings checked: " + sibling_lines[-1].strip())
+    if manual_lines:
+        meta_lines.append("Manual check: " + manual_lines[-1].strip())
+    if meta_lines:
+        parts.append("\n".join(meta_lines))
+    trailers = [
+        f"Release note: {zh_note}",
+        f"Release note (en): {en_note}",
+        f"修复 #{issue}",
+    ]
+    parts.append("\n".join(trailers))
+    return subject, "\n\n".join(parts) + "\n"
+
+
+def save_squash_meta(pr: int, subject: str, body: str) -> None:
+    os.makedirs(LOGS, exist_ok=True)
+    p = os.path.join(LOGS, f"pr-{pr}-squash.json")
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump({"subject": subject, "body": body}, f, ensure_ascii=False, indent=1)
+
+
+def load_squash_meta(pr: int) -> dict:
+    try:
+        with open(os.path.join(LOGS, f"pr-{pr}-squash.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def verify_clean_main_sync(branch: str, reviewed_sha: str, remote_sha: str, logf: str) -> bool:
+    """检查 PR 远端 HEAD 从 reviewed_sha 推进到 remote_sha 是否完全由 updateBehind 合入 origin/main 产生（零额外代码篡改）。"""
+    if not branch or not reviewed_sha or not remote_sha:
+        return False
+    if reviewed_sha == remote_sha:
+        return True
+    if not os.path.isdir(os.path.join(PUSH_CLONE, ".git")):
+        return False
+    rc1, _ = git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", logf=logf, timeout=300)
+    rc2, _ = git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", logf=logf, timeout=300)
+    if rc1 != 0 or rc2 != 0:
+        return False
+    if git("merge-base", "--is-ancestor", reviewed_sha, remote_sha, logf=logf)[0] != 0:
+        return False
+    # 沿第一父链（PR 分支演进线）从 reviewed_sha 到 remote_sha 不得有任何非 merge 提交
+    rc_nm, non_merges = git("rev-list", "--first-parent", "--no-merges", f"{reviewed_sha}..{remote_sha}", logf=logf)
+    if rc_nm != 0 or non_merges.strip():
+        return False
+    rc_all, merges_out = git("rev-list", "--first-parent", "--reverse", f"{reviewed_sha}..{remote_sha}", logf=logf)
+    merges = [x.strip() for x in merges_out.splitlines() if x.strip()] if rc_all == 0 else []
+    if not merges:
+        return False
+    expected_first_parent = reviewed_sha
+    for m_sha in merges:
+        _, parents_raw = git("log", "-1", "--format=%P", m_sha, logf=logf)
+        parents = parents_raw.split()
+        if len(parents) != 2 or parents[0] != expected_first_parent:
+            return False
+        # 第二父提交必须是 origin/main 的祖先
+        if git("merge-base", "--is-ancestor", parents[1], "origin/main", logf=logf)[0] != 0:
+            return False
+        # 用 git merge-tree --write-tree 验证合并树零夹带（防 Evil Merge）
+        rc_mt, mt_out = git("merge-tree", "--write-tree", parents[0], parents[1], logf=logf)
+        _, actual_tree = git("rev-parse", f"{m_sha}^{{tree}}", logf=logf)
+        if rc_mt != 0 or not actual_tree.strip() or mt_out.strip().splitlines()[0].strip() != actual_tree.strip():
+            return False
+        expected_first_parent = m_sha
+    return expected_first_parent == remote_sha
 
 
 def fetch_bundle(slug: str, wt: str, branch: str, logf: str) -> None:
@@ -805,7 +1206,12 @@ def review(it: dict, t: dict, tests: str, diff: str, logf: str) -> dict:
     return v
 
 
-ALLOWED = {"start": ("go", "skip", "hold"), "merge": ("merge", "hold"), "ci": ("rerun", "fix", "give_up")}
+ALLOWED = {
+    "start": ("go", "skip", "hold"),
+    "merge": ("merge", "hold"),
+    "ci": ("rerun", "fix", "give_up"),
+    "followup": ("resolved", "reopen", "ignore"),
+}
 
 
 def decide(kind: str, material: dict, logf: str) -> dict | None:
@@ -837,28 +1243,57 @@ def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, r
     return hard, soft
 
 
-def enable_auto_merge(pr: int, logf: str, head_sha: str = "") -> str:
-    """转正式并开 GitHub 自动合并（CI 全过才合，不用 --admin）；带 --match-head-commit 防审查后被悄悄 push。"""
+def enable_auto_merge(pr: int, logf: str, head_sha: str = "", branch: str = "",
+                      item_info: dict | None = None) -> tuple[str, str]:
+    """转正式并开 GitHub 自动合并（CI 全过才合，不用 --admin）；支持识别 updateBehind 主干同步并显式注入 Squash Release note。
+    返回 (错误信息, 最终锁定的 head_sha)。"""
+    rc_v, out_v = run(["gh", "pr", "view", str(pr), "-R", REPO, "--json", "isDraft,headRefOid,headRefName"],
+                      timeout=60, logf=logf)
+    if rc_v == 0:
+        try:
+            pv = json.loads(out_v or "{}")
+        except ValueError:
+            pv = {}
+        remote_sha = pv.get("headRefOid") or ""
+        branch = branch or pv.get("headRefName") or ""
+        if head_sha and remote_sha and remote_sha != head_sha:
+            if verify_clean_main_sync(branch, head_sha, remote_sha, logf):
+                log(f"PR #{pr} 检测到 updateBehind 纯主干同步（{head_sha[:8]} → {remote_sha[:8]}），安全刷新 reviewed_sha")
+                head_sha = remote_sha
+                if item_info:
+                    post_event(item_info["id"], "sha_refreshed", source=item_info["source"], reviewed_sha=remote_sha)
+            else:
+                return f"PR #{pr} 远端提交已变（审查 {head_sha[:8]} ≠ 远端 {remote_sha[:8]}）且非纯主干同步，拒绝自动合并", head_sha
     rc, out = run(["gh", "pr", "ready", str(pr), "-R", REPO], timeout=120, logf=logf)
-    if rc != 0:
-        return f"转正式失败：{out.strip()[-150:]}"
+    if rc != 0 and "already" not in out.lower():
+        return f"转正式失败：{out.strip()[-150:]}", head_sha
     args = ["gh", "pr", "merge", str(pr), "-R", REPO, "--auto", "--squash"]
+    sq = load_squash_meta(pr)
+    if sq.get("subject"):
+        args += ["--subject", sq["subject"]]
+    if sq.get("body"):
+        sq_file = os.path.join(LOGS, f"pr-{pr}-squash-body.md")
+        with open(sq_file, "w", encoding="utf-8") as f:
+            f.write(sq["body"])
+        args += ["--body-file", sq_file]
     if head_sha:
         args += ["--match-head-commit", head_sha]
     rc, out = run(args, timeout=120, logf=logf)
-    return "" if rc == 0 else f"开自动合并失败：{out.strip()[-150:]}"
+    return ("" if rc == 0 else f"开自动合并失败：{out.strip()[-150:]}"), head_sha
 
 
 BAD_CHECKS = ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE")
 
 
 def watch_prs(q: dict) -> None:
-    """跟进自动驾驶开的 PR：合上了、被关了、CI 没过各回写一次。"""
+    """跟进自动驾驶开的 PR：合上了、被关了、/别合 撤回自动合并、updateBehind 刷新 SHA、CI 没过。"""
     for w in q.get("watch") or []:
         src = "github" if w.get("source") == "github" else "feedback"
         code = f"GH-{w['id']}" if src == "github" else f"FB-{w['id']}"
         slug = f"gh-{w['id']}" if src == "github" else f"fb-{w['id']}"
-        rc, out = run(["gh", "pr", "view", str(w["pr"]), "-R", REPO, "--json", "state,mergeCommit,statusCheckRollup"],
+        mlog = os.path.join(LOGS, f"{slug}-merge.log")
+        rc, out = run(["gh", "pr", "view", str(w["pr"]), "-R", REPO, "--json",
+                       "state,mergeCommit,headRefOid,headRefName,autoMergeRequest,statusCheckRollup"],
                       timeout=60)
         if rc != 0:
             continue
@@ -869,12 +1304,34 @@ def watch_prs(q: dict) -> None:
         if d.get("state") == "MERGED":
             post_event(w["id"], "merged", source=src, sha=(d.get("mergeCommit") or {}).get("oid", ""))
             log(f"{code} 的 PR #{w['pr']} 已合并")
-        elif d.get("state") == "CLOSED":
+            continue
+        if d.get("state") == "CLOSED":
             post_event(w["id"], "closed", source=src)
             log(f"{code} 的 PR #{w['pr']} 被关了")
-        elif w.get("merge_go") and not w.get("auto_merge"):
+            continue
+        if w.get("disable_auto_merge"):
+            rc_dis, _ = run(["gh", "pr", "merge", str(w["pr"]), "-R", REPO, "--disable-auto"], timeout=60, logf=mlog)
+            if rc_dis == 0 or not d.get("autoMergeRequest"):
+                post_event(w["id"], "auto_merge_off", source=src)
+                log(f"{code} 的 PR #{w['pr']} 已按 /别合 关闭 GitHub 自动合并")
+            continue
+        remote_sha = d.get("headRefOid") or ""
+        rev_sha = w.get("reviewed_sha") or ""
+        branch = d.get("headRefName") or f"autopilot/{slug}"
+        if rev_sha and remote_sha and remote_sha != rev_sha:
+            if verify_clean_main_sync(branch, rev_sha, remote_sha, mlog):
+                log(f"{code} 的 PR #{w['pr']} 检测到 updateBehind 主干同步（{rev_sha[:8]} → {remote_sha[:8]}），更新 reviewed_sha")
+                rev_sha = remote_sha
+                post_event(w["id"], "sha_refreshed", source=src, reviewed_sha=remote_sha)
+                if w.get("auto_merge") and not d.get("autoMergeRequest"):
+                    err, _ = enable_auto_merge(w["pr"], mlog, head_sha=rev_sha, branch=branch)
+                    if err:
+                        log(f"{code} 主干同步后重挂自动合并失败：{err}")
+        if w.get("merge_go") and not w.get("auto_merge"):
             log(f"{code} 的 PR #{w['pr']} 通知后没等到回复，开自动合并（CI 全过才合）")
-            err = enable_auto_merge(w["pr"], os.path.join(LOGS, f"{slug}-merge.log"), head_sha=w.get("reviewed_sha") or "")
+            err, rev_sha = enable_auto_merge(
+                w["pr"], mlog, head_sha=rev_sha, branch=branch, item_info={"id": w["id"], "source": src}
+            )
             if err:
                 post_event(w["id"], "auto_merge_failed", source=src, error=err)
             else:
@@ -995,11 +1452,12 @@ def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | Non
     rc, new = as_auto(["git", "rev-list", "--count", f"{before.strip()}..HEAD"], cwd=wt, logf=logf)
     if rc != 0 or not new.strip().isdigit() or int(new.strip()) == 0:
         raise Stuck(notes_of(wt) or "agent 没有提交新的修改")
-    log("跑测试：pnpm test:changed --since origin/main")
+    log("跑全套本地门禁：pnpm check + pnpm test:changed")
     tests_ok, tests = run_tests(wt, logf)
     if not tests_ok:
-        raise Stuck("修完 CI 后本地 pnpm test:changed 没过")
+        raise Stuck("修完 CI 后本地门禁没过")
     fetch_bundle(slug, wt, branch, logf)
+    strip_ai_trailers(branch, logf)
     files, lines, diff = diff_facts(branch)
     bad = hits_deny(files, q.get("deny_paths") or [])
     if bad:
@@ -1018,7 +1476,7 @@ def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | Non
 
 
 def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list[str], lines: int,
-            reviewed_sha: str = "") -> str:
+            reviewed_sha: str = "", red_summary: str = "") -> str:
     plan = "\n".join(f"- {p}" for p in t.get("plan") or [])
     probs = "\n".join(f"- {p}" for p in rv.get("problems") or []) or "- 无"
     src = item_source(it)
@@ -1026,12 +1484,14 @@ def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list
     # 等 beta 发布并核对安装包齐备后再评论版本号、保持 open 等用户确认（借鉴 Magpie 实践）。
     link_line = (f"修复 #{issue}（GitHub Issue）" if src == "github" else f"修复 #{issue}（群反馈 FB-{it['id']}）")
     sha_line = f"- 审查对应提交：`{reviewed_sha[:12]}`\n" if reviewed_sha else ""
+    red_line = f"- 物理证伪（Red Check）：{red_summary}\n" if red_summary else ""
     return (f"## 改了什么\n\n{t.get('summary') or it.get('title')}\n\n{t.get('root_cause') or ''}\n\n{plan}\n\n"
             f"## 关联\n\n{link_line}\n\n"
             f"## 自动驾驶\n\n本 PR 由浮汐反馈自动驾驶生成：分诊 `{TRIAGE_MODEL}`，实现 `{IMPL_MODEL}`（agy 沙盒、隔离用户），"
             f"交叉审查 Claude（无工具）。\n\n"
             f"{sha_line}"
-            f"- 自测 `pnpm test:changed --since origin/main`：{'通过' if tests_ok else '未通过'}\n"
+            f"- 本地门禁 `pnpm check` + `pnpm test:changed --since origin/main`：{'通过' if tests_ok else '未通过'}\n"
+            f"{red_line}"
             f"- 交叉审查：{rv.get('verdict')}，{rv.get('summary')}\n- 改动：{len(files)} 个文件，{lines} 行\n\n"
             f"审查意见：\n{probs}\n")
 
@@ -1076,22 +1536,39 @@ def _work(it: dict, q: dict, st: dict) -> None:
                           on_line=live_line)
         if rc != 0:
             raise Stuck(f"pnpm install 失败：{out[-200:]}")
-        extra, rv, tests_ok, tests = "", {}, False, ""
+        extra, rv, tests_ok, tests, red_summary = "", {}, False, "", ""
+        zh_note, en_note = "", ""
         files, lines, diff = [], 0, ""
         for rnd in (1, 2):
             log(f"第 {rnd} 轮：agy 写代码（{IMPL_MODEL}）")
             implement_round(it, q, t, wt, inbox, issue, extra, logf)
             if not auto_commits(wt, logf):
                 raise Stuck(notes_of(wt) or "agent 没有提交任何修改，也没留说明")
-            log("跑测试：pnpm test:changed --since origin/main")
+            log("跑本地全套门禁：pnpm check + pnpm test:changed")
             tests_ok, tests = run_tests(wt, logf)
-            log("测试" + ("通过" if tests_ok else "没过"))
+            log("本地门禁" + ("通过" if tests_ok else "没过"))
             if not tests_ok:
                 if rnd == 1:
-                    extra = f"## 上一轮的测试没过，先修好\n\n```\n{tests[-2500:]}\n```"
+                    extra = f"## 上一轮的本地门禁没过，先修好\n\n```\n{tests[-2500:]}\n```"
                     continue
-                raise Stuck("两轮后 pnpm test:changed 仍未通过")
+                raise Stuck("两轮后本地门禁（pnpm check / test:changed）仍未通过")
+            red_ok, red_msg = verify_red_check(wt, branch, t, logf)
+            if not red_ok:
+                log(red_msg)
+                if rnd == 1:
+                    extra = f"## 机械物理证伪（Red Check）未通过，必须修正\n\n{red_msg}"
+                    continue
+                raise Stuck(red_msg)
+            red_summary = red_msg
             fetch_bundle(slug, wt, branch, logf)
+            strip_ai_trailers(branch, logf)
+            zh_note, en_note, note_err = extract_release_notes(branch, t)
+            if note_err:
+                log(note_err)
+                if rnd == 1:
+                    extra = f"## 提交说明格式不合规，请修正后再提交\n\n- {note_err}"
+                    continue
+                raise Stuck(note_err)
             files, lines, diff = diff_facts(branch)
             bad = hits_deny(files, q.get("deny_paths") or [])
             if bad:
@@ -1099,7 +1576,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
             if lines > MAX_DIFF_LINES:
                 raise Stuck(f"改动 {lines} 行，超过 {MAX_DIFF_LINES} 行上限")
             log(f"交叉审查：Claude 读 diff（{len(files)} 个文件，{lines} 行）")
-            rv = review(it, t, tests, diff, logf)
+            rv = review(it, t, f"{tests}\n{red_summary}".strip(), diff, logf)
             log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
             if rv.get("suspicious") or rv["verdict"] == "reject":
                 raise Stuck(f"交叉审查拒绝：{rv.get('summary')}")
@@ -1111,7 +1588,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
             raise Stuck(f"两轮后审查仍要求修改：{rv.get('summary')}")
         reviewed_sha = branch_head_sha(branch)
         if DRY:
-            log(f"（演练）到此为止：分支 {branch}（{reviewed_sha[:8]}）在 {PUSH_CLONE}，{len(files)} 个文件 {lines} 行，没推送、没开 PR")
+            log(f"（演练）到此为止：分支 {branch}（{reviewed_sha[:8]}）在 {PUSH_CLONE}，{len(files)} 个文件 {lines} 行，{red_summary}，没推送、没开 PR")
             return
         log("推分支、开 draft PR")
         rc, out = git("push", "-q", "-f", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
@@ -1121,7 +1598,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
         title = (title.splitlines() or [t.get("title_en") or f"fix: {code}"])[0][:120]
         bodyf = os.path.join(LOGS, f"{slug}-pr.md")
         with open(bodyf, "w", encoding="utf-8") as f:
-            f.write(pr_body(it, t, issue, tests_ok, rv, files, lines, reviewed_sha=reviewed_sha))
+            f.write(pr_body(it, t, issue, tests_ok, rv, files, lines, reviewed_sha=reviewed_sha, red_summary=red_summary))
         run(["gh", "label", "create", "autopilot", "-R", REPO, "--color", "5319e7",
              "--description", "浮汐反馈自动驾驶生成"], timeout=60)
         pr_args = ["gh", "pr", "create", "-R", REPO, "--draft", "--base", "main", "--head", branch,
@@ -1134,19 +1611,25 @@ def _work(it: dict, q: dict, st: dict) -> None:
             raise Stuck(f"开 PR 失败：{out[-200:]}")
         pr = int(m.group(1))
         url = out.strip().splitlines()[-1]
+        sq_subj, sq_body = build_squash_commit(it, t, issue, pr, branch, zh_note, en_note, red_summary)
+        save_squash_meta(pr, sq_subj, sq_body)
         hard, soft = merge_blockers(q, it, files, lines, diff, rv)
         why = hard + soft
         dm = None
         if not hard and soft:
-            dm = decide("merge", {"feedback": {"source": src, "code": code, "title": it.get("title"),
-                                               "detail": (it.get("detail") or "")[:2000]}, "triage": t,
+            dm = decide("merge", {"feedback": {"source": src, "code": code,
+                                               "title": sanitize_untrusted_text(it.get("title") or "", 300),
+                                               "detail": sanitize_untrusted_text(it.get("detail") or "", 2000)},
+                                  "triage": t,
                                   "review": rv, "tests": "通过" if tests_ok else "未通过", "files": files,
                                   "lines": lines, "why_not_automatic": soft, "commits_and_diff": diff[:60000]}, logf)
             if dm and dm["verdict"] == "merge":
                 why = []
         if not why:
-            log(f"满足自动合并条件：转正式并开 GitHub 自动合并（匹配 {reviewed_sha[:8]}，CI 全过才合）")
-            err = enable_auto_merge(pr, logf, head_sha=reviewed_sha)
+            log(f"满足自动合并条件：转正式并开 GitHub 自动合并（匹配 {reviewed_sha[:8]}，显式注入 Release note，CI 全过才合）")
+            err, reviewed_sha = enable_auto_merge(
+                pr, logf, head_sha=reviewed_sha, branch=branch, item_info={"id": n, "source": src}
+            )
             if err:
                 why = [err]
         if why:
@@ -1181,6 +1664,9 @@ def tick(st: dict) -> None:
     REPO = q.get("repo") or REPO
     if q.get("watch"):
         watch_prs(q)
+    if q.get("gh_followup") and q["mode"] != "off":
+        for fu in q["gh_followup"]:
+            handle_gh_followup(fu, q)
     if q.get("beta_due"):
         beta(q)
         return

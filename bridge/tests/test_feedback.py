@@ -237,6 +237,23 @@ class WiringTest(unittest.TestCase):
         self.b._feedback_tick(now=DAY + 12 * 3600 + 30)
         self.b.send.assert_not_called()
 
+    def test_dynamic_classify_interval_shortens_when_unclassified_messages_exist(self):
+        b = self.b
+        t0 = DAY + 10 * 3600
+        b.feedback.meta["classified_at"] = t0
+        self.assertEqual(b.feedback.classify_interval(t0 + 600), fb.CLASSIFY_EVERY)
+        b._collect([self.msg(1, "设置页一点就闪退", ts=t0 + 60)])
+        self.assertTrue(b.feedback.has_unclassified(t0 + 120))
+        self.assertEqual(b.feedback.classify_interval(t0 + 120), fb.ACTIVE_CLASSIFY_EVERY)
+        # 10 分钟后未满 15 分钟冷却，暂不整理
+        b._feedback_tick(now=t0 + 600)
+        self.assertEqual(len(b.feedback.items), 0)
+        # 满 15 分钟立即整理，无需苦等 60 分钟
+        b._feedback_tick(now=t0 + 905)
+        self.assertEqual(len(b.feedback.items), 1)
+        self.assertFalse(b.feedback.has_unclassified(t0 + 910))
+        self.assertEqual(b.feedback.classify_interval(t0 + 910), fb.CLASSIFY_EVERY)
+
     def test_commands(self):
         self.b._collect([self.msg(1, "设置页一点就闪退", ts=time.time() - 60)])
         self.assertIn("新反馈 1 条", self.c.feedback("sync"))

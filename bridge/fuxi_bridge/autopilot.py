@@ -19,10 +19,11 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from typing import TYPE_CHECKING
 
 from . import feedback as fb
-from .fuyu import _ts as fuyu_ts
+from .fuyu import _ts as fuyu_ts, tokens as fuyu_tokens
 
 if TYPE_CHECKING:
     from .app import Bridge
@@ -46,8 +47,20 @@ GH_TRIAGE_DAYS = 7         # 仓库外部 issue：只自动拉取最近 7 天新
 GH_SKIP_LABELS = frozenset({
     "from-wechat", "wontfix", "invalid", "duplicate", "autopilot-skip", "claude-stuck", "fixed-in-beta",
 })
+MEDIA_WAIT_SEC = 360       # 群反馈附件还在等高清原图 / 视频时最多暂缓 6 分钟，覆盖 1m/5m 两轮升级且不饿死
+MAX_GH_WAKEUPS = 2         # 单个 GitHub Issue 因新评论自动唤醒重跑的上限，防对话死循环
+CROSS_DUP_DAYS = 14        # 跨渠道 FB-N ↔ GH-N 同故障自动绑定回看天数
+CROSS_DUP_SCORE = 0.62     # 跨渠道标题 / 描述分词 Dice 重合度阈值
 STALE_RUN_SEC = 3 * 3600   # 开工 3 小时没回写，当作 Mac 那边断了，可以重新领
 TEXT_LIMIT = 600
+
+
+def _dice_sim(a: str, b: str) -> float:
+    ta, tb = fuyu_tokens(a), fuyu_tokens(b)
+    if len(ta) < 3 or len(tb) < 3:
+        return 0.0
+    ca, cb = Counter(ta), Counter(tb)
+    return (2.0 * sum((ca & cb).values())) / (len(ta) + len(tb))
 
 
 def gh_code(number: int) -> str:
@@ -179,11 +192,11 @@ class Autopilot:
             "title": title,
             "detail": (raw.get("body") if raw else "") or "",
             "labels": list(raw.get("labels") or []) if raw else [],
-            "author": (raw.get("user") if raw else "") or "",
+            "author": (raw.get("user") if raw else "") or ap.get("author") or "",
             "html_url": url,
             "created_at": (raw.get("created_at") if raw else "") or "",
             "updated_at": (raw.get("updated_at") if raw else "") or "",
-            "comments": int(raw.get("comments") or 0) if raw else 0,
+            "comments": int(raw.get("comments") or 0) if raw else int(ap.get("triaged_comments") or 0),
             "status": "new" if (not raw or raw.get("state") == "open") else "fixed",
             "count": 1,
             "quotes": [],
@@ -199,6 +212,31 @@ class Autopilot:
 
     def repo(self) -> str:
         return self.b.cfg.get("knowledge_repo") or getattr(getattr(self.b, "fuyu", None), "repo", "") or "TixXin/Fuyu"
+
+    def _bind_matching_fb(self, gh_num: int, raw: dict, now: float) -> bool:
+        """新外部 GitHub Issue 与近 14 天未绑定 Issue 的群反馈高度重合时，自动合并绑定，只跑一次修复、双端通知。"""
+        gh_title = str(raw.get("title") or "").strip()
+        gh_full = f"{gh_title} {(raw.get('body') or '')[:300]}"
+        best_score = 0.0
+        best_it = None
+        for it in self.b.feedback.items:
+            if it.get("issue") or it.get("category") == "question" or it.get("status") not in ("new", "known"):
+                continue
+            if float(it.get("last_seen") or 0) < now - CROSS_DUP_DAYS * 86400:
+                continue
+            if self.ap(it).get("stage") in ("running", "pr", "merged", "released"):
+                continue
+            fb_title = str(it.get("title") or "").strip()
+            t_sim = _dice_sim(fb_title, gh_title)
+            f_sim = _dice_sim(f"{fb_title} {it.get('detail') or ''}", gh_full)
+            score = max(t_sim, f_sim if t_sim >= 0.5 else 0.0)
+            if score >= CROSS_DUP_SCORE and score > best_score:
+                best_score, best_it = score, it
+        if best_it is None:
+            return False
+        self.b.feedback.set_fields(best_it, issue=gh_num)
+        log.info("跨渠道去重：%s 自动绑定同故障 GH-%d（重合度 %.2f）", fb.fb_code(best_it["id"]), gh_num, best_score)
+        return True
 
     def _gh_eligible_items(self, now: float) -> list[dict]:
         """仓库缓存里符合自动驾驶条件的外部 GitHub issue（排除仓库主人自己提的、微信群已建单的、已有 PR 的、带跳过标签的）。"""
@@ -225,7 +263,11 @@ class Autopilot:
             if user.endswith("[bot]") or (owner and user.lower() == owner):
                 continue
             labels = {str(lb).lower() for lb in raw.get("labels") or []}
-            if labels & GH_SKIP_LABELS:
+            allow_beta_followup = (
+                bool(ap) and ap.get("stage") == "released" and "fixed-in-beta" in labels
+                and not ((labels - {"fixed-in-beta"}) & GH_SKIP_LABELS)
+            )
+            if (labels & GH_SKIP_LABELS) and not allow_beta_followup:
                 continue
             if not ap:
                 ts = max(fuyu_ts(raw.get("updated_at")), fuyu_ts(raw.get("created_at")))
@@ -237,6 +279,9 @@ class Autopilot:
                             continue
                     except Exception:
                         pass
+                if self._bind_matching_fb(num, raw, now):
+                    linked.add(num)
+                    continue
             out.append(self._gh_item_view(num, raw))
         return out
 
@@ -260,13 +305,57 @@ class Autopilot:
                      and time.strftime("%Y-%m-%d", time.localtime(ap["started_at"])) == day)
         return fb_cnt + gh_cnt
 
+    def gh_author_active_today(self, author: str, exclude_id: int = 0, now: float | None = None) -> int:
+        """统计同一外部 GitHub 账号今日已自动开工或已排入自动开工的条目数，防单账号刷爆配额。"""
+        who = (author or "").strip().lower()
+        if not who:
+            return 0
+        now = now or time.time()
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        cnt = 0
+        for k, ap in self._gh_map().items():
+            if not isinstance(ap, dict) or (str(k).isdigit() and int(k) == exclude_id):
+                continue
+            raw = self._gh_issue_raw(int(k)) if str(k).isdigit() else None
+            ap_author = str(ap.get("author") or (raw.get("user") if raw else "") or "").strip().lower()
+            if ap_author != who:
+                continue
+            if ap.get("started_at") and time.strftime("%Y-%m-%d", time.localtime(ap["started_at"])) == day:
+                cnt += 1
+            elif ap.get("rejected") or ap.get("author_capped"):
+                continue
+            elif ap.get("stage") == "approved" or (
+                ap.get("stage") == "triaged" and ap.get("gate") == "auto_fix"
+                and ap.get("triaged_at") and time.strftime("%Y-%m-%d", time.localtime(ap["triaged_at"])) == day
+            ):
+                cnt += 1
+        return cnt
+
     # ---- Mac 领活 ----
+    def _media_upgrading(self, it: dict, now: float) -> bool:
+        """群反馈附件仍在等微信高清原图 / 完整视频（且距首次出现不足 6 分钟）时暂缓一轮分诊。"""
+        imgs = it.get("images") or []
+        if not imgs:
+            return False
+        pend = self.b.feedback.meta.get("media_pending") or {}
+        if not pend or now - float(it.get("first_seen") or now) >= MEDIA_WAIT_SEC:
+            return False
+        return any(f in pend for f in imgs)
+
     def _needs_triage(self, it: dict, now: float) -> bool:
         if it.get("source") == "github":
             ap = self.ap(it)
             if ap.get("stage") == "running" or ap.get("rejected"):
                 return False
-            return not ap.get("triaged_at")
+            if not ap.get("triaged_at"):
+                return True
+            if ap.get("stage") == "reopened" and (ap.get("reopened_at") or 0) > (ap.get("triaged_at") or 0):
+                return True
+            if (ap.get("stage") == "triaged" and ap.get("gate") == "needs_info"
+                    and int(ap.get("wakeup_count") or 0) < MAX_GH_WAKEUPS
+                    and int(it.get("comments") or 0) > int(ap.get("triaged_comments") or 0)):
+                return True
+            return False
         if it.get("status") not in ("new", "reopened") or it.get("category") == "question":
             return False
         if it.get("last_seen", 0) < now - TRIAGE_DAYS * 86400:
@@ -274,8 +363,22 @@ class Autopilot:
         ap = self.ap(it)
         if ap.get("stage") == "running":
             return False
+        if self._media_upgrading(it, now):
+            return False
         done_at = ap.get("triaged_at") or 0
         return not done_at or (it.get("status") == "reopened" and (it.get("reopened_at") or 0) > done_at)
+
+    def _needs_gh_followup(self, it: dict) -> bool:
+        """已发 beta（带 fixed-in-beta）且保持开启的 GitHub Issue 收到新评论时，排入跟进核验。"""
+        if it.get("source") != "github" or it.get("status") != "new":
+            return False
+        ap = self.ap(it)
+        if ap.get("stage") != "released" or int(ap.get("wakeup_count") or 0) >= MAX_GH_WAKEUPS:
+            return False
+        baseline = ap.get("beta_checked_comments")
+        if baseline is None:
+            baseline = ap.get("released_comments", 0)
+        return int(it.get("comments") or 0) > int(baseline or 0)
 
     def _wants_work(self, it: dict, now: float) -> bool:
         ap = self.ap(it)
@@ -303,7 +406,7 @@ class Autopilot:
             self.silence_merge(now)
         except Exception as e:
             log.warning("自动驾驶补发私聊 / 自动开工失败：%s", e)
-        triage, work = [], []
+        triage, work, gh_followup = [], [], []
         gh_eligible = self._gh_eligible_items(now) if mode != "off" else []
         if mode != "off":
             triage = [(_feedback_row(f, it, quote_limit=12) | {"source": "feedback"})
@@ -312,6 +415,7 @@ class Autopilot:
             work = [(_feedback_row(f, it, quote_limit=12) | {"source": "feedback"})
                     for it in f.items if self._wants_work(it, now)]
             work += [it for it in gh_eligible if self._wants_work(it, now)]
+            gh_followup = [it for it in gh_eligible if self._needs_gh_followup(it)]
         cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
         watch: list[dict] = []
         for it in f.items:
@@ -321,6 +425,8 @@ class Autopilot:
                        "ci_failed": bool(ap.get("ci_failed_at")), "merge_go": bool(ap.get("merge_go"))}
                 if ap.get("reviewed_sha"):
                     row["reviewed_sha"] = ap["reviewed_sha"]
+                if ap.get("disable_auto_merge"):
+                    row["disable_auto_merge"] = True
                 watch.append(row)
         for it in self._all_gh_views():
             ap = self.ap(it)
@@ -329,6 +435,8 @@ class Autopilot:
                        "ci_failed": bool(ap.get("ci_failed_at")), "merge_go": bool(ap.get("merge_go"))}
                 if ap.get("reviewed_sha"):
                     row["reviewed_sha"] = ap["reviewed_sha"]
+                if ap.get("disable_auto_merge"):
+                    row["disable_auto_merge"] = True
                 watch.append(row)
         merged: list[dict] = []
         for it in f.items:
@@ -345,7 +453,8 @@ class Autopilot:
         return {"mode": mode, "daily_cap": cap, "started_today": self.started_today(now),
                 "deny_paths": list(self.b.cfg.get("autopilot_deny_paths") or []),
                 "repo": self.repo(),
-                "triage": triage[:5], "work": work[:3], "beta_due": self.beta_due(now),
+                "triage": triage[:5], "work": work[:3], "gh_followup": gh_followup[:5],
+                "beta_due": self.beta_due(now),
                 "watch": watch, "merged": merged}
 
     # ---- beta 车次 ----
@@ -472,29 +581,78 @@ class Autopilot:
         ref = item_cmd_ref(it)
         ev = str(body.get("event") or "")
         with self._lock:
-            base_extra = {"title": _clip(it.get("title"), 160), "url": _clip(it.get("html_url"), 240)} if is_gh else {}
+            base_extra = (
+                {"title": _clip(it.get("title"), 160), "url": _clip(it.get("html_url"), 240),
+                 "author": _clip(body.get("author") or it.get("author") or self.ap(it).get("author"), 80)}
+                if is_gh else {}
+            )
             if ev == "triage":
+                prev_ap = self.ap(it)
+                was_triaged = bool(prev_ap.get("triaged_at"))
                 t = _clean_triage(body.get("triage") or {})
                 gate = str(body.get("gate") or t.get("decision") or "propose")
                 gate = gate if gate in DECISIONS else "propose"
                 why = [_clip(x, 120) for x in (body.get("gate_why") or [])[:6]]
-                ap = self._set(it, **base_extra, triage=t, gate=gate, gate_why=why, triaged_at=now, stage="triaged",
-                               model=_clip(body.get("model"), 60))
+                if is_gh and t.get("duplicate_of"):
+                    m_dup_fb = re.search(r"\bFB-(\d+)\b", str(t.get("duplicate_of")), re.I)
+                    if m_dup_fb:
+                        fb_hit = self.b.feedback.get(int(m_dup_fb.group(1)))
+                        if fb_hit and not fb_hit.get("issue"):
+                            self.b.feedback.set_fields(fb_hit, issue=iid)
+                author_capped = False
+                if is_gh:
+                    author = str(base_extra.get("author") or "").strip()
+                    author_cap = int(self.b.cfg.get("autopilot_gh_author_daily_cap") or 0)
+                    if author_cap > 0 and author and gate in ("auto_fix", "propose"):
+                        if self.gh_author_active_today(author, exclude_id=iid, now=now) >= author_cap:
+                            author_capped = True
+                            if gate == "auto_fix":
+                                gate = "propose"
+                                why = [*why, f"同一账号 @{author} 今日已达自动修复上限（{author_cap} 条）"][:6]
+                gh_triage_extra = {}
+                if is_gh:
+                    cmts = body.get("comments")
+                    gh_triage_extra["triaged_comments"] = int(cmts if cmts is not None else (it.get("comments") or 0))
+                    gh_triage_extra["author_capped"] = author_capped
+                    if was_triaged:
+                        gh_triage_extra["wakeup_count"] = int(prev_ap.get("wakeup_count") or 0) + 1
+                ap = self._set(it, **base_extra, **gh_triage_extra, triage=t, gate=gate, gate_why=why,
+                               triaged_at=now, stage="triaged", model=_clip(body.get("model"), 60))
                 d = body.get("decided") or {}
                 verdict = d.get("verdict") if d.get("verdict") in ("go", "skip", "hold") else ""
                 if verdict and not ap.get("rejected") and not ap.get("go"):
-                    extra = {"decided": verdict, "decided_reason": _clip(d.get("reason"), 300),
-                             "decided_choice": _clip(d.get("choice"), 300)}
-                    if verdict == "go":
-                        extra.update(go=True, stage="approved", decided_go=True,
-                                     note=ap.get("note") or extra["decided_choice"] or "按分诊推荐方案做")
-                    elif verdict == "skip":
-                        extra.update(rejected=True)
+                    if author_capped and verdict == "go":
+                        extra = {"decided": "hold",
+                                 "decided_reason": f"同一账号 @{base_extra.get('author')} 今日已达自动修复上限，需你手动回 /做 {ref} 确认"}
+                    else:
+                        extra = {"decided": verdict, "decided_reason": _clip(d.get("reason"), 300),
+                                 "decided_choice": _clip(d.get("choice"), 300)}
+                        if verdict == "go":
+                            extra.update(go=True, stage="approved", decided_go=True,
+                                         note=ap.get("note") or extra["decided_choice"] or "按分诊推荐方案做")
+                        elif verdict == "skip":
+                            extra.update(rejected=True)
                     ap = self._set(it, **extra)
                 self._notify(it, self.card(it, ap), now)
             elif ev == "gh_replied":
+                prev_cmts = int(self.ap(it).get("triaged_comments") or it.get("comments") or 0)
+                cmts = int(body["comments"]) if body.get("comments") is not None else prev_cmts + 1
                 ap = self._set(it, **base_extra, gh_replied=True, gh_replied_at=now,
-                               gh_reply_kind=_clip(body.get("kind"), 40))
+                               gh_reply_kind=_clip(body.get("kind"), 40), triaged_comments=cmts)
+            elif ev == "gh_comments_synced":
+                cmts = int(body.get("comments") or it.get("comments") or 0)
+                ap = self._set(it, **base_extra, triaged_comments=cmts, beta_checked_comments=cmts)
+            elif ev == "gh_closed_resolved":
+                cmts = int(body.get("comments") or it.get("comments") or 0)
+                ap = self._set(it, **base_extra, stage="closed", closed_at=now, resolved_by_reporter=True,
+                               beta_checked_comments=cmts)
+                self._notify(it, f"🤖 {code} 提单人已确认测试版修复有效，已自动关闭 Issue。", now)
+            elif ev == "reopened":
+                cmts = int(body.get("comments") or it.get("comments") or 0)
+                ap = self._set(it, **base_extra, stage="reopened", reopened_at=now, go=False, rejected=False,
+                               wakeup_count=int(self.ap(it).get("wakeup_count") or 0) + 1,
+                               beta_checked_comments=cmts, reopen_reason=_clip(body.get("reason"), 300))
+                self._notify(it, f"🤖 {code} 提单人反馈测试版仍未解决，已重新排入调查：{ap.get('reopen_reason') or it.get('title', '')}", now)
             elif ev == "start":
                 ap = self._set(it, **base_extra, stage="running", started_at=now,
                                branch=_clip(body.get("branch"), 120), go=False)
@@ -517,9 +675,14 @@ class Autopilot:
                     self.b.feedback.set_fields(it, agent_pr=pr, claimed_note=f"自动驾驶出了 draft PR #{pr}")
                 self._notify(it, self._pr_text(it, ap), now)
             elif ev == "auto_merge_on":
-                ap = self._set(it, auto_merge=True, merge_go=False, auto_merge_at=now)
+                ap = self._set(it, auto_merge=True, merge_go=False, disable_auto_merge=False, auto_merge_at=now)
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 等了 {_dur(self.merge_wait())}没回复，"
                                  f"开了自动合并：CI 全过就合，合上了告诉你。", now)
+            elif ev == "auto_merge_off":
+                ap = self._set(it, auto_merge=False, merge_go=False, disable_auto_merge=False, merge_hold=True)
+                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已按你的 /别合 指令关掉 GitHub 自动合并，等你回「合并」。", now)
+            elif ev == "sha_refreshed":
+                ap = self._set(it, reviewed_sha=_clip(body.get("reviewed_sha"), 64))
             elif ev == "auto_merge_failed":
                 ap = self._set(it, merge_go=False, merge_hold=True, auto_merge_error=_clip(body.get("error"), 300))
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 没开成自动合并：{ap['auto_merge_error']}\n"
@@ -567,7 +730,13 @@ class Autopilot:
                 ap = self._set(it, decided_merge=_clip(body.get("verdict"), 20), decided_reason=_clip(body.get("reason"), 300),
                                **({"merge_hold": True} if body.get("verdict") == "hold" else {}))
             elif ev == "released":
-                ap = self._set(it, **base_extra, stage="released", released_at=now, released_in=_clip(body.get("tag"), 40))
+                rel_extra = {}
+                if is_gh:
+                    cmts = body.get("comments")
+                    rel_extra["released_comments"] = int(cmts) if cmts is not None else int(it.get("comments") or 0) + 1
+                    rel_extra["beta_checked_comments"] = None
+                ap = self._set(it, **base_extra, **rel_extra, stage="released", released_at=now,
+                               released_in=_clip(body.get("tag"), 40))
             else:
                 raise ValueError("event 不认识：" + ev)
         if not is_gh and hasattr(self.b, "events"):
@@ -733,9 +902,9 @@ class Autopilot:
         ap = self.ap(it)
         if ap.get("stage") != "pr":
             return f"{code} 现在没有等合并的 PR。"
-        self._set(it, merge_hold=True, merge_go=False)
+        self._set(it, merge_hold=True, merge_go=False, **({"disable_auto_merge": True} if ap.get("auto_merge") else {}))
         if ap.get("auto_merge"):
-            return f"{code} 的 PR #{ap.get('pr')} 已经开了自动合并，要停就在 GitHub 上关掉自动合并。"
+            return f"好，已拦下 {code} 的 PR #{ap.get('pr')}，Mac 守护进程下一轮自动关掉 GitHub 自动合并。"
         return f"好，{code} 的 PR #{ap.get('pr')} 不自动合并，等你回「合并」。"
 
     # ---- 没回复就自动开工 ----
@@ -768,6 +937,7 @@ class Autopilot:
         for it in self._all_items():
             ap = self.ap(it)
             if (ap.get("stage") != "triaged" or ap.get("go") or ap.get("rejected") or ap.get("decided") == "hold"
+                    or ap.get("author_capped")
                     or ap.get("gate") not in ("auto_fix", "propose")
                     or it.get("status") not in ("new", "known", "reopened")):
                 continue
@@ -944,5 +1114,5 @@ class Autopilot:
         if self.mode() == "off":
             return "自动驾驶关着，先 /autopilot 恢复。"
         note = parts[1].strip() if len(parts) > 1 else ""
-        self._set(it, go=True, rejected=False, note=_clip(note, 300), stage="approved")
+        self._set(it, go=True, rejected=False, author_capped=False, note=_clip(note, 300), stage="approved")
         return f"好，{code} 排上了，Mac 几分钟内开工，出了 draft PR 告诉你。"

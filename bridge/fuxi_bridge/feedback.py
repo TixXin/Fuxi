@@ -54,6 +54,7 @@ MATCH_FLOOR = 0.5      # 没有模型时只靠字面相似度，阈值放高宁�
 CANDIDATES = 8         # 每条反馈交给模型判断的候选 issue 数
 BATCH = 150            # 每次交给模型的消息条数
 CLASSIFY_EVERY = 3600
+ACTIVE_CLASSIFY_EVERY = 900   # 有待整理新消息时缩短至 15 分钟，缩短群反馈进自动驾驶的延迟
 LATE_LIMIT = 2 * 3600  # 定时任务最多晚多久还补发
 MAX_MEDIA = 6          # 每条反馈最多挂几个附件
 NEAR_MEDIA = 300       # 同一人前后这么多秒内发的图片 / 视频算同一条反馈的附件
@@ -376,6 +377,21 @@ class Feedback:
             log.warning("收件箱清理失败：%s", e)
 
     # ---- 整理 ----
+    def has_unclassified(self, now: float | None = None) -> bool:
+        """收件箱里是否存在已满 30 秒且尚未整理的用户消息。"""
+        now = now or time.time()
+        with self._lock:
+            since = float(self.meta.get("classified_until") or 0)
+            done = self.meta.get("classified_mids")
+            grace = LATE_GRACE if isinstance(done, dict) else 0
+            done_set = set(done) if grace else set()
+            return any(not m.get("role") and m["ts"] <= now - 30 and m["mid"] not in done_set
+                       for m in self._inbox(since - grace))
+
+    def classify_interval(self, now: float | None = None) -> int:
+        """有待整理新消息时 15 分钟整理一次，平时保持 60 分钟静默。"""
+        return ACTIVE_CLASSIFY_EVERY if self.has_unclassified(now) else CLASSIFY_EVERY
+
     def classify(self, now: float | None = None) -> str:
         """把还没整理的消息交给模型；返回说明。没有新消息时什么都不做。"""
         if not self.complete:

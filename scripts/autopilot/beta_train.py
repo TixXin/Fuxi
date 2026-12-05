@@ -181,26 +181,54 @@ def finalize_notes(lane: str, version: str, placeholder: bool = False) -> str:
     return zh.group(1).strip()
 
 
-def pause_other_auto_merges(m, logf: str) -> list[tuple[int, str]]:
-    _, out = m.run(["gh", "pr", "list", "-R", m.REPO, "--state", "open", "--json", "number,autoMergeRequest"], timeout=60)
-    paused = []
+def pause_other_auto_merges(m, logf: str) -> list[dict]:
+    _, out = m.run(["gh", "pr", "list", "-R", m.REPO, "--state", "open", "--json",
+                    "number,headRefOid,autoMergeRequest"], timeout=60)
+    paused: list[dict] = []
     try:
         for p in json.loads(out or "[]"):
             req = p.get("autoMergeRequest")
             if req:
-                rc, _ = m.run(["gh", "pr", "merge", str(p["number"]), "-R", m.REPO, "--disable-auto"], timeout=60, logf=logf)
+                num = int(p["number"])
+                rc, _ = m.run(["gh", "pr", "merge", str(num), "-R", m.REPO, "--disable-auto"], timeout=60, logf=logf)
                 if rc == 0:
-                    paused.append((p["number"], (req.get("mergeMethod") or "SQUASH").lower()))
+                    saved = m.load_squash_meta(num) if hasattr(m, "load_squash_meta") else {}
+                    paused.append({
+                        "number": num,
+                        "method": (req.get("mergeMethod") or "SQUASH").lower(),
+                        "head_sha": p.get("headRefOid") or "",
+                        "subject": req.get("commitHeadline") or saved.get("subject") or "",
+                        "body": req.get("commitBody") or saved.get("body") or "",
+                    })
     except ValueError:
         pass
     if paused:
-        m.log("暂停了这些 PR 的自动合并，发完恢复：" + "、".join(f"#{n}" for n, _ in paused))
+        m.log("暂停了这些 PR 的自动合并，发完恢复：" + "、".join(f"#{x['number']}" for x in paused))
     return paused
 
 
-def restore_auto_merges(m, paused: list[tuple[int, str]], logf: str) -> None:
-    for number, method in paused:
-        m.run(["gh", "pr", "merge", str(number), "-R", m.REPO, "--auto", f"--{method}"], timeout=60, logf=logf)
+def restore_auto_merges(m, paused: list, logf: str) -> None:
+    for item in paused:
+        if isinstance(item, tuple):
+            num, method, head_sha, subj, body = item[0], item[1], "", "", ""
+        else:
+            num = item["number"]
+            method = item.get("method") or "squash"
+            head_sha = item.get("head_sha") or ""
+            subj = item.get("subject") or ""
+            body = item.get("body") or ""
+        args = ["gh", "pr", "merge", str(num), "-R", m.REPO, "--auto", f"--{method}"]
+        if subj:
+            args += ["--subject", subj]
+        body_file = ""
+        if body:
+            body_file = os.path.join(m.LOGS, f"restore-pr-{num}-squash.md")
+            with open(body_file, "w", encoding="utf-8") as f:
+                f.write(body)
+            args += ["--body-file", body_file]
+        if head_sha:
+            args += ["--match-head-commit", head_sha]
+        m.run(args, timeout=60, logf=logf)
 
 
 def wait_merged(m, branch: str) -> tuple[int, str]:

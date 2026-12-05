@@ -279,7 +279,8 @@ class GroupWorkMixin:
                 log.exception("远程 Agent 巡检出错")
         digest_due = fb.due("digest", self.cfg.get("digest_time"), now)
         group_due = fb.due("group", self.cfg.get("group_summary_time"), now)
-        if digest_due or group_due or now - float(fb.meta.get("classified_at") or 0) >= feedback.CLASSIFY_EVERY:
+        interval = fb.classify_interval(now) if hasattr(fb, "classify_interval") else feedback.CLASSIFY_EVERY
+        if digest_due or group_due or now - float(fb.meta.get("classified_at") or 0) >= interval:
             try:
                 msg = fb.classify(now)
                 if msg != "没有新消息":

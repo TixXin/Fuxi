@@ -450,6 +450,34 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
         self.assertEqual(parsed[0]["code"], "FB-91")
         self.assertEqual(parsed[0]["issue"], 1801)
 
+    def test_persistent_keychain_and_auth_needed_classification(self):
+        calls = []
+        orig_as_auto = DAEMON.as_auto
+        try:
+            def fake_as_auto(args, **kw):
+                calls.append(args)
+                if args[:2] == ["agy", "usage"]:
+                    return 1, "Error: Please sign in to view account usage."
+                if args[:2] == ["agy", "-p"]:
+                    return 1, 'Waiting for authentication...\nError: authentication timed out.'
+                return 0, ""
+
+            DAEMON.as_auto = fake_as_auto
+            pct, is_auth = DAEMON.gemini_pct()
+            self.assertIsNone(pct)
+            self.assertTrue(is_auth)
+            kc_scripts = [" ".join(c) for c in calls if "/bin/sh" in c]
+            self.assertTrue(kc_scripts, "gemini_pct 应先自动解锁 autopilot.keychain-db")
+            self.assertIn("autopilot.keychain-db", kc_scripts[0])
+            self.assertIn('if [ ! -s "$P" ] || [ ! -f "$K" ]', kc_scripts[0], "已有钥匙串绝不删除重建")
+
+            with tempfile.TemporaryDirectory() as inbox_dir:
+                logf = os.path.join(inbox_dir, "agy.log")
+                with self.assertRaises(DAEMON.AuthNeeded):
+                    DAEMON.agy_json("hi", inbox_dir, inbox_dir, "gemini-4-carbon-high", None, 120, logf)
+        finally:
+            DAEMON.as_auto = orig_as_auto
+
 
 if __name__ == "__main__":
     unittest.main()

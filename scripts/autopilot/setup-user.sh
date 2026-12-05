@@ -75,12 +75,31 @@ if [ ! -x "/Users/${AUTO}/.cargo/bin/cargo" ]; then
   echo "装了 rustup"
 fi
 as_auto sh -c 'printf "%s\n" "export PATH=\"\$HOME/.local/bin:\$HOME/.cargo/bin:/opt/homebrew/bin:\$PATH\"" > "$HOME/.zprofile"'
-K="/Users/${AUTO}/Library/Keychains/login.keychain-db"
-as_auto security delete-keychain "${K}" 2>/dev/null || true
-as_auto security create-keychain -p fuxiauto-test "${K}"
-as_auto security set-keychain-settings "${K}"
-as_auto security default-keychain -d user -s "${K}"
-as_auto security list-keychains -d user -s "${K}"
+K="/Users/${AUTO}/Library/Keychains/autopilot.keychain-db"
+P="/Users/${AUTO}/.keychain-pass"
+OLD="/Users/${AUTO}/Library/Keychains/login.keychain-db"
+as_auto sh -c '
+  set -e
+  cd /tmp
+  mkdir -p "$HOME/Library/Keychains"
+  K="$HOME/Library/Keychains/autopilot.keychain-db"
+  P="$HOME/.keychain-pass"
+  OLD="$HOME/Library/Keychains/login.keychain-db"
+  if [ ! -s "$P" ] || [ ! -f "$K" ]; then
+    rm -f "$K"
+    umask 077
+    openssl rand -hex 24 > "$P"
+    PASS=$(cat "$P")
+    security create-keychain -p "$PASS" "$K"
+    security delete-keychain "$OLD" 2>/dev/null || true
+  else
+    PASS=$(cat "$P")
+  fi
+  security set-keychain-settings "$K"
+  security default-keychain -d user -s "$K"
+  security list-keychains -d user -s "$K" /Library/Keychains/System.keychain
+  security unlock-keychain -p "$PASS" "$K"
+'
 as_auto git config --global user.name "Fuxi Autopilot"
 as_auto git config --global user.email "autopilot@fuxi.invalid"
 

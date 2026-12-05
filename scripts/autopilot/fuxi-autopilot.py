@@ -65,6 +65,7 @@ REVIEW_MODEL = os.environ.get("AUTOPILOT_REVIEW_MODEL", "")
 POLL_SEC = 120
 MIN_GEMINI_PCT = 20
 MAX_DIFF_LINES = 600
+OWNER_MAX_DIFF_LINES = 3000
 AUTO_MERGE_LINES = 300
 AUTO_MERGE_FILES = 8
 TRIAGE_TIMEOUT = 20 * 60
@@ -244,16 +245,84 @@ def git(*args: str, cwd: str | None = None, logf: str | None = None, timeout: fl
 
 
 def ensure_keychain(logf: str | None = None) -> None:
-    """测试里 Playwright 会以隔离用户开 Chrome；它没有登录钥匙串时 macOS 会在你屏幕上弹「找不到钥匙串」。
-    sudo -u 下解不开钥匙串（会话不对），所以每次修复前删掉重建：刚建好的是解锁的，设成不自动锁。里面没有值钱的东西。"""
-    k = f"{AUTO_HOME}/Library/Keychains/login.keychain-db"
-    as_auto(["security", "delete-keychain", k], timeout=30, logf=logf)
-    for args in (["create-keychain", "-p", "fuxiauto-test", k], ["set-keychain-settings", k],
-                 ["default-keychain", "-d", "user", "-s", k], ["list-keychains", "-d", "user", "-s", k]):
-        rc, out = as_auto(["security", *args], timeout=30, logf=logf)
-        if rc != 0:
-            log(f"给 {AUTO_USER} 建钥匙串失败（{args[0]}）：{out.strip()[-120:]}；测试时可能弹钥匙串对话框，点取消即可")
-            return
+    """初始化或解锁隔离用户的专属钥匙串 autopilot.keychain-db（绝不删除已有钥匙串，永久保留 agy OAuth 登录态）。
+    macOS 对 login.keychain-db 文件名强制绑定系统账户密码，sudo -u 下锁死后无法用口令解锁；
+    改用独立文件名 autopilot.keychain-db 配合隔离用户自己的 0600 随机口令文件，重启后也能免交互自动解锁。"""
+    script = (
+        'set -e\n'
+        'cd /tmp\n'
+        'mkdir -p "$HOME/Library/Keychains"\n'
+        'K="$HOME/Library/Keychains/autopilot.keychain-db"\n'
+        'P="$HOME/.keychain-pass"\n'
+        'OLD="$HOME/Library/Keychains/login.keychain-db"\n'
+        'if [ ! -s "$P" ] || [ ! -f "$K" ]; then\n'
+        '  rm -f "$K"\n'
+        '  umask 077\n'
+        '  openssl rand -hex 24 > "$P"\n'
+        '  PASS=$(cat "$P")\n'
+        '  security create-keychain -p "$PASS" "$K"\n'
+        '  security delete-keychain "$OLD" 2>/dev/null || true\n'
+        'else\n'
+        '  PASS=$(cat "$P")\n'
+        'fi\n'
+        'security set-keychain-settings "$K"\n'
+        'security default-keychain -d user -s "$K"\n'
+        'security list-keychains -d user -s "$K" /Library/Keychains/System.keychain\n'
+        'security unlock-keychain -p "$PASS" "$K"\n'
+    )
+    rc, out = as_auto(["/bin/sh", "-c", script], timeout=30, logf=logf)
+    if rc != 0:
+        log(f"给 {AUTO_USER} 初始化/解锁钥匙串失败：{out.strip()[-160:]}")
+
+
+class AuthNeeded(RuntimeError):
+    """隔离用户 agy 登录态失效：暂停领活并回退队列，绝不误标条目为 stuck。"""
+
+
+AUTH_ERR_RE = re.compile(
+    r"authentication (?:required|failed|timed out)|please sign in|not logged into antigravity",
+    re.I,
+)
+
+
+def open_auth_window() -> None:
+    """在本机桌面弹出 Ghostty 窗口引导主人完成一次隔离用户 agy OAuth 登录。"""
+    if NO_UI or not os.path.isdir(GHOSTTY):
+        return
+    helper = os.path.join(WORK, "login-fuxiauto.sh")
+    os.makedirs(WORK, exist_ok=True)
+    with open(helper, "w", encoding="utf-8") as f:
+        f.write(
+            "#!/bin/bash\n"
+            "clear\n"
+            "printf '\\033[1;36m============================================================\\n'\n"
+            "printf '  浮汐自动驾驶：请为隔离用户 %s 完成一次 agy 登录\\n' " + repr(AUTO_USER) + "\n"
+            "printf '  登录成功后按两次 Ctrl+D（或输入 /quit）退出即可自动恢复开工\\n'\n"
+            "printf '============================================================\\033[0m\\n\\n'\n"
+            f"sudo -u {AUTO_USER} -i agy\n"
+        )
+    os.chmod(helper, 0o755)
+    subprocess.Popen(
+        ["open", "-na", GHOSTTY, "--args", f"--title=浮汐自动驾驶 · 登录 {AUTO_USER} agy", "-e", "/bin/bash", helper],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def notify_auth_needed(st: dict, reason: str = "") -> None:
+    now = time.time()
+    if now - float(st.get("auth_alert_at") or 0) < 6 * 3600:
+        return
+    st["auth_alert_at"] = now
+    save_state(st)
+    open_auth_window()
+    if not DRY:
+        try:
+            api("POST", "/autopilot/beta", {
+                "event": "auth_needed",
+                "text": reason or f"隔离用户 {AUTO_USER} 的 agy 登录态已失效",
+            })
+        except Exception as e:
+            log(f"上报 agy 登录失效通知出错：{e}")
 
 
 def on_ac_power() -> bool:
@@ -261,12 +330,14 @@ def on_ac_power() -> bool:
     return rc != 0 or "AC Power" in out
 
 
-def gemini_pct() -> int | None:
+def gemini_pct() -> tuple[int | None, bool]:
+    """返回 (剩余额度百分比, 是否未登录)。调用前先自动解锁 autopilot.keychain-db。"""
+    ensure_keychain()
     rc, out = as_auto(["agy", "usage"], timeout=60)
     if rc != 0:
-        return None
+        return None, bool(AUTH_ERR_RE.search(out or ""))
     pcts = [int(m) for m in re.findall(r"Gemini Models\s+\S.*?(\d+)%", out)]
-    return min(pcts) if pcts else None
+    return (min(pcts) if pcts else None), False
 
 
 # ---------- 材料 ----------
@@ -600,6 +671,9 @@ def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, 
 
     rc, out = as_auto(args, cwd=cwd, timeout=timeout, logf=logf, on_line=on_line)
     if rc != 0 or res.get("status") != "SUCCESS":
+        err_tail = (res.get("error") or res.get("response") or out)[-400:]
+        if AUTH_ERR_RE.search(err_tail) or AUTH_ERR_RE.search(out[-1000:]):
+            raise AuthNeeded(f"agy 未登录或认证过期：{err_tail[-200:]}")
         raise RuntimeError(f"agy 失败（rc={rc}）：{(res.get('response') or out)[-400:]}")
     return res
 
@@ -780,8 +854,11 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
         t = res.get("structured_output") or {}
         if not t.get("decision"):
             raise RuntimeError("agy 没给出结构化结论")
+    except AuthNeeded as e:
+        log(f"{code} 分诊因 agy 未登录暂停（不计失败次数）：{e}")
+        notify_auth_needed(st, str(e))
+        return None
     except Exception as e:
-        fails = st.setdefault("triage_fail", {})
         fails[slug] = fails.get(slug, 0) + 1
         save_state(st)
         log(f"{code} 分诊失败（第 {fails[slug]} 次）：{e}")
@@ -1428,6 +1505,10 @@ def _ci_fix(it: dict, q: dict, st: dict) -> None:
             post_event(n, "ci_fix_pushed", source=src, reason=reason, reviewed_sha=reviewed_sha)
         else:
             post_event(n, "ci_gave_up", source=src, reason=reason)
+    except AuthNeeded as e:
+        log(f"{code} 修 CI 因 agy 未登录暂停并保留重试资格：{e}")
+        post_event(n, "auth_hold", source=src, reason=str(e))
+        notify_auth_needed(st, str(e))
     except Stuck as e:
         log(f"{code} 修 CI 没成：{e}")
         post_event(n, "ci_gave_up", source=src, reason=str(e))
@@ -1492,7 +1573,7 @@ def rebase_conflict(it: dict, q: dict, st: dict) -> None:
     with_live(f"浮汐自动驾驶 · 解冲突 {code}：{it.get('title', '')}", f"{slug}-rebase", slug, _rebase_conflict, it, q, st)
 
 
-def _rebase_conflict(it: dict, q: dict, _st: dict) -> None:
+def _rebase_conflict(it: dict, q: dict, st: dict) -> None:
     import visual_diff
     n = it["id"]
     src = item_source(it)
@@ -1557,6 +1638,10 @@ def _rebase_conflict(it: dict, q: dict, _st: dict) -> None:
             if ap.get("auto_merge") and not ap.get("disable_auto_merge"):
                 enable_auto_merge(pr, logf, head_sha=reviewed_sha, branch=branch)
         post_event(n, "rebased", source=src, reviewed_sha=reviewed_sha)
+    except AuthNeeded as e:
+        log(f"{code} 解冲突因 agy 未登录暂停并保留重试资格：{e}")
+        post_event(n, "auth_hold", source=src, reason=str(e))
+        notify_auth_needed(st, str(e))
     except Stuck as e:
         log(f"{code} 解冲突没成：{e}")
         post_event(n, "rebase_gave_up", source=src, reason=str(e))
@@ -1670,8 +1755,14 @@ def _work(it: dict, q: dict, st: dict) -> None:
             bad = hits_deny(files, q.get("deny_paths") or [])
             if bad:
                 raise Stuck("改到了禁区：" + "、".join(bad[:5]))
-            if lines > MAX_DIFF_LINES:
-                raise Stuck(f"改动 {lines} 行，超过 {MAX_DIFF_LINES} 行上限")
+            ap_meta = it.get("autopilot") or {}
+            is_owner_or_large = bool(
+                t.get("effort") == "L"
+                or (ap_meta.get("gate") != "auto_fix" and not ap_meta.get("decided_go"))
+            )
+            max_lines = OWNER_MAX_DIFF_LINES if is_owner_or_large else MAX_DIFF_LINES
+            if lines > max_lines:
+                raise Stuck(f"改动 {lines} 行，超过 {max_lines} 行上限")
             vis_png, vis_page = visual_diff.generate_before_after(sys.modules[__name__], slug, wt, branch, files, logf)
             enrichment = visual_diff.build_review_enrichment(sys.modules[__name__], diff, vis_page, logf)
             log(f"交叉审查：Claude 读 diff 与契约/调用链证据（{len(files)} 个文件，{lines} 行）")
@@ -1741,6 +1832,10 @@ def _work(it: dict, q: dict, st: dict) -> None:
                    tests="通过" if tests_ok else "未通过", auto_merge=not why, why_manual="；".join(why),
                    decided_merge=(dm or {}).get("verdict", ""), decided_reason=(dm or {}).get("reason", ""))
         log(f"{code} → PR #{m.group(1)}")
+    except AuthNeeded as e:
+        log(f"{code} 因 agy 未登录暂停并放回待修队列：{e}")
+        post_event(n, "auth_hold", source=src, reason=str(e))
+        notify_auth_needed(st, str(e))
     except Stuck as e:
         log(f"{code} 没修成：{e}")
         post_event(n, "stuck", source=src, reason=str(e))
@@ -1799,10 +1894,15 @@ def tick(st: dict) -> None:
         return
     if q["mode"] == "off" or not (q["triage"] or q["work"]):
         return
-    pct = gemini_pct()
+    pct, auth_err = gemini_pct()
     if pct is None:
         log(f"{AUTO_USER} 下 agy usage 失败（没登录？跑 status 自检）")
+        if auth_err:
+            notify_auth_needed(st)
         return
+    if st.get("auth_alert_at"):
+        st.pop("auth_alert_at", None)
+        save_state(st)
     if pct < MIN_GEMINI_PCT:
         log(f"agy Gemini 额度只剩 {pct}%，暂停")
         return
@@ -1821,12 +1921,16 @@ def tick(st: dict) -> None:
     if ci:   # 修 CI 不占每天的开工名额
         ci_fix(ci[0], q, st)
         return
-    if q["started_today"] >= q["daily_cap"]:
+    manual_go = [
+        x for x in q["work"]
+        if (x.get("autopilot") or {}).get("go") and not (x.get("autopilot") or {}).get("decided_go")
+    ]
+    if not manual_go and q["started_today"] >= q["daily_cap"]:
         return
     if not on_ac_power():
         log("没接电源，修复先等等")
         return
-    work(q["work"][0], q, st)
+    work((manual_go or q["work"])[0], q, st)
 
 
 def main_loop(once: bool = False) -> None:
@@ -1899,6 +2003,7 @@ def status() -> None:
         else:
             rc2, _ = as_auto(["ls", HOME], timeout=10)
             print("隔离检查：" + ("✅ 读不到你的主目录" if rc2 != 0 else "❌ 隔离用户能读你的主目录！"))
+            ensure_keychain()
             rc2, out2 = as_auto(["agy", "usage"], timeout=60)
             print("agy：" + (out2.strip() if rc2 == 0 else f"不可用（{out2.strip()[-200:]}）"))
     print("launchd：" + ("运行中" if run(["launchctl", "list", "com.fuxi.autopilot"], timeout=10)[0] == 0 else "未安装"))

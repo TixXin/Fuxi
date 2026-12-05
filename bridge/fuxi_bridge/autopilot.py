@@ -661,8 +661,16 @@ class Autopilot:
                 self.meta.pop("yank_request", None)
                 self._save_meta()
             self.notice(f"⚠️ 尝试撤回测试版 {bad_tag} 失败：{text}", now)
+        elif ev == "auth_needed":
+            self.notice(
+                f"⚠️ 浮汐自动驾驶暂停领活：{text or '本机隔离用户 fuxiauto 的 agy 登录态已失效'}。\n"
+                "队列中的任务已保留不丢（不会误标失败），请在 Mac 弹出的终端（或运行 sudo -u fuxiauto -i agy）完成一次登录即可自动恢复。",
+                now,
+            )
         else:
-            raise ValueError("event 只能是 started / skipped / released / failed / yanked / yank_dismissed / yank_failed")
+            raise ValueError(
+                "event 只能是 started / skipped / released / failed / yanked / yank_dismissed / yank_failed / auth_needed"
+            )
         return {"beta_last": self.meta.get("beta_last")}
 
     def _trigger_post_beta_sync(self, tag: str, text: str, fb_ids: list[int], gh_ids: list[int]) -> None:
@@ -1120,6 +1128,21 @@ class Autopilot:
                 hint = (f"要人接手就看 {it.get('html_url') or f'issue #{iid}'}，或补充说明后 /做 {ref} 再试一次。"
                         if is_gh else f"要人接手就 fuxi-fb claim {iid}，或补充说明后 /做 {iid} 再试一次。")
                 self._notify(it, f"🤖 {code} 没修成：{ap['stuck']}\n{hint}", now)
+            elif ev == "auth_hold":
+                cur_ap = self.ap(it)
+                if cur_ap.get("stage") == "pr":
+                    extra_rb: dict = {}
+                    if cur_ap.get("ci_fixing"):
+                        extra_rb.update(ci_fixing=None, ci_fix_due=True,
+                                        ci_rounds=max(0, int(cur_ap.get("ci_rounds") or 1) - 1))
+                    if cur_ap.get("rebasing"):
+                        extra_rb.update(rebasing=None, rebase_due=True,
+                                        rebase_rounds=max(0, int(cur_ap.get("rebase_rounds") or 1) - 1))
+                    ap = self._set(it, **base_extra, **extra_rb)
+                else:
+                    ap = self._set(it, **base_extra, stage="approved", go=True, started_at=None, stuck=None)
+                    if not is_gh:
+                        self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
             elif ev == "merged":
                 ap = self._set(it, **base_extra, stage="merged", merged_at=now, merge_sha=_clip(body.get("sha"), 64))
                 if not is_gh:
@@ -1598,6 +1621,10 @@ class Autopilot:
             return f"{code} 的 PR #{ap.get('pr')} 已经合并了。"
         if self.mode() == "off":
             return "自动驾驶关着，先 /autopilot 恢复。"
-        note = parts[1].strip() if len(parts) > 1 else ""
-        self._set(it, go=True, rejected=False, author_capped=False, note=_clip(note, 300), stage="approved")
+        raw_note = parts[1].strip() if len(parts) > 1 else ""
+        keep_note = _clip(raw_note, 300) if raw_note else (ap.get("note") or "")
+        self._set(
+            it, go=True, rejected=False, author_capped=False, decided_go=False,
+            started_at=None, stuck=None, note=keep_note, stage="approved",
+        )
         return f"好，{code} 排上了，Mac 几分钟内开工，出了 draft PR 告诉你。"

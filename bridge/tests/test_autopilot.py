@@ -872,6 +872,37 @@ class V3AndV4FactoryTest(unittest.TestCase):
         self.assertEqual(b.autopilot.nightly_material(night + 60)["impossible"], [], "已归档条目不重复入池")
         self.assertIn("累计触发 ≥ 3 次", b.sent[-1])
 
+    def test_auth_hold_rolls_back_without_burning_slot_and_reapprove_keeps_note(self):
+        b = FakeBridge([item(52, issue=1467)])
+        b.cfg.set("autopilot_mode", "beta")
+        b.autopilot.record(52, {"event": "triage", "triage": {**TRIAGE, "kind": "feature", "effort": "L"},
+                                "gate": "propose"}, now=NOW)
+        b.autopilot.approve("52 开工 从各个方面考虑用户体验")
+        b.autopilot.record(52, {"event": "start", "branch": "autopilot/fb-52"}, now=NOW + 10)
+        self.assertEqual(b.autopilot.started_today(NOW + 20), 1)
+
+        # 登录态临时失效触发 auth_hold：应自动放回 approved 队列、保留说明且释放今日配额
+        b.autopilot.record(52, {"event": "auth_hold", "reason": "authentication timed out"}, now=NOW + 30)
+        ap = b.feedback.get(52)["autopilot"]
+        self.assertEqual(ap["stage"], "approved")
+        self.assertTrue(ap["go"])
+        self.assertEqual(ap["note"], "开工 从各个方面考虑用户体验")
+        self.assertEqual(b.autopilot.started_today(NOW + 40), 0)
+        self.assertEqual([w["id"] for w in b.autopilot.queue(NOW + 40)["work"]], [52])
+
+        # 若曾 stuck 后再次发 /做 52（未重复带说明），应保留之前写好的详细说明并清空旧 started_at
+        b.autopilot.record(52, {"event": "start", "branch": "autopilot/fb-52"}, now=NOW + 50)
+        b.autopilot.record(52, {"event": "stuck", "reason": "临时网络异常"}, now=NOW + 60)
+        self.assertEqual(b.autopilot.started_today(NOW + 70), 1)
+        b.autopilot.approve("52")
+        ap2 = b.feedback.get(52)["autopilot"]
+        self.assertEqual(ap2["stage"], "approved")
+        self.assertEqual(ap2["note"], "开工 从各个方面考虑用户体验")
+        self.assertEqual(b.autopilot.started_today(NOW + 80), 0)
+
+        b.autopilot.beta({"event": "auth_needed", "text": "fuxiauto 未登录"}, now=NOW + 90)
+        self.assertIn("暂停领活", b.sent[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,14 @@
 1. 先读根目录和相关子目录的 `AGENTS.md` 以及根目录的 `LESSONS.md`（若存在）并遵守（尤其：代码和脚本不写注释、单文件行数上限、文案中英文都要有）。
    不按 AGENTS.md 的 Git 流程走（不 `mq:land`、不开 PR、不推送），这里只在当前分支本地提交。
 2. 改动只解决这一个问题，越小越好，不顺手重构，不推翻维护者已有设计决策。
-3. **物理证伪（Red Check）**：修 bug 时，先补一条能稳定复现该故障的回归测试，确认在修改前失败（红）、应用修复后通过（绿），不许删测试或放宽既有断言；跑 `pnpm test:changed --since origin/main`，挂了修好。不要跑 `pnpm tauri dev`。
+3. **物理证伪（Red Check）与定向快速自测（严禁跑全仓重任务防超时！）**：
+   - 修 bug 时，先补一条能稳定复现该故障的回归测试，确认在修改前失败（红）、应用修复后通过（绿），不许删测试或放宽既有断言。
+   - **内外分工**：你在沙盒内**只跑与本次改动直接相关的快速定向检查**：
+     - `pnpm exec tsc --noEmit` 与 `pnpm exec eslint <你新增或修改的 TS/TSX/MJS 文件>`；
+     - `node --test <本次新增或直接相关的单测文件>`；
+     - 若改了界面，只跑关联的 1～3 个页面：`pnpm test:regression <页面名关键词> [--update-snapshots]`；
+     - 若改了 Rust，只跑对应子模块：`pnpm heavy -- cargo test --manifest-path src-tauri/Cargo.toml --lib <模块名>::`。
+   - **严禁在沙盒内执行全量 `pnpm check`、`pnpm build`、`cargo clippy --all-targets` 或不带页面名的全量回归测试**！外层守护进程在你 `git commit` 退出后拥有独立的 40 分钟专门跑全套 `pnpm check` 与 `pnpm test:changed`（若全量门禁有报错，外层会把精确报错发给第 2 轮修）。不要跑 `pnpm tauri dev`。
 4. **查同胞（Sibling Check）**：改一处逻辑前，先在仓库里搜索同类入口或同胞分支（Windows / macOS、亮色 / 暗色主题、快捷键 / 菜单、相邻面板），确认是否存在同类问题；若同胞无问题也记下来。
 5. 完成后**提交到当前分支**（可以多个提交），提交信息：
    - 标题英文 conventional，如 `{title_en}`；

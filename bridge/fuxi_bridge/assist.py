@@ -28,6 +28,20 @@ TAG_RE = re.compile(r"\b(v\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.]+)?)\b", re.I)
 BUG_Q = re.compile(r"修(了|好|复)|bug|问题|没反应|不行|不了|不能|看不到|打不开|闪退|崩|卡|报错|失败|异常|不显示|没效果", re.I)
 EXPLAIN_Q = re.compile(r"解释|说明|干啥|什么意思|原因|弹窗|权限|钥匙串|keychain|报错|异常|凭据|credential|源码", re.I)
 SOURCE_Q = re.compile(r"源码|源代码|开源|source ?code|代码在哪", re.I)
+SELF_WORK_Q = re.compile(
+    r"(?:你|浮汐|机器人|助手).{0,10}(?:干了?啥|做了?啥|忙了?啥|干了?什么|做了?什么|忙什么|弄了?啥|搞了?啥|"
+    r"战绩|实绩|成绩|工作|查岗|本事|能力|会干嘛|能干嘛|会做啥|能做啥|干嘛了|在忙啥)|"
+    r"^(?:今天|最近|这几天|今晚|昨晚)?(?:都)?(?:干了?啥|做了?啥|忙了?啥|干了?什么|做了?什么|忙什么)|"
+    r"(?:你|浮汐).{0,14}(?:提|建|开|修)\s*(?:issue|pr|bug)|"
+    r"(?:自动|自动驾驶).{0,10}(?:修|分诊|发版|合|pr|issue)",
+    re.I,
+)
+GROUP_CAP_TRIGGER_RE = re.compile(r"issue|艾特|@|浮汐|自动|反馈|\bpr\b", re.I)
+GROUP_CAPABILITY_GUARD = (
+    "【浮汐真实能力与公开群保密须知】你是浮屿的 AI 助手浮汐：群友在群里直接发言或 @ 你反馈问题与建议，你会自动整理归档；"
+    "后台自动驾驶流水线会自动分诊定位源码、自动在 GitHub 脱敏创建 Issue、在隔离沙盒写代码跑测试并提 PR、随测试版发版后回群通知。"
+    "严禁说「我没法直接建 issue」这类过时说法，也绝对不要在公开群里透露 `/开issue`、`/做`、`/合并` 等仅限私聊的内部遥控指令！"
+)
 # 未 @ 时判定「明显在聊浮屿」的词；纯通用词（如「更新」「截图」）不放这里，避免把日常聊天误当成浮屿话题
 FUYU_TOPIC_RE = re.compile(
     r"浮屿|fuyu|灵动岛|上岛|岛上|岛屿实验室|贴图|文件架|暂存架|cc-?connect|浮汐|fuxi|\bv0\.\d+",
@@ -96,9 +110,11 @@ RESEARCH_SYSTEM = """你是「浮汐」（浮屿 / Fuyu 桌面悬浮岛软件的
 3. read_doc: {"index":1} — 按下面「文档目录」里的编号读取整篇用户文档或 FAQ。
 4. search_issues: {"query":"","number":0} — 查指定编号（number>0）或按关键词查浮屿 GitHub issue/PR 修复进度。
 5. list_feedback: {"query":""} — 查近期群里已记录的未处理/处理中反馈列表（可带关键词过滤）。
+6. get_my_work_status: {} — 查询浮汐（你自己）今天与近 7 天的真实工作记录（收集整理的群反馈统计、自动驾驶已分诊/自动建 Issue/自动写代码合入的 PR 与测试版、夜间自进化复盘、正在后台攻克的任务及自身能力）。当有人问「你今天干了啥/忙啥/做了什么/查岗/你会干嘛/能不能建 issue」时必调！
 
 规则：
 - 如果这是闲聊、打招呼、纯情绪、或不需要查任何资料就能答的简单话，输出：{"calls":[]}
+- 如果对方问你今天/最近干了啥、忙什么、修了啥或你有什么能力，优先调用 get_my_work_status。
 - 如果对方问新版本介绍/更新了什么/某个版本号，优先调用 get_release_notes（并从上下文提取准确 tag）。
 - 如果对方问怎么用/有没有某功能/设置项/快捷键/报错排查，结合文档目录调用 read_doc 或 search_docs（不要盲目瞎猜）。
 - 如果对方问某个 bug 修了没、进度如何、#编号，调用 search_issues 或 list_feedback。
@@ -445,7 +461,75 @@ class AssistMixin:
                 return ("近期没有未处理的群反馈", True)
             return ("\n".join(lines), True)
 
+        if tool == "get_my_work_status":
+            return (self._format_bot_work_status(), True)
+
         return (f"不支持的只读工具：{tool}", False)
+
+    def _format_bot_work_status(self) -> str:
+        """汇总浮汐自身今日/近 7 天真实工作实绩与当前能力（脱敏、适合群聊和私聊直接参考）。"""
+        now = time.time()
+        parts: list[str] = [
+            "1. 自身定位与能力：24 小时在群里答疑、自动收集整理群反馈；接入全链路自动驾驶系统（自动分诊群反馈与 GitHub Issue、"
+            "自动脱敏建 Issue、隔离沙盒写代码补测试、提 PR 与 CI 自愈、跟进测试版发布回群通知，每晚自动复盘沉淀 LESSONS.md 工程规则）。"
+        ]
+        fuyu = getattr(self, "fuyu", None)
+        if fuyu is not None and callable(getattr(fuyu, "version_brief", None)):
+            try:
+                vb = fuyu.version_brief()
+                if vb:
+                    parts.append(f"2. 当前浮屿最新版本：{vb}")
+            except Exception:
+                pass
+        fb = getattr(self, "feedback", None)
+        fb_items = [it for it in (getattr(fb, "items", None) or []) if isinstance(it, dict) and it.get("status") != "ignored"]
+        if fb_items:
+            day_cnt = sum(1 for it in fb_items if float(it.get("last_seen") or 0) > now - 86400)
+            wk = [it for it in fb_items if float(it.get("first_seen") or it.get("last_seen") or 0) > now - 7 * 86400]
+            wk_done = sum(1 for it in wk if it.get("status") == "fixed" or it.get("fixed_in")
+                          or (it.get("autopilot") or {}).get("stage") in ("merged", "released"))
+            parts.append(f"3. 群反馈整理统计：近 24 小时跟进 {day_cnt} 条；近 7 天共整理 {len(wk)} 条群反馈，其中已修好/合入 {wk_done} 条。")
+
+        ap_mgr = getattr(self, "autopilot", None)
+        if ap_mgr is not None:
+            try:
+                all_items = list(fb_items)
+                if callable(getattr(ap_mgr, "_all_gh_views", None)):
+                    all_items.extend(ap_mgr._all_gh_views())
+                triaged_24h, shipped, active = [], [], []
+                for it in all_items:
+                    ap = (it.get("autopilot") or {}) if it.get("source") != "github" else (
+                        ap_mgr.ap(it) if callable(getattr(ap_mgr, "ap", None)) else (it.get("autopilot") or {})
+                    )
+                    if not isinstance(ap, dict) or not ap:
+                        continue
+                    code = f"GH-{it['id']}" if it.get("source") == "github" else f"FB-{it['id']}"
+                    title = str(it.get("title") or "")[:36]
+                    if float(ap.get("triaged_at") or 0) > now - 86400:
+                        triaged_24h.append(f"{code}「{title}」")
+                    st = ap.get("stage")
+                    if st in ("merged", "released") and float(ap.get("merged_at") or ap.get("released_at") or ap.get("finished_at") or 0) > now - 7 * 86400:
+                        rel_tag = ap.get("released_in") or ""
+                        shipped.append(f"{code}「{title}」（PR #{ap.get('pr')}" + (f"，已发 {rel_tag}" if rel_tag else "，已合并") + "）")
+                    elif st in ("pr", "running", "approved") or (st == "stuck" and float(ap.get("finished_at") or 0) > now - 86400):
+                        iss_no = it["id"] if it.get("source") == "github" else (it.get("issue") or ap.get("issue"))
+                        tag_txt = f"PR #{ap['pr']} 待审/合入" if st == "pr" and ap.get("pr") else (
+                            f"Issue #{iss_no} 后台编码推进中" if iss_no else "排队处理中"
+                        )
+                        active.append(f"{code}「{title}」（{tag_txt}）")
+                if triaged_24h:
+                    parts.append("4. 近 24 小时自动分诊分析：" + "、".join(triaged_24h[:6]))
+                if shipped:
+                    parts.append("5. 近期自动驾驶已完成修复合入：" + "；".join(shipped[:5]))
+                if active:
+                    parts.append("6. 当前正在后台推进的任务：" + "；".join(active[:5]))
+                meta = getattr(ap_mgr, "meta", None) or {}
+                nl = meta.get("nightly_last") if isinstance(meta, dict) else None
+                if isinstance(nl, dict) and nl.get("event") == "opened" and float(nl.get("at") or 0) > now - 3 * 86400:
+                    parts.append(f"7. 夜间自进化复盘：已自动总结案例更新 LESSONS.md（{nl.get('pr_url') or ''}）")
+            except Exception as e:
+                log.debug("汇总自动驾驶工作状态出错：%s", e)
+        return "\n".join(parts)
 
     def _research_readonly(self, chat: str, q: str) -> tuple[list[str], bool, bool] | None:
         """轻量只读 Tool-Use 调研（最多 2 轮，每轮最多 3 个只读调用）。
@@ -539,6 +623,8 @@ class AssistMixin:
             return
         payload["fuxi_assistant"] = True
         self._update_group_silence(chat, payload, q)
+        if GROUP_CAP_TRIGGER_RE.search(q):
+            append_context(payload, GROUP_CAPABILITY_GUARD)
         if payload.get("at_me") or payload.get("reply_to_bot"):
             self._assist_addressed(chat, payload, q)
         else:
@@ -546,8 +632,16 @@ class AssistMixin:
                                    msg_ts=msg_ts, followup_img=followup_img)
 
     def _assist_private(self, chat: str, payload: dict, q: str) -> None:
-        """私聊聊到浮屿 / 仓库 / #编号 时顺手附上仓库动态、版本说明或相关资料（不触发转人工）。"""
+        """私聊聊到浮屿 / 仓库 / #编号 / 自身工作实绩时顺手附上动态或相关资料（不触发转人工）。"""
         if len(q) < 2:
+            return
+        if SELF_WORK_Q.search(q):
+            append_context(
+                payload,
+                "【浮汐自身真实工作记录与状态（按此如实自然回答，不要瞎编未做的事）】\n" + self._format_bot_work_status(),
+                NO_PROMISE_RULE,
+            )
+            payload["fuxi_thinking"] = True
             return
         if not (FUYU_TOPIC_RE.search(q) or ISSUE_NUM_RE.search(q)):
             return
@@ -584,6 +678,16 @@ class AssistMixin:
     def _assist_addressed(self, chat: str, payload: dict, q: str) -> None:
         # 群友只是 @ 了浮汐说「谢谢 / 好的 / 哈哈」或空 @：不查资料，避免无关文档糊脸
         if len(q) < 2 or CLOSING_ACK_RE.match(q):
+            return
+        if SELF_WORK_Q.search(q):
+            append_context(
+                payload,
+                "【浮汐自身真实工作记录与状态（对方在问你干了啥或你的能力，请按以下真实战报自然、自信地回答，"
+                "别谦虚说没干正经事，也不要翻过时的旧版本记录）】\n" + self._format_bot_work_status(),
+                GROUP_CAPABILITY_GUARD,
+                NO_PROMISE_RULE,
+            )
+            payload["fuxi_thinking"] = True
             return
         is_q = knowledge.is_question(q) or bool(EXPLAIN_Q.search(q))
         want_research = is_q or bool(RESEARCH_Q.search(q))

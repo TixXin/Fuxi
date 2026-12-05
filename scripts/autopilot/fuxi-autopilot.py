@@ -69,7 +69,8 @@ OWNER_MAX_DIFF_LINES = 3000
 AUTO_MERGE_LINES = 300
 AUTO_MERGE_FILES = 8
 TRIAGE_TIMEOUT = 20 * 60
-IMPL_TIMEOUT = 45 * 60
+IMPL_TIMEOUT = 60 * 60
+WRAPUP_TIMEOUT = 15 * 60
 TEST_TIMEOUT = 40 * 60
 NAME_PREFIX = re.compile(r"^(\d{1,2}:\d{2})\s*[^：:]{1,24}[：:]")
 
@@ -277,6 +278,10 @@ def ensure_keychain(logf: str | None = None) -> None:
 
 class AuthNeeded(RuntimeError):
     """隔离用户 agy 登录态失效：暂停领活并回退队列，绝不误标条目为 stuck。"""
+
+
+class AgyTimeout(RuntimeError):
+    """agy 执行单轮超时（rc=3 / 124）：若已写完代码或已提交则自动衔接快速收尾，不直接丢弃成果。"""
 
 
 AUTH_ERR_RE = re.compile(
@@ -539,8 +544,37 @@ def repo_context(repo: str, n: int, logf: str) -> str:
     return "\n".join(parts)
 
 
-def auto_checkout(name: str, branch: str | None, logf: str, from_remote: bool = False) -> str:
-    """在隔离用户的克隆里准备工作区：分诊用 detached，修复用新分支；from_remote 时接着 GitHub 上这个分支继续（修 CI）。"""
+def sync_coverage_table(logf: str | None = None) -> None:
+    """将主工作区的回归页覆盖率表同步进隔离克隆，避免 fuxiauto 退回引用图误跑全部 126 个回归页。"""
+    src = os.path.join(HOME, "Desktop", "projects", "Fuyu", ".git", "fuyu-regression-coverage.json")
+    if not os.path.isfile(src) or not os.path.isdir(os.path.join(AUTO_CLONE, ".git")):
+        return
+    try:
+        os.makedirs(INBOX, mode=0o755, exist_ok=True)
+        stage = os.path.join(INBOX, "_fuyu-regression-coverage.json")
+        dst = os.path.join(AUTO_CLONE, ".git", "fuyu-regression-coverage.json")
+        rc, out = as_auto(["stat", "-f", "%m", dst], timeout=10)
+        dst_mtime = int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
+        if int(os.path.getmtime(src)) <= dst_mtime:
+            return
+        shutil.copy2(src, stage)
+        os.chmod(stage, 0o644)
+        as_auto(["cp", stage, dst], timeout=30, logf=logf)
+        os.remove(stage)
+    except OSError:
+        pass
+
+
+def wt_has_uncommitted(wt: str, logf: str | None = None) -> bool:
+    if not os.path.isdir(wt):
+        return False
+    rc, out = as_auto(["git", "status", "--porcelain"], cwd=wt, timeout=30, logf=logf)
+    return rc == 0 and bool((out or "").strip())
+
+
+def auto_checkout(name: str, branch: str | None, logf: str, from_remote: bool = False,
+                  allow_resume: bool = False) -> str:
+    """在隔离用户的克隆里准备工作区：分诊用 detached，修复用新分支；allow_resume 为真时保留上一轮超时留下的已完成改动。"""
     wt = os.path.join(AUTO_WT, name)
     if not os.path.isdir(os.path.join(AUTO_CLONE, ".git")):
         rc, out = as_auto(["git", "clone", "--filter=blob:none", f"https://github.com/{REPO}.git", AUTO_CLONE],
@@ -550,6 +584,13 @@ def auto_checkout(name: str, branch: str | None, logf: str, from_remote: bool = 
     rc, out = as_auto(["git", "fetch", "-q", "origin", "main"], cwd=AUTO_CLONE, timeout=600, logf=logf)
     if rc != 0:
         raise RuntimeError(f"fetch 失败：{out[-300:]}")
+    sync_coverage_table(logf)
+    if allow_resume and branch and not from_remote and os.path.isdir(wt):
+        rc_b, cur_b = as_auto(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=wt, timeout=15)
+        if rc_b == 0 and cur_b.strip() == branch and not notes_of(wt):
+            if wt_has_uncommitted(wt, logf) or auto_commits(wt, logf) > 0:
+                log(f"检测到 {wt} 保留有上一轮未走完的改动，直接复用现有工作区继续收尾")
+                return wt
     base = "origin/main"
     if branch and from_remote:
         rc, out = as_auto(["git", "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
@@ -654,8 +695,21 @@ def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, 
         args += ["--json-schema", dst]
     res: dict = {}
     live = live or CUR_LIVE
+    t0 = time.monotonic()
+    last_ev = [t0]
+    stop_hb = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_hb.wait(30.0):
+            if live and (time.monotonic() - last_ev[0]) >= 28.0:
+                el = int(time.monotonic() - t0)
+                live.say(f"⏳ agy 正在后台执行编译或测试子任务（已运行 {el // 60}m{el % 60:02d}s）…")
+
+    hb = threading.Thread(target=_heartbeat, name="agy-hb", daemon=True)
+    hb.start()
 
     def on_line(line: str) -> None:
+        last_ev[0] = time.monotonic()
         try:
             ev = json.loads(line)
         except ValueError:
@@ -669,11 +723,16 @@ def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, 
             if text:
                 live.line(text)
 
-    rc, out = as_auto(args, cwd=cwd, timeout=timeout, logf=logf, on_line=on_line)
+    try:
+        rc, out = as_auto(args, cwd=cwd, timeout=timeout, logf=logf, on_line=on_line)
+    finally:
+        stop_hb.set()
     if rc != 0 or res.get("status") != "SUCCESS":
         err_tail = (res.get("error") or res.get("response") or out)[-400:]
         if AUTH_ERR_RE.search(err_tail) or AUTH_ERR_RE.search(out[-1000:]):
             raise AuthNeeded(f"agy 未登录或认证过期：{err_tail[-200:]}")
+        if rc in (3, 124) or "timed out" in (res.get("error") or "").lower():
+            raise AgyTimeout(f"agy 超时（rc={rc}）：{err_tail[-240:]}")
         raise RuntimeError(f"agy 失败（rc={rc}）：{(res.get('response') or out)[-400:]}")
     return res
 
@@ -754,11 +813,15 @@ def triage(it: dict, q: dict, st: dict) -> dict | None:
                      slug, _triage, it, q, st)
 
 
-def maybe_reply_github_issue(it: dict, t: dict, g: str, logf: str, existing_comments: list[dict] | None = None) -> None:
-    """GitHub Issue 分诊为 needs_info / reply / duplicate 时，自动在对应 Issue 下回复并打标签（幂等防重复）。"""
+def maybe_reply_github_issue(it: dict, t: dict, g: str, logf: str,
+                             existing_comments: list[dict] | None = None,
+                             decided: dict | None = None) -> None:
+    """GitHub Issue 分诊完成后自动礼貌首评（覆盖 needs_info / reply / duplicate 及 auto_fix / propose 接单说明，幂等防重复）。"""
     if DRY or item_source(it) != "github":
         return
     ap = it.get("autopilot") or {}
+    if ap.get("gh_replied") and g not in ("needs_info",):
+        return
     if ap.get("gh_replied") and not ap.get("triaged_at"):
         return
     num = int(it["id"])
@@ -782,6 +845,15 @@ def maybe_reply_github_issue(it: dict, t: dict, g: str, logf: str, existing_comm
         text = draft
         label = "duplicate"
         kind = "duplicate"
+    elif g in ("auto_fix", "propose"):
+        draft = (t.get("reply_draft") or "").strip()
+        if draft:
+            text = draft
+        elif g == "auto_fix" or (decided or {}).get("verdict") == "go":
+            text = "感谢反馈！已定位相关代码并排入处理队列，后续测试版发布后会在这里同步更新说明。"
+        else:
+            text = "感谢反馈！已记录并转交维护者评估范围与方案，后续有进展会在这里同步。"
+        kind = "ack"
     if not text or len(text) > 800 or UNSAFE_GH_REPLY.search(text):
         return
     # 防止模型在评论里输出指向非本仓库的可疑外链
@@ -809,6 +881,8 @@ def _is_bot_or_auto_comment(c: dict) -> bool:
     if login.endswith("[bot]"):
         return True
     if "感谢反馈！为了更准确复现和定位" in body or "已在测试版 **" in body or "<!-- released:" in body:
+        return True
+    if "已定位相关代码并排入处理队列" in body or "已记录并转交维护者评估范围与方案" in body:
         return True
     return False
 
@@ -883,7 +957,7 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
     post_event(n, "triage", source=src, triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL,
                decided=decided or {}, **extra_ev)
     if src == "github":
-        maybe_reply_github_issue(it, t, g, logf, existing_comments=live_comments)
+        maybe_reply_github_issue(it, t, g, logf, existing_comments=live_comments, decided=decided)
     log(f"{code} 分诊：{t.get('decision')} → {g} {why}")
     zh = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要补充信息", "reply": "回复就行", "ignore": "不用处理"}
     log(f"结论：{zh.get(g, g)}" + (f"（规则拦下：{'；'.join(why)}）" if why else "") + f"。{t.get('reason', '')[:200]}")
@@ -965,14 +1039,49 @@ class Stuck(Exception):
     pass
 
 
-def implement_round(it: dict, q: dict, t: dict, wt: str, inbox: str, issue: int, extra: str, logf: str) -> None:
+WRAPUP_EXTRA = (
+    "## 紧急收尾提交（重要！不要重跑全量测试）\n\n"
+    "当前工作区（`git status`）里**已经包含上一轮写完并通过了单测的全部代码改动**（上一轮只是在最后跑全量门禁时超时，还没执行 `git commit`）。\n"
+    "请你：\n"
+    "1. 先跑 `git status --short` 和 `git diff --stat` 核对当前工作区里的既有改动，**不要推倒重写**；\n"
+    "2. 只做最小快速校验（`pnpm exec tsc --noEmit`、对修改过的 TS/TSX 文件跑 `pnpm exec eslint <修改的文件>`，确认没有留下注释或超行数）；"
+    "**严禁运行 `pnpm check`、`pnpm build`、`cargo clippy --all-targets` 或全量 `pnpm test:changed`**（外层守护进程会在你退出后专门跑全套检查）；\n"
+    "3. 立即执行 `git add` 并 `git commit`（按上方规则第 5 条写全英文标题、`Verified:`、`Siblings checked:`、中英文 `Release note:` 与 `Refs #{issue}`），提交完立刻结束对话！"
+)
+
+
+def implement_round(it: dict, q: dict, t: dict, wt: str, inbox: str, issue: int, extra: str, logf: str,
+                    timeout: int = IMPL_TIMEOUT) -> None:
     note = (it.get("autopilot") or {}).get("note") or "（无）"
     prompt = render("implement.md", repo=q["repo"], code=item_code(it), issue=issue, branch=item_branch(it),
                     inbox=inbox, note=note, deny="、".join(q.get("deny_paths") or []),
                     title_en=t.get("title_en") or "fix: ...", release_note=t.get("release_note") or "…",
                     release_note_en=t.get("release_note_en") or "…", extra=extra)
     try:
-        agy_json(prompt, wt, inbox, IMPL_MODEL, None, IMPL_TIMEOUT, logf)
+        agy_json(prompt, wt, inbox, IMPL_MODEL, None, timeout, logf)
+    except AuthNeeded:
+        raise
+    except AgyTimeout as e:
+        if auto_commits(wt, logf) > 0:
+            log("agy 末尾超时，但已完成本地 git commit，直接衔接外层门禁校验")
+            return
+        if wt_has_uncommitted(wt, logf) and timeout > WRAPUP_TIMEOUT:
+            log("agy 在内部检查阶段超时，检测到工作区已有完整未提交修改，启动 15 分钟快速收尾提交")
+            wrap_prompt = render(
+                "implement.md", repo=q["repo"], code=item_code(it), issue=issue, branch=item_branch(it),
+                inbox=inbox, note=note, deny="、".join(q.get("deny_paths") or []),
+                title_en=t.get("title_en") or "fix: ...", release_note=t.get("release_note") or "…",
+                release_note_en=t.get("release_note_en") or "…", extra=WRAPUP_EXTRA,
+            )
+            try:
+                agy_json(wrap_prompt, wt, inbox, IMPL_MODEL, None, WRAPUP_TIMEOUT, logf)
+                if auto_commits(wt, logf) > 0:
+                    return
+            except AuthNeeded:
+                raise
+            except Exception as e2:
+                raise Stuck(f"{e}；快速收尾提交仍失败：{e2}") from None
+        raise Stuck(str(e)) from None
     except RuntimeError as e:
         raise Stuck(str(e)) from None
 
@@ -1710,7 +1819,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
         os.chmod(os.path.join(inbox, "triage.json"), 0o644)
         ensure_keychain(logf)
         log(f"issue #{issue}，准备工作区 {branch}")
-        wt = auto_checkout(slug, branch, logf)
+        wt = auto_checkout(slug, branch, logf, allow_resume=True)
         log("装依赖（pnpm install）")
         rc, out = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800, logf=logf,
                           on_line=live_line)
@@ -1721,9 +1830,16 @@ def _work(it: dict, q: dict, st: dict) -> None:
         zh_note, en_note = "", ""
         vis_png, vis_page = "", ""
         files, lines, diff = [], 0, ""
+        resumed_uncommitted = auto_commits(wt, logf) == 0 and wt_has_uncommitted(wt, logf)
+        if resumed_uncommitted:
+            extra = WRAPUP_EXTRA
         for rnd in (1, 2):
-            log(f"第 {rnd} 轮：agy 写代码（{IMPL_MODEL}）")
-            implement_round(it, q, t, wt, inbox, issue, extra, logf)
+            if rnd == 1 and auto_commits(wt, logf) > 0 and not wt_has_uncommitted(wt, logf):
+                log("复用工作区已有的本地提交，直接进入外层门禁校验")
+            else:
+                round_to = WRAPUP_TIMEOUT if (rnd == 1 and resumed_uncommitted) else IMPL_TIMEOUT
+                log(f"第 {rnd} 轮：agy {'快速收尾提交' if (rnd == 1 and resumed_uncommitted) else '写代码'}（{IMPL_MODEL}）")
+                implement_round(it, q, t, wt, inbox, issue, extra, logf, timeout=round_to)
             if not auto_commits(wt, logf):
                 raise Stuck(notes_of(wt) or "agent 没有提交任何修改，也没留说明")
             log("跑本地全套门禁：pnpm check + pnpm test:changed")

@@ -588,6 +588,53 @@ class AssistTest(unittest.TestCase):
     def test_clean_question_words(self):
         self.assertNotIn("么用", kn.tokens(kn.clean("截图怎么用")))
 
+    def test_bot_work_status_injected_when_asked_what_did_you_do_and_group_capability_guard(self):
+        now = time.time()
+        b = assist_bridge()
+        b.fuyu.version_brief.return_value = "正式版 v0.3.15；测试版 v0.3.16-beta.3"
+        b.feedback = mock.Mock()
+        b.feedback.items = [
+            {
+                "id": 51, "title": "右键菜单风格不搭且没有暗黑模式", "status": "fixed",
+                "first_seen": now - 3600, "last_seen": now - 3000, "issue": 1452,
+                "autopilot": {"stage": "released", "pr": 1454, "released_in": "v0.3.16-beta.3",
+                              "triaged_at": now - 3500, "released_at": now - 1800},
+            },
+            {
+                "id": 52, "title": "待办支持上传图片并OCR识别", "status": "known",
+                "first_seen": now - 2000, "last_seen": now - 1900, "issue": 1467,
+                "autopilot": {"stage": "running", "issue": 1467, "triaged_at": now - 1800},
+            },
+        ]
+        b.autopilot = mock.Mock()
+        b.autopilot._all_gh_views.return_value = [
+            {
+                "source": "github", "id": 1468, "title": "是否考虑增加岛上提醒与操作功能",
+                "autopilot": {"stage": "approved", "triaged_at": now - 900},
+            }
+        ]
+        b.autopilot.ap.side_effect = lambda it: it.get("autopilot") or {}
+        b.autopilot.meta = {"nightly_last": {"event": "opened", "at": now - 600, "pr_url": "https://github.com/TixXin/Fuyu/pull/1466"}}
+
+        # 群里查岗「你今天都干了啥」：即便调研器挂了，也确定性注入真实自动驾驶战报，不触发「没找到答案」转人工
+        b.kernel.complete.side_effect = RuntimeError("调研超时")
+        p = payload("@浮汐 你今天都干了啥", at=True)
+        b._assist("g@chatroom", p)
+        ctx = p.get("fuxi_context", "")
+        self.assertIn("PR #1454", ctx)
+        self.assertIn("v0.3.16-beta.3", ctx)
+        self.assertIn("FB-52", ctx)
+        self.assertIn("GH-1468", ctx)
+        self.assertIn("LESSONS.md", ctx)
+        self.assertIn("严禁说「我没法直接建 issue」", ctx)
+        self.assertEqual(len(b.handoffs), 0)
+
+        # 未 @ 提及提 issue 时（如主人在群里引导「有想法可以直接在群里说 艾特 或者提 issue」），挂上保密与能力须知但不抢话
+        p2 = payload("有想法可以直接在群里说 艾特 或者提 issue", at=False)
+        b._assist("g@chatroom", p2)
+        self.assertFalse(p2.get("at_me"))
+        self.assertIn("绝对不要在公开群里透露 `/开issue`", p2.get("fuxi_context", ""))
+
 
 class BootCatchupTest(unittest.TestCase):
     def _bridge(self, tmp):

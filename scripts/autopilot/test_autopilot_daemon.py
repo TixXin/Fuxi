@@ -478,6 +478,60 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
         finally:
             DAEMON.as_auto = orig_as_auto
 
+    def test_timeout_wrapup_recovery_and_propose_issue_first_touch_reply(self):
+        orig_agy_json = DAEMON.agy_json
+        orig_auto_commits = DAEMON.auto_commits
+        orig_wt_uncommitted = DAEMON.wt_has_uncommitted
+        orig_run = DAEMON.run
+        orig_post = DAEMON.post_event
+        orig_dry = DAEMON.DRY
+        try:
+            agy_calls = []
+
+            def fake_agy_json(prompt, cwd, inbox, model, schema, timeout, logf, live=None):
+                agy_calls.append((prompt, timeout))
+                if len(agy_calls) == 1:
+                    raise DAEMON.AgyTimeout("agy 超时（rc=3）：waiting on pnpm check")
+                return {"status": "SUCCESS"}
+
+            DAEMON.agy_json = fake_agy_json
+            DAEMON.wt_has_uncommitted = lambda wt, logf=None: True
+            DAEMON.auto_commits = lambda wt, logf=None: 0 if len(agy_calls) < 2 else 1
+
+            with tempfile.TemporaryDirectory() as d:
+                logf = os.path.join(d, "impl.log")
+                it = {"id": 52, "source": "feedback", "autopilot": {"note": "开工"}}
+                t = {"title_en": "feat(todos): ocr", "release_note": "待办图片", "release_note_en": "Todo OCR"}
+                DAEMON.implement_round(it, {"repo": "TixXin/Fuyu", "deny_paths": []}, t, d, d, 1467, "", logf)
+            self.assertEqual(len(agy_calls), 2, "首次 rc=3 超时且工作区有改动时应自动衔接快速收尾轮")
+            self.assertEqual(agy_calls[1][1], DAEMON.WRAPUP_TIMEOUT)
+            self.assertIn("紧急收尾提交", agy_calls[1][0])
+
+            # GitHub Issue propose 分诊后即时礼貌首评
+            gh_runs, gh_events = [], []
+            DAEMON.DRY = False
+            DAEMON.run = lambda args, **kw: (gh_runs.append(args) or (0, ""))
+            DAEMON.post_event = lambda n, ev, **kw: gh_events.append((n, ev, kw))
+            DAEMON.maybe_reply_github_issue(
+                {"id": 1468, "source": "github", "autopilot": {}},
+                {"reply_draft": "感谢建议！其中几项目前已经支持，其余已纳入评估。"},
+                "propose",
+                "/tmp/gh1468.log",
+                existing_comments=[],
+                decided={"verdict": "go"},
+            )
+            self.assertEqual(len(gh_runs), 1)
+            self.assertIn("issue", gh_runs[0])
+            self.assertEqual(gh_events[0][1], "gh_replied")
+            self.assertEqual(gh_events[0][2]["kind"], "ack")
+        finally:
+            DAEMON.agy_json = orig_agy_json
+            DAEMON.auto_commits = orig_auto_commits
+            DAEMON.wt_has_uncommitted = orig_wt_uncommitted
+            DAEMON.run = orig_run
+            DAEMON.post_event = orig_post
+            DAEMON.DRY = orig_dry
+
 
 if __name__ == "__main__":
     unittest.main()

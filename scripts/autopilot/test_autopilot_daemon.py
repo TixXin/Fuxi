@@ -536,6 +536,22 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
             summary = DAEMON.summarize_test_failures(noisy, tail=300)
             self.assertIn("✗ agent-alerts.html", summary)
             self.assertIn("过了设定时间还在等", summary)
+
+            # launchd plist 必须开启 Interactive ProcessType 与 LegacyTimers，防止后台计时器合并导致动画回归页假红
+            with tempfile.TemporaryDirectory() as d:
+                orig_work, orig_logs, orig_plist = DAEMON.WORK, DAEMON.LOGS, DAEMON.PLIST
+                try:
+                    DAEMON.WORK = os.path.join(d, "work")
+                    DAEMON.LOGS = os.path.join(d, "logs")
+                    DAEMON.PLIST = os.path.join(d, "com.fuxi.autopilot.plist")
+                    DAEMON.run = lambda args, **kw: (0, "")
+                    DAEMON.install()
+                    with open(DAEMON.PLIST, encoding="utf-8") as pf:
+                        plist_xml = pf.read()
+                    self.assertIn("<key>ProcessType</key><string>Interactive</string>", plist_xml)
+                    self.assertIn("<key>LegacyTimers</key><true/>", plist_xml)
+                finally:
+                    DAEMON.WORK, DAEMON.LOGS, DAEMON.PLIST = orig_work, orig_logs, orig_plist
         finally:
             DAEMON.agy_json = orig_agy_json
             DAEMON.auto_commits = orig_auto_commits

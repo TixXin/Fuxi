@@ -1941,6 +1941,9 @@ def _work(it: dict, q: dict, st: dict) -> None:
             )
             max_lines = OWNER_MAX_DIFF_LINES if is_owner_or_large else MAX_DIFF_LINES
             if lines > max_lines:
+                if rnd < MAX_IMPL_ROUNDS:
+                    extra = f"## 改动行数超限（当前 {lines} 行，上限 {max_lines} 行），请精简无关或冗余改动后再提交"
+                    continue
                 raise Stuck(f"改动 {lines} 行，超过 {max_lines} 行上限")
             vis_png, vis_page = visual_diff.generate_before_after(sys.modules[__name__], slug, wt, branch, files, logf)
             enrichment = visual_diff.build_review_enrichment(sys.modules[__name__], diff, vis_page, logf)
@@ -2214,6 +2217,8 @@ def install() -> None:
 <plist version="1.0"><dict>
   <key>Label</key><string>com.fuxi.autopilot</string>
   <key>ProgramArguments</key><array><string>{py}</string><string>{dst}/fuxi-autopilot.py</string><string>run</string></array>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>LegacyTimers</key><true/>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>

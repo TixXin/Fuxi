@@ -551,7 +551,43 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
                     self.assertIn("<key>ProcessType</key><string>Interactive</string>", plist_xml)
                     self.assertIn("<key>LegacyTimers</key><true/>", plist_xml)
                 finally:
-                    DAEMON.WORK, DAEMON.LOGS, DAEMON.PLIST = orig_work, orig_logs, orig_plist
+                    DAEMON.WORK, DAEMON.LOGS, orig_plist_unused = orig_work, orig_logs, orig_plist
+                    DAEMON.PLIST = orig_plist
+
+            # review() 必须注入可信控制面 approval 拍板上下文，避免 propose 经主人/决策放行后被审查误判越权
+            orig_claude_json = DAEMON.claude_json
+            captured_review = []
+            try:
+                DAEMON.claude_json = lambda sys_p, body, schema, logf, **kw: (
+                    captured_review.append((sys_p, body)) or {"verdict": "approve", "summary": "ok", "problems": [], "suspicious": False}
+                )
+                rv = DAEMON.review(
+                    {"title": "待办图片", "detail": "支持 OCR", "autopilot": {"gate": "propose", "go": True, "decided_go": False, "note": "都按你推荐的来"}},
+                    {"decision": "propose", "product_call": True},
+                    "check ok",
+                    "diff --git a/x b/x",
+                    "/tmp/rv.log",
+                )
+                self.assertEqual(rv["verdict"], "approve")
+                self.assertIn('"approved_scope_or_note": "都按你推荐的来"', captured_review[0][1])
+                self.assertIn('"go": true', captured_review[0][1])
+            finally:
+                DAEMON.claude_json = orig_claude_json
+
+            # visual_diff.pick_regression_page 优先匹配直接修改的回归页或所属 feature 页，而非字母序第一页
+            class FakeVisM:
+                @staticmethod
+                def as_auto(args, **kw):
+                    return 0, "  页 agent-alert-card.html\n  页 timer.html\n  页 todo-island.html\n"
+
+            self.assertEqual(
+                visual_diff.pick_regression_page(FakeVisM, "/tmp", "/tmp/v.log", files=["src/features/todos/api.ts", "tests/regression/todo-island.tsx"]),
+                "todo-island.html",
+            )
+            self.assertEqual(
+                visual_diff.pick_regression_page(FakeVisM, "/tmp", "/tmp/v.log", files=["src/features/todos/island/TodoIslandRow.tsx"]),
+                "todo-island.html",
+            )
         finally:
             DAEMON.agy_json = orig_agy_json
             DAEMON.auto_commits = orig_auto_commits

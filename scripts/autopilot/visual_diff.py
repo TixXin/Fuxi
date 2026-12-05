@@ -48,13 +48,33 @@ def needs_visual_diff(files: list[str]) -> bool:
     )
 
 
-def pick_regression_page(m, wt: str, logf: str) -> str:
+def pick_regression_page(m, wt: str, logf: str, files: list[str] | None = None) -> str:
     rc, out = m.as_auto(["pnpm", "test:changed", "--dry-run", "--since", "origin/main"],
                         cwd=wt, timeout=120, logf=logf)
     if rc != 0:
         return ""
-    hits = PAGE_LINE_RE.findall(out or "")
-    return hits[0].strip() if hits else ""
+    hits = [h.strip() for h in PAGE_LINE_RE.findall(out or "") if h.strip()]
+    if not hits:
+        return ""
+    for f in files or []:
+        if f.startswith("tests/regression/") and not f.startswith("tests/regression/snapshots/") and f.endswith((".tsx", ".ts", ".html")):
+            stem = os.path.splitext(os.path.basename(f))[0]
+            for h in hits:
+                if h == f"{stem}.html" or h.startswith(f"{stem}.html?"):
+                    return h
+    feats: list[str] = []
+    for f in files or []:
+        parts = f.split("/")
+        if len(parts) >= 3 and parts[0] == "src" and parts[1] in ("features", "windows"):
+            tok = parts[2].lower()
+            for cand in (tok, tok.rstrip("s")):
+                if len(cand) >= 3 and cand not in feats:
+                    feats.append(cand)
+    for cand in feats:
+        for h in hits:
+            if h.startswith(cand):
+                return h
+    return hits[0]
 
 
 def _capture_page_png(m, wt: str, page: str, out_png: str, logf: str) -> bool:
@@ -75,7 +95,7 @@ def generate_before_after(m, slug: str, wt: str, branch: str, files: list[str], 
     """生成 (拼图路径, 对应回归页名)；不满足条件或截图失败时优雅降级返回 ('', '')，不阻断主流程。"""
     if not needs_visual_diff(files) or not shutil.which("ffmpeg"):
         return "", ""
-    page = pick_regression_page(m, wt, logf)
+    page = pick_regression_page(m, wt, logf, files=files)
     if not page:
         return "", ""
     os.makedirs(m.AUTO_OUT, exist_ok=True)

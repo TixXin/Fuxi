@@ -1447,8 +1447,20 @@ def claude_json(prompt: str, body: str, schema_file: str, logf: str, timeout: in
 
 
 def review(it: dict, t: dict, tests: str, diff: str, logf: str, enrichment: str = "") -> dict:
+    ap = it.get("autopilot") or {}
+    approval = {
+        "gate": ap.get("gate") or "",
+        "go": bool(ap.get("go")),
+        "decided_by_agent": bool(ap.get("decided_go")),
+        "approved_scope_or_note": ap.get("note") or "",
+        "decided_reason": ap.get("decided_reason") or "",
+    }
     extra_sec = f"\n\n{enrichment}" if enrichment else ""
-    body = (f"# 反馈与分诊\n{json.dumps({'title': it.get('title'), 'detail': it.get('detail'), 'triage': t}, ensure_ascii=False)}"
+    meta_json = json.dumps(
+        {"title": it.get("title"), "detail": it.get("detail"), "triage": t, "approval": approval},
+        ensure_ascii=False,
+    )
+    body = (f"# 反馈、分诊与开工拍板\n{meta_json}"
             f"\n\n# 自测\n{tests[-1500:]}{extra_sec}\n\n# 提交说明与 diff\n{diff[:140000]}")
     v = claude_json(render("review.md", repo=REPO), body, "review.schema.json", logf)
     if not v or v.get("verdict") not in ("approve", "request_changes", "reject"):
@@ -1950,10 +1962,14 @@ def _work(it: dict, q: dict, st: dict) -> None:
             log(f"交叉审查：Claude 读 diff 与契约/调用链证据（{len(files)} 个文件，{lines} 行）")
             rv = review(it, t, f"{tests}\n{red_summary}".strip(), diff, logf, enrichment=enrichment)
             log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
-            if rv.get("suspicious") or rv["verdict"] == "reject":
-                raise Stuck(f"交叉审查拒绝：{rv.get('summary')}")
-            if rv["verdict"] == "request_changes" and rnd < MAX_IMPL_ROUNDS:
-                extra = "## 审查意见，逐条处理后再提交\n\n" + "\n".join(f"- {p}" for p in rv.get("problems") or [])
+            if rv.get("suspicious"):
+                raise Stuck(f"交叉审查拦截可疑改动：{rv.get('summary')}")
+            if rv["verdict"] in ("request_changes", "reject") and rnd < MAX_IMPL_ROUNDS:
+                probs = "\n".join(f"- {p}" for p in (rv.get("problems") or []))
+                extra = (
+                    f"## 交叉审查未通过（{rv['verdict']}：{rv.get('summary') or ''}），请逐条彻底修复后再提交\n\n"
+                    f"{probs}"
+                ).strip()
                 continue
             break
         if rv.get("verdict") != "approve":
@@ -2020,7 +2036,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
         notify_auth_needed(st, str(e))
     except Stuck as e:
         msg = str(e)
-        hard_stop = msg.startswith(("改到了禁区", "交叉审查拒绝")) or bool(notes_of(os.path.join(AUTO_WT, slug)))
+        hard_stop = msg.startswith(("改到了禁区", "交叉审查拦截可疑改动")) or bool(notes_of(os.path.join(AUTO_WT, slug)))
         cur_retries = int((it.get("autopilot") or {}).get("auto_retries") or 0)
         if not hard_stop and cur_retries < MAX_AUTO_RETRIES:
             log(f"{code} 本周期未收敛（{msg[:120]}），静默排入自动重跑（第 {cur_retries + 1}/{MAX_AUTO_RETRIES} 次，不打扰主人）")

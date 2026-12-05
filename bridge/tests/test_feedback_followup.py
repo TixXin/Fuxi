@@ -11,7 +11,7 @@ from unittest import mock
 from fuxi_bridge import events, settings
 from fuxi_bridge import feedback as fb
 
-NOW = time.mktime((2026, 11, 28, 17, 1, 44, 0, 0, -1))
+NOW = time.time() - 3600
 CHAT = "g@chatroom"
 
 

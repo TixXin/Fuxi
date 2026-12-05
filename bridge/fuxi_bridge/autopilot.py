@@ -470,6 +470,8 @@ class Autopilot:
             )
         if ap.get("stage") in ("stuck", "merged", "closed", "released"):
             return False
+        if float(ap.get("retry_after") or 0) > now:
+            return False
         if ap.get("go"):
             return True
         return self.mode() in FIXING and ap.get("gate") == "auto_fix" and it.get("status") in ("new", "known", "reopened")
@@ -1128,6 +1130,16 @@ class Autopilot:
                 hint = (f"要人接手就看 {it.get('html_url') or f'issue #{iid}'}，或补充说明后 /做 {ref} 再试一次。"
                         if is_gh else f"要人接手就 fuxi-fb claim {iid}，或补充说明后 /做 {iid} 再试一次。")
                 self._notify(it, f"🤖 {code} 没修成：{ap['stuck']}\n{hint}", now)
+            elif ev == "retry_hold":
+                cur_ap = self.ap(it)
+                retries = int(cur_ap.get("auto_retries") or 0) + 1
+                ap = self._set(
+                    it, **base_extra, stage="approved", go=True, started_at=None, stuck=None,
+                    auto_retries=retries, retry_after=now + 120,
+                    last_retry_reason=_clip(body.get("reason"), 300),
+                )
+                if not is_gh:
+                    self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
             elif ev == "auth_hold":
                 cur_ap = self.ap(it)
                 if cur_ap.get("stage") == "pr":
@@ -1625,6 +1637,7 @@ class Autopilot:
         keep_note = _clip(raw_note, 300) if raw_note else (ap.get("note") or "")
         self._set(
             it, go=True, rejected=False, author_capped=False, decided_go=False,
-            started_at=None, stuck=None, note=keep_note, stage="approved",
+            started_at=None, stuck=None, auto_retries=0, retry_after=None,
+            note=keep_note, stage="approved",
         )
         return f"好，{code} 排上了，Mac 几分钟内开工，出了 draft PR 告诉你。"

@@ -903,6 +903,15 @@ class V3AndV4FactoryTest(unittest.TestCase):
         b.autopilot.beta({"event": "auth_needed", "text": "fuxiauto 未登录"}, now=NOW + 90)
         self.assertIn("暂停领活", b.sent[-1])
 
+        # retry_hold 静默重排（不发「没修成」打扰主人，2 分钟冷却后自动回 work 队列）
+        sent_before = len(b.sent)
+        b.autopilot.record(52, {"event": "start", "branch": "autopilot/fb-52"}, now=NOW + 100)
+        b.autopilot.record(52, {"event": "retry_hold", "reason": "单页帧计时偶发抖动"}, now=NOW + 110)
+        self.assertEqual(len(b.sent), sent_before, "静默自愈重排严禁给主人发『没修成』私聊")
+        self.assertEqual(b.feedback.get(52)["autopilot"]["auto_retries"], 1)
+        self.assertEqual(b.autopilot.queue(NOW + 150)["work"], [], "冷却期内暂缓领活")
+        self.assertEqual([w["id"] for w in b.autopilot.queue(NOW + 250)["work"]], [52], "冷却结束后自动重回队列")
+
 
 if __name__ == "__main__":
     unittest.main()

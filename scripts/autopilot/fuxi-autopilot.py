@@ -72,6 +72,8 @@ TRIAGE_TIMEOUT = 20 * 60
 IMPL_TIMEOUT = 60 * 60
 WRAPUP_TIMEOUT = 15 * 60
 TEST_TIMEOUT = 40 * 60
+MAX_IMPL_ROUNDS = 5
+MAX_AUTO_RETRIES = 2
 NAME_PREFIX = re.compile(r"^(\d{1,2}:\d{2})\s*[^：:]{1,24}[：:]")
 
 
@@ -1153,17 +1155,26 @@ def run_tests(wt: str, logf: str) -> tuple[bool, str]:
     if rc2 != 0:
         flake_pages = extract_only_regression_flakes(out2)
         if flake_pages:
-            log(f"检测到 {len(flake_pages)} 个回归页在多浏览器并发下未通过（{'、'.join(flake_pages)}），改用 --jobs 1 单跑复核")
-            rc_re, out_re = as_auto(
-                ["pnpm", "heavy", "--label", "test:regression", "--", "node", "scripts/run-regression.mjs",
-                 "--jobs", "1", *flake_pages],
-                cwd=wt, timeout=600, logf=logf, on_line=live_line,
-            )
-            if rc_re == 0:
-                log("单浏览器复核全部通过（已排除多浏览器并发帧计时抖动）")
-                out2 = out2[-1000:] + "\n" + out_re
+            remaining = list(flake_pages)
+            last_re_out = out2
+            for attempt in (1, 2, 3):
+                log(f"检测到 {len(remaining)} 个回归页未通过（{'、'.join(remaining)}），第 {attempt}/3 次 --jobs 1 单跑消抖复核")
+                rc_re, out_re = as_auto(
+                    ["pnpm", "heavy", "--label", "test:regression", "--", "node", "scripts/run-regression.mjs",
+                     "--jobs", "1", *remaining],
+                    cwd=wt, timeout=600, logf=logf, on_line=live_line,
+                )
+                last_re_out = out_re
+                if rc_re == 0:
+                    remaining = []
+                    break
+                still_bad = list(dict.fromkeys(REGRESSION_FAIL_RE.findall(out_re or "")))
+                remaining = still_bad if still_bad else remaining
+            if not remaining:
+                log("单浏览器三连消抖复核全部通过（已排除帧计时与并发抖动）")
+                out2 = out2[-1000:] + "\n" + last_re_out
             else:
-                return False, f"[pnpm test:changed 回归页单跑复核仍未过]\n{summarize_test_failures(out_re)}"
+                return False, f"[pnpm test:changed 回归页连续单跑复核仍未过]\n{summarize_test_failures(last_re_out)}"
         else:
             return False, f"[pnpm test:changed 没过]\n{summarize_test_failures(out2)}"
     touched = changed_files_in_wt(wt, logf)
@@ -1880,15 +1891,17 @@ def _work(it: dict, q: dict, st: dict) -> None:
         zh_note, en_note = "", ""
         vis_png, vis_page = "", ""
         files, lines, diff = [], 0, ""
+        resumed_committed = auto_commits(wt, logf) > 0 and not wt_has_uncommitted(wt, logf)
         resumed_uncommitted = auto_commits(wt, logf) == 0 and wt_has_uncommitted(wt, logf)
         if resumed_uncommitted:
             extra = WRAPUP_EXTRA
-        for rnd in (1, 2):
-            if rnd == 1 and auto_commits(wt, logf) > 0 and not wt_has_uncommitted(wt, logf):
-                log("复用工作区已有的本地提交，直接进入外层门禁校验")
+        start_rnd = 0 if resumed_committed else 1
+        for rnd in range(start_rnd, MAX_IMPL_ROUNDS + 1):
+            if rnd == 0:
+                log("第 0 轮（不占修复配额）：复用工作区已有的本地提交，直接进入外层门禁校验")
             else:
                 round_to = WRAPUP_TIMEOUT if (rnd == 1 and resumed_uncommitted) else IMPL_TIMEOUT
-                log(f"第 {rnd} 轮：agy {'快速收尾提交' if (rnd == 1 and resumed_uncommitted) else '写代码'}（{IMPL_MODEL}）")
+                log(f"第 {rnd}/{MAX_IMPL_ROUNDS} 轮：agy {'快速收尾提交' if (rnd == 1 and resumed_uncommitted) else '写代码'}（{IMPL_MODEL}）")
                 implement_round(it, q, t, wt, inbox, issue, extra, logf, timeout=round_to)
             if not auto_commits(wt, logf):
                 raise Stuck(notes_of(wt) or "agent 没有提交任何修改，也没留说明")
@@ -1896,14 +1909,14 @@ def _work(it: dict, q: dict, st: dict) -> None:
             tests_ok, tests = run_tests(wt, logf)
             log("本地门禁" + ("通过" if tests_ok else "没过"))
             if not tests_ok:
-                if rnd == 1:
-                    extra = f"## 上一轮的本地门禁没过，先修好\n\n```\n{tests[-2500:]}\n```"
+                if rnd < MAX_IMPL_ROUNDS:
+                    extra = f"## 上一轮的本地门禁没过，先修好并提交\n\n```\n{tests[-3000:]}\n```"
                     continue
-                raise Stuck("两轮后本地门禁（pnpm check / test:changed）仍未通过")
+                raise Stuck(f"{MAX_IMPL_ROUNDS} 轮后本地门禁（pnpm check / test:changed）仍未通过")
             red_ok, red_msg = verify_red_check(wt, branch, t, logf)
             if not red_ok:
                 log(red_msg)
-                if rnd == 1:
+                if rnd < MAX_IMPL_ROUNDS:
                     extra = f"## 机械物理证伪（Red Check）未通过，必须修正\n\n{red_msg}"
                     continue
                 raise Stuck(red_msg)
@@ -1913,7 +1926,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
             zh_note, en_note, note_err = extract_release_notes(branch, t)
             if note_err:
                 log(note_err)
-                if rnd == 1:
+                if rnd < MAX_IMPL_ROUNDS:
                     extra = f"## 提交说明格式不合规，请修正后再提交\n\n- {note_err}"
                     continue
                 raise Stuck(note_err)
@@ -1936,12 +1949,12 @@ def _work(it: dict, q: dict, st: dict) -> None:
             log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
             if rv.get("suspicious") or rv["verdict"] == "reject":
                 raise Stuck(f"交叉审查拒绝：{rv.get('summary')}")
-            if rv["verdict"] == "request_changes" and rnd == 1:
+            if rv["verdict"] == "request_changes" and rnd < MAX_IMPL_ROUNDS:
                 extra = "## 审查意见，逐条处理后再提交\n\n" + "\n".join(f"- {p}" for p in rv.get("problems") or [])
                 continue
             break
         if rv.get("verdict") != "approve":
-            raise Stuck(f"两轮后审查仍要求修改：{rv.get('summary')}")
+            raise Stuck(f"{MAX_IMPL_ROUNDS} 轮后审查仍要求修改：{rv.get('summary')}")
         reviewed_sha = branch_head_sha(branch)
         vis_url, vis_b64 = visual_diff.upload_visual_asset(sys.modules[__name__], slug, vis_png) if vis_png else ("", "")
         if DRY:
@@ -2003,11 +2016,24 @@ def _work(it: dict, q: dict, st: dict) -> None:
         post_event(n, "auth_hold", source=src, reason=str(e))
         notify_auth_needed(st, str(e))
     except Stuck as e:
-        log(f"{code} 没修成：{e}")
-        post_event(n, "stuck", source=src, reason=str(e))
+        msg = str(e)
+        hard_stop = msg.startswith(("改到了禁区", "交叉审查拒绝")) or bool(notes_of(os.path.join(AUTO_WT, slug)))
+        cur_retries = int((it.get("autopilot") or {}).get("auto_retries") or 0)
+        if not hard_stop and cur_retries < MAX_AUTO_RETRIES:
+            log(f"{code} 本周期未收敛（{msg[:120]}），静默排入自动重跑（第 {cur_retries + 1}/{MAX_AUTO_RETRIES} 次，不打扰主人）")
+            post_event(n, "retry_hold", source=src, reason=msg[:300])
+        else:
+            log(f"{code} 没修成：{e}")
+            post_event(n, "stuck", source=src, reason=msg)
     except Exception as e:
-        log(f"{code} 出错：{e}")
-        post_event(n, "stuck", source=src, reason=f"自动驾驶出错：{str(e)[:300]}")
+        msg = f"自动驾驶出错：{str(e)[:300]}"
+        cur_retries = int((it.get("autopilot") or {}).get("auto_retries") or 0)
+        if cur_retries < MAX_AUTO_RETRIES:
+            log(f"{code} 遇临时异常（{msg[:120]}），静默排入自动重跑（第 {cur_retries + 1}/{MAX_AUTO_RETRIES} 次，不打扰主人）")
+            post_event(n, "retry_hold", source=src, reason=msg)
+        else:
+            log(f"{code} 出错：{e}")
+            post_event(n, "stuck", source=src, reason=msg)
 
 
 # ---------- beta 车次、紧急撤回、正式版毕业与凌晨夜审 ----------

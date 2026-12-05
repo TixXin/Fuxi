@@ -703,12 +703,41 @@ class Live:
             return
         watch = os.path.join(WORK, "watch.sh")
         with open(watch, "w", encoding="utf-8") as f:
-            f.write('#!/bin/bash\nLIVE="$1"\nclear\ntail -n +1 -f "$LIVE" &\nT=$!\n'
-                    'while [ ! -f "$LIVE.done" ]; do sleep 1; done\nsleep 1\nkill "$T" 2>/dev/null\n'
-                    "printf '\\n\\033[2m窗口 60 秒后自动关闭，按回车立即关闭\\033[0m\\n'\nread -t 60 _\nexit 0\n")
+            f.write(
+                '#!/bin/bash\n'
+                'LIVE="$1"\n'
+                'OWNER_PID="$2"\n'
+                'clear\n'
+                'tail -n +1 -f "$LIVE" &\n'
+                'T=$!\n'
+                'while [ ! -f "$LIVE.done" ]; do\n'
+                '  if [ -n "$OWNER_PID" ] && ! kill -0 "$OWNER_PID" 2>/dev/null; then\n'
+                '    sleep 1\n'
+                '    kill "$T" 2>/dev/null\n'
+                "    printf '\\n\\033[2m守护进程已重启或退出，窗口 3 秒后自动关闭\\033[0m\\n'\n"
+                '    read -t 3 _\n'
+                '    exit 0\n'
+                '  fi\n'
+                '  sleep 1\n'
+                'done\n'
+                'sleep 1\n'
+                'kill "$T" 2>/dev/null\n'
+                "printf '\\n\\033[2m任务已完成，窗口 10 秒后自动关闭（按回车立即关闭）\\033[0m\\n'\n"
+                'read -t 10 _\n'
+                'exit 0\n'
+            )
         os.chmod(watch, 0o755)
-        subprocess.Popen(["open", "-na", GHOSTTY, "--args", f"--title={title}", "-e", "/bin/bash", watch, self.path],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(
+            [
+                "open", "-gna", GHOSTTY, "--args",
+                "--quit-after-last-window-closed=true",
+                "--window-save-state=never",
+                "--wait-after-command=false",
+                f"--title={title}",
+                "-e", "/bin/bash", watch, self.path, str(os.getpid()),
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
 
     def say(self, text: str) -> None:
         with open(self.path, "a", encoding="utf-8") as f:

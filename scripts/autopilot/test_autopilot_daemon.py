@@ -647,6 +647,32 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
             self.assertEqual([(ln, x["id"]) for ln, x in plan1], [("fast", 1468), ("heavy", 52)])
             plan2 = DAEMON.select_dual_lane_work([it_m1, it_s2], fast_busy=False, heavy_busy=False)
             self.assertEqual([(ln, x["id"]) for ln, x in plan2], [("fast", 1468), ("heavy", 53)])
+
+            # Live 观察窗必须带 --quit-after-last-window-closed=true 与父进程存活检测，杜绝遗留孤儿窗口
+            spawned_cmds = []
+            orig_popen = DAEMON.subprocess.Popen
+            orig_no_ui = DAEMON.NO_UI
+            orig_isdir = DAEMON.os.path.isdir
+            orig_work_lv, orig_logs_lv = DAEMON.WORK, DAEMON.LOGS
+            try:
+                with tempfile.TemporaryDirectory() as d_lv:
+                    DAEMON.WORK = d_lv
+                    DAEMON.LOGS = os.path.join(d_lv, "logs")
+                    DAEMON.NO_UI = False
+                    DAEMON.os.path.isdir = lambda p: True if p == DAEMON.GHOSTTY else orig_isdir(p)
+                    DAEMON.subprocess.Popen = lambda args, **kw: spawned_cmds.append(args)
+                    lv = DAEMON.Live("测试窗口", "test-win")
+                    lv.close("结束")
+                    with open(os.path.join(d_lv, "watch.sh"), encoding="utf-8") as wf:
+                        watch_sh = wf.read()
+                    self.assertIn("--quit-after-last-window-closed=true", spawned_cmds[0])
+                    self.assertIn("-gna", spawned_cmds[0])
+                    self.assertIn("kill -0 \"$OWNER_PID\"", watch_sh)
+            finally:
+                DAEMON.subprocess.Popen = orig_popen
+                DAEMON.NO_UI = orig_no_ui
+                DAEMON.os.path.isdir = orig_isdir
+                DAEMON.WORK, DAEMON.LOGS = orig_work_lv, orig_logs_lv
         finally:
             DAEMON.agy_json = orig_agy_json
             DAEMON.auto_commits = orig_auto_commits

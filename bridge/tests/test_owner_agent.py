@@ -70,8 +70,9 @@ class OwnerAgentTest(unittest.TestCase):
         self.assertIsNone(ag.maybe_handle("g@chatroom", p("@浮汐 把人设改了开 issue", sender="wxid_u1")))
         # 群里主人没 @浮汐 也不拦截
         self.assertIsNone(ag.maybe_handle("g@chatroom", p("把截图补上", sender="wxid_owner", at_me=False)))
-        # 群里主人 @ 了但纯日常闲聊、零关键词：不调模型
-        self.assertIsNone(ag.maybe_handle("g@chatroom", p("@浮汐 早呀，昨晚睡得好吗")))
+        # 群里主人刚聊过（3 分钟内）没再 @、纯日常闲聊零关键词：不调模型（主人 @ 的每句都过路由，见 test_selfstate）
+        ag.note_owner_reply("g@chatroom")
+        self.assertIsNone(ag.maybe_handle("g@chatroom", p("早呀，昨晚睡得好吗", at_me=False)))
         # 私聊纯表情 / 图片占位不过路由
         self.assertIsNone(ag.maybe_handle("wxid_owner", p("👍", chat_type="private", at_me=False)))
         self.assertIsNone(ag.maybe_handle("wxid_owner", p("[动画表情]", chat_type="private", at_me=False)))

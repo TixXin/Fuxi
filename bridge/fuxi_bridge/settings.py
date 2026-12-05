@@ -127,6 +127,8 @@ ITEMS: list[Item] = [
          [".github/", "scripts/release/", "src-tauri/capabilities/", "src-tauri/tauri.conf.json", "package.json",
           "pnpm-lock.yaml", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "updater", "plugin_kernel/"],
          "自动驾驶分诊涉及、或改动碰到这些路径（前缀或包含）就不自动修，改成先问你"),
+    Item("promise_guard", "拦空头承诺", "bool", True,
+         "主人私聊或 @ 她时，回复里答应「跑完私发你 / 稍后给你」但这一轮没真的派出任务：删掉承诺，改问要不要派给 Mac 去办"),
     Item("digest_time", "反馈摘要时间", "text", "12:00", "每天几点私聊主人发反馈摘要（过去 24 小时）；空 = 不发"),
     Item("group_summary_time", "群小结时间", "text", "20:00", "每天几点在反馈群发当天的反馈小结（不带人名，没有反馈不发）；空 = 不发"),
     Item("outreach", "群营业", "bool", True, "在反馈群里：新人进群欢迎、冷场时每天说一句、修好后 @ 反馈人"),

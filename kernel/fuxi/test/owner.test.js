@@ -19,6 +19,10 @@ test('主人私聊在本轮状态末尾带上须知，群聊和非主人不带',
   assert.match(last, /^合并/);
   assert.match(last, /【本轮状态】心情不错\n\n【和主人私聊须知】/);
   assert.match(last, /不要让主人去发 \/反馈/);
+  // 自身状态是真的、必须用；不许空头承诺
+  assert.match(last, /【浮汐实时自身状态】是系统刚读出来的真实数据/);
+  assert.match(last, /不许说「查不到」「读不了」「没接口」/);
+  assert.match(last, /不许答应「跑完私发你」/);
   // 桥接补记的指令和通知都在历史里，模型能看到「合并」接的是哪条
   assert.deepEqual(turns.map((t) => t.role), ['user', 'assistant', 'assistant', 'user']);
   assert.match(turns[2].content, /pull\/1371/);

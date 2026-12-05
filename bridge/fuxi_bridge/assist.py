@@ -12,7 +12,7 @@ import re
 import threading
 import time
 
-from . import feedback, knowledge
+from . import feedback, knowledge, selfstate
 from .sending import SendJob
 
 log = logging.getLogger("fuxi")
@@ -126,6 +126,13 @@ NO_PROMISE_RULE = (
     "【回复硬约束】只根据上面工具查到的真实内容回答；查不到的就坦诚直说目前没有资料，严禁编造。"
     "涉及版本、功能是否已上线、bug 是否已修复或排期时，以本轮工具查到的最新资料为准，不要采信可能已过时的历史聊天记忆。"
     "绝对不要答应「我去 release 页翻齐再写给你」「我一会儿查完再发给你」这类无法兑现的后续承诺。"
+)
+
+# 主人私聊 / 主人 @ 的每一轮都带：她这一轮说完就结束了，没有谁会在背后「跑完再发你」
+OWNER_NO_PROMISE_RULE = (
+    "【回复硬约束】你没有后台任务，这条回复发出去就结束了：不会有「跑完 / 查完 / 整理好再私发你」「稍后给你」「开跑」这种后续。"
+    "当场给得出的就当场给；给不出的直说，并问主人要不要派给 Mac 上的 Claude 去办（主人回「好」才会真的开始）。"
+    "上面「浮汐实时自身状态」里列出来的能力和数据都是真的，别说自己查不到、看不了、没接口。"
 )
 
 
@@ -623,6 +630,7 @@ class AssistMixin:
         msg_ts = payload.pop("_msg_ts", None)
         followup_img = bool(payload.pop("_followup_img", False))
         q = strip_self_mentions(payload["text"], payload.get("self_names"))
+        self._inject_self_state(chat, payload, q)
         if payload.get("chat_type") == "private":
             self._assist_private(chat, payload, q)
             return
@@ -637,6 +645,18 @@ class AssistMixin:
         else:
             self._assist_proactive(chat, payload, q, seq_before, boot_catchup=boot_catchup,
                                    msg_ts=msg_ts, followup_img=followup_img)
+
+    def _inject_self_state(self, chat: str, payload: dict, q: str) -> None:
+        """主人私聊和主人 @ 的每一轮都附上实时自身状态 + 不许空头承诺；
+        群里非主人 @ 浮汐、且在问她干了啥 / 能做啥时只给公开子集。"""
+        try:
+            if selfstate.owner_turn(self, payload):
+                append_context(payload, selfstate.build(self, owner=True), OWNER_NO_PROMISE_RULE)
+            elif (payload.get("chat_type") == "group" and (payload.get("at_me") or payload.get("reply_to_bot"))
+                  and len(q) >= 2 and SELF_WORK_Q.search(q)):
+                append_context(payload, selfstate.build(self, owner=False))
+        except Exception as e:
+            log.warning("注入自身状态失败：%s", e)
 
     def _assist_private(self, chat: str, payload: dict, q: str) -> None:
         """私聊聊到浮屿 / 仓库 / #编号 / 自身工作实绩时顺手附上动态或相关资料（不触发转人工）。"""

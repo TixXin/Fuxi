@@ -645,6 +645,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
 
     def _dispatch_traced(self, chat: str, batch: list[Message], tr: "timing.Trace", seq_before: int | None = None,
                          boot_catchup: bool = False) -> None:
+        turn_at = time.time()
         with self.chat_locks[chat]:
             gone = self._revoked(batch)
             if gone:
@@ -719,6 +720,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 tr.reason = f"内核出错：{e}"
                 return
             sticker = resp.get("sticker") or None   # 内核已为这次回复预留的表情包任务
+            resp = self._guard_promise(chat, payload, resp, turn_at)
             delivered = False
             try:
                 delivered = self._deliver(chat, batch, resp, tr, k0)

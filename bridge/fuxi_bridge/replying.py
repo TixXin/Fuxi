@@ -9,7 +9,7 @@ import random
 import re
 import time
 
-from . import timing
+from . import promise, selfstate, timing
 from .kernel import KernelError
 from .messages import Message
 from .sending import SendJob
@@ -130,6 +130,37 @@ class ReplyMixin:
                 return f"截图文字(OCR)：{ocr}"
         log.info("看图 %s：%s（%d 字）", self.name_of(chat), src, len(text))
         return text
+
+    def _guard_promise(self, chat: str, payload: dict, resp: dict, since: float) -> dict:
+        """主人私聊 / 主人 @ 的回复里答应「跑完私发你」但这一轮没建任务：删掉承诺，改问要不要派给 Mac，
+        并存一个待确认派单（主人回「好」就真的派）。回复里本来就在问要不要派给电脑的，也存一个。"""
+        if resp.get("action") != "reply" or not self.cfg.get("promise_guard"):
+            return resp
+        if not selfstate.owner_turn(self, payload):
+            return resp
+        bubbles = [b for b in (resp.get("bubbles") or [resp.get("reply") or ""]) if b and b.strip()]
+        text = "\n".join(bubbles)
+        promised = promise.has_promise(text)
+        offered = bool(promise.OFFER_RE.search(text))
+        if not (promised or offered) or promise.job_created_this_turn(self, chat, since, payload):
+            return resp
+        agent = getattr(self, "owner_agent", None)
+        from .assist import strip_self_mentions
+        ask = strip_self_mentions(str(payload.get("text") or ""), payload.get("self_names"))
+        pend = None
+        if agent is not None and ask:
+            try:
+                pend = agent.offer_dispatch(chat, ask)
+            except Exception as e:
+                log.warning("存待确认派单失败：%s", e)
+        if not promised:
+            return resp
+        if pend is None:      # 派不了：只删承诺，不许诺「回好就开始」
+            new = [t for t in (promise.strip_promise(b) for b in bubbles) if t.strip(" ，,。…~～")] or ["这个我这边当场给不了。"]
+        else:
+            new = promise.rewrite(bubbles)
+        log.warning("改掉空头承诺 %s：%s → %s", self.name_of(chat), text[:80], " / ".join(new)[:80])
+        return {**resp, "bubbles": new, "reply": "\n".join(new)}
 
     def _deliver(self, chat: str, batch: list[Message], resp: dict, tr: "timing.Trace", k0: float) -> bool:
         """发出内核的文字回复；全部气泡都发成功才返回 True（随后才发表情包）。"""

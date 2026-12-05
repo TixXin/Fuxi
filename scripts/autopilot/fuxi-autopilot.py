@@ -1180,14 +1180,14 @@ def run_tests(wt: str, logf: str) -> tuple[bool, str]:
     touched = changed_files_in_wt(wt, logf)
     out3 = ""
     if any(f.startswith("src-tauri/") for f in touched) and on_ac_power():
-        log("改动涉及 src-tauri/，跑 cargo check --tests")
+        log("改动涉及 src-tauri/，跑 cargo clippy --all-targets -- -D warnings")
         rc3, out3 = as_auto(
-            ["pnpm", "heavy", "--label", "autopilot-cargo", "--", "cargo", "check", "--tests",
-             "--manifest-path", "src-tauri/Cargo.toml"],
+            ["pnpm", "heavy", "--label", "autopilot-cargo", "--", "cargo", "clippy", "--all-targets",
+             "--manifest-path", "src-tauri/Cargo.toml", "--", "-D", "warnings"],
             cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line,
         )
         if rc3 != 0:
-            return False, f"[cargo check --tests 没过]\n{out3[-3000:]}"
+            return False, f"[cargo clippy --all-targets 没过]\n{out3[-3000:]}"
     combined = "\n".join(x for x in (out1[-1200:], out2[-1500:], out3[-800:]) if x).strip()
     return True, combined[-3000:]
 
@@ -1453,7 +1453,7 @@ def review(it: dict, t: dict, tests: str, diff: str, logf: str, enrichment: str 
         "go": bool(ap.get("go")),
         "decided_by_agent": bool(ap.get("decided_go")),
         "approved_scope_or_note": ap.get("note") or "",
-        "decided_reason": ap.get("decided_reason") or "",
+        "decided_reason": (ap.get("decided_reason") or "") if ap.get("stage") != "pr" else "",
     }
     extra_sec = f"\n\n{enrichment}" if enrichment else ""
     meta_json = json.dumps(
@@ -1684,6 +1684,8 @@ def _ci_fix(it: dict, q: dict, st: dict) -> None:
             post_event(n, "ci_rerun", source=src, reason=f"重跑 {'、'.join(logs)}：{reason}")
         elif verdict == "fix":
             reviewed_sha = repair_ci(it, q, t, branch, logs, d, logf)
+            if ap.get("auto_merge") and not ap.get("disable_auto_merge"):
+                enable_auto_merge(pr, logf, head_sha=reviewed_sha, branch=branch, item_info={"id": n, "source": src})
             post_event(n, "ci_fix_pushed", source=src, reason=reason, reviewed_sha=reviewed_sha)
         else:
             post_event(n, "ci_gave_up", source=src, reason=reason)
@@ -1732,12 +1734,18 @@ def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | Non
         raise Stuck("修完 CI 后本地门禁没过")
     fetch_bundle(slug, wt, branch, logf)
     strip_ai_trailers(branch, logf)
-    files, lines, diff = diff_facts(branch)
+    files, lines, _ = diff_facts(branch)
     bad = hits_deny(files, q.get("deny_paths") or [])
     if bad:
         raise Stuck("改到了禁区：" + "、".join(bad[:5]))
-    log(f"交叉审查：Claude 读 diff（{len(files)} 个文件，{lines} 行）")
-    rv = review(it, t, tests, diff, logf)
+    _, inc_diff = git("log", "-p", f"{before.strip()}..{branch}")
+    ci_note = (
+        "# 本次为 PR 增量修 CI 审查（基线提交此前已通过审查）\n"
+        "请仅针对下方增量 `fix(ci)` 提交审查：确认其精准修复了 CI 报错、未破坏既有逻辑且无安全风险；"
+        "不要因基线 PR 的既有历史设计或增量提交未重复写 Release note 而拦截。"
+    )
+    log(f"交叉审查：Claude 读增量修 CI diff（基线 {before.strip()[:8]} 之后）")
+    rv = review(it, t, tests, inc_diff or "", logf, enrichment=ci_note)
     log(f"审查结论：{rv.get('verdict')}，{rv.get('summary')}")
     if rv.get("suspicious") or rv["verdict"] != "approve":
         raise Stuck(f"修 CI 后交叉审查没通过：{rv.get('summary')}")

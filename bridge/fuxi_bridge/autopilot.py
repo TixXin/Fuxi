@@ -105,6 +105,13 @@ def gh_code(number: int) -> str:
     return f"GH-{number}"
 
 
+BATCH_WAIT = 30 * 60   # 攒卡：最早那件等了这么久就发
+BATCH_MAX = 6          # 攒卡：攒够这么多件就发
+BATCH_CARD_ITEMS = 10  # 一张卡最多列几件，多的下一张
+FEED_KEEP = 200        # 管理台「最近动态」留多少条
+DM_MODES = {"each": "每条都私聊", "batch": "攒成一张", "auto": "多了再攒"}
+
+
 def item_code(it: dict) -> str:
     if it.get("source") == "github":
         return gh_code(int(it["id"]))
@@ -156,7 +163,7 @@ class Autopilot:
     def __init__(self, bridge: "Bridge", path: str):
         self.b = bridge
         self.path = path
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()   # 记事件时整段拿着锁，里面还会记动态、攒卡
         self._sending: set[str] = set()
         self.sync_send = False     # 测试里同步发
         self.meta = self._load()
@@ -1251,7 +1258,7 @@ class Autopilot:
                     ap = self._set(it, **extra)
                 elif peer_extra:
                     ap = self._set(it, **peer_extra)
-                self._notify(it, self.card(it, ap), now)
+                self._notify(it, self.card(it, ap), now, kind=self._card_kind(ap))
             elif ev == "gh_replied":
                 prev_cmts = int(self.ap(it).get("triaged_comments") or it.get("comments") or 0)
                 cmts = int(body["comments"]) if body.get("comments") is not None else prev_cmts + 1
@@ -1264,13 +1271,14 @@ class Autopilot:
                 cmts = int(body.get("comments") or it.get("comments") or 0)
                 ap = self._set(it, **base_extra, stage="closed", closed_at=now, resolved_by_reporter=True,
                                beta_checked_comments=cmts)
-                self._notify(it, f"🤖 {code} 提单人已确认测试版修复有效，已自动关闭 Issue。", now)
+                self._notify(it, f"🤖 {code} 提单人已确认测试版修复有效，已自动关闭 Issue。", now, kind="info")
             elif ev == "reopened":
                 cmts = int(body.get("comments") or it.get("comments") or 0)
                 ap = self._set(it, **base_extra, stage="reopened", reopened_at=now, go=False, rejected=False,
                                wakeup_count=int(self.ap(it).get("wakeup_count") or 0) + 1,
                                beta_checked_comments=cmts, reopen_reason=_clip(body.get("reason"), 300))
-                self._notify(it, f"🤖 {code} 提单人反馈测试版仍未解决，已重新排入调查：{ap.get('reopen_reason') or it.get('title', '')}", now)
+                self._notify(it, f"🤖 {code} 提单人反馈测试版仍未解决，已重新排入调查：{ap.get('reopen_reason') or it.get('title', '')}",
+                             now, kind="info")
             elif ev == "start":
                 ap = self._set(it, **base_extra, stage="running", started_at=now,
                                branch=_clip(body.get("branch"), 120), go=False)
@@ -1302,14 +1310,15 @@ class Autopilot:
                     self.b.feedback.set_fields(it, agent_pr=pr, claimed_note=f"自动驾驶出了 draft PR #{pr}")
                 if body.get("visual_base64"):
                     self._send_owner_preview_image(str(body.get("visual_base64")), now)
-                self._notify(it, self._pr_text(it, ap), now)
+                self._notify(it, self._pr_text(it, ap), now, kind="info" if ap.get("auto_merge") else "decide")
             elif ev == "auto_merge_on":
                 ap = self._set(it, auto_merge=True, merge_go=False, disable_auto_merge=False, auto_merge_at=now)
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 等了 {_dur(self.merge_wait())}没回复，"
-                                 f"开了自动合并：CI 全过就合，合上了告诉你。", now)
+                                 f"开了自动合并：CI 全过就合，合上了告诉你。", now, kind="info")
             elif ev == "auto_merge_off":
                 ap = self._set(it, auto_merge=False, merge_go=False, disable_auto_merge=False, merge_hold=True)
-                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已按你的 /别合 指令关掉 GitHub 自动合并，等你回「合并」。", now)
+                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已按你的 /别合 指令关掉 GitHub 自动合并，等你回「合并」。",
+                             now, kind="info")
             elif ev == "sha_refreshed":
                 ap = self._set(it, reviewed_sha=_clip(body.get("reviewed_sha"), 64))
             elif ev == "auto_merge_failed":
@@ -1368,12 +1377,12 @@ class Autopilot:
                                       merged_at=now, merge_sha=m_sha, coalesced_to=code)
                             self.b.feedback.done(peer_fb, pr=ap.get("pr"), note=f"并轨 {code} PR #{ap.get('pr')} 已合并")
                 nxt = "，会随下一班 beta 发出" if self.mode() == "beta" else "，等你发版"
-                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已合并{nxt}：{it.get('title', '')}", now)
+                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已合并{nxt}：{it.get('title', '')}", now, kind="info")
             elif ev == "closed":
                 ap = self._set(it, **base_extra, stage="closed", closed_at=now)
                 if not is_gh:
                     self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
-                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 被关掉了，没合并。要重做回 /做 {ref}。", now)
+                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 被关掉了，没合并。要重做回 /做 {ref}。", now, kind="info")
             elif ev == "ci_failed":
                 rounds = int(self.ap(it).get("ci_rounds") or 0)
                 due = rounds < CI_FIX_MAX and self.mode() != "off"
@@ -1381,7 +1390,7 @@ class Autopilot:
                 tail = (f"Mac 自动处理第 {rounds + 1} 轮（决策 agent 判断是重跑还是改代码）。" if due
                         else f"已经自动处理 {rounds} 轮还没过，要人看一下。")
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} CI 没过：{ap['ci_failed']}\n"
-                                 f"{ap.get('pr_url', '')}\n{tail}", now)
+                                 f"{ap.get('pr_url', '')}\n{tail}", now, kind="info" if due else "decide")
             elif ev == "ci_fix_start":
                 ap = self._set(it, ci_fix_due=False, ci_fixing=now, ci_rounds=int(self.ap(it).get("ci_rounds") or 0) + 1)
             elif ev in ("ci_rerun", "ci_fix_pushed"):
@@ -1392,7 +1401,7 @@ class Autopilot:
                                ci_last=_clip(body.get("reason"), 300), **extra_sha)
                 what = "重跑了失败的任务" if ev == "ci_rerun" else "改了代码推到同一个 PR"
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} CI 第 {ap.get('ci_rounds')} 轮：{what}。"
-                                 f"\n{ap['ci_last']}", now)
+                                 f"\n{ap['ci_last']}", now, kind="info")
             elif ev == "ci_gave_up":
                 ap = self._set(it, ci_fixing=None, ci_fix_due=False, ci_last=_clip(body.get("reason"), 300))
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} CI 不自动修了：{ap['ci_last']}\n"
@@ -1402,7 +1411,8 @@ class Autopilot:
                 due = rounds < REBASE_MAX and self.mode() != "off"
                 ap = self._set(it, conflict_at=now, rebase_due=due, **({} if due else {"merge_hold": True}))
                 if due:
-                    self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 与最新 main 产生冲突，Mac 自动排入沙盒 Rebase 消解。", now)
+                    self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 与最新 main 产生冲突，Mac 自动排入沙盒 Rebase 消解。",
+                                 now, kind="info")
                 else:
                     self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 再次冲突，已暂停自动合并，请人工处理：\n{ap.get('pr_url', '')}", now)
             elif ev == "rebase_start":
@@ -1410,7 +1420,8 @@ class Autopilot:
             elif ev == "rebased":
                 ap = self._set(it, rebasing=None, conflict_at=None, rebase_due=False,
                                reviewed_sha=_clip(body.get("reviewed_sha"), 64))
-                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已自动基于最新 main 消解冲突并通过门禁审查，CI 重跑中。", now)
+                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已自动基于最新 main 消解冲突并通过门禁审查，CI 重跑中。",
+                             now, kind="info")
             elif ev == "rebase_gave_up":
                 ap = self._set(it, rebasing=None, rebase_due=False, merge_hold=True,
                                rebase_error=_clip(body.get("reason"), 300))
@@ -1467,8 +1478,27 @@ class Autopilot:
     # ---- 私聊主人（持久发件箱）----
     # 先记进条目的 autopilot.outbox 再发，微信确认发出才删；桥接重启、发送失败都不会丢，
     # Mac 每 2 分钟来领活时（queue）顺手补发。2026-12-04 FB-51 的卡片就是刚交给发送线程桥接就被重新部署，丢了。
-    def _notify(self, it: dict, text: str, now: float | None = None) -> None:
+    def _notify(self, it: dict, text: str, now: float | None = None, kind: str = "decide") -> None:
+        """kind：decide（要你拍板 / 出了岔子要人看）或 info（进展）。都记进管理台「最近动态」；
+        私聊多了（见 batching）时 info 不再私聊，decide 攒成一张卡（flush_batch）。"""
         now = now or time.time()
+        self._feed(it, text, now, kind)
+        if self.batching(now):
+            if kind == "info":
+                self._set(it, notified_at=now)   # 和单条私聊送达时一样记下时间
+                with self._lock:
+                    self.meta["held_info"] = int(self.meta.get("held_info") or 0) + 1
+                    self._save_meta()
+                return
+            code = item_code(it)
+            with self._lock:
+                q = [x for x in self.meta.get("decide_q") or [] if not (x["code"] == code and x["text"] == text)]
+                q.append({"code": code, "text": text, "at": now})
+                self.meta["decide_q"] = q[-40:]
+                self._save_meta()
+            self.flush_batch(now)
+            return
+        self._log_dm(now)
         box = list(self.ap(it).get("outbox") or [])
         if text not in [m["text"] for m in box]:
             box.append({"text": text, "at": now})
@@ -1482,6 +1512,88 @@ class Autopilot:
             else:
                 self._set(it, outbox=box, **({"notified_at": sent} if sent else {}))
         self._send_box(item_code(it), lambda: self.ap(it).get("outbox") or [], put, now)
+
+    # ---- 私聊多了就攒卡 ----
+    @staticmethod
+    def _card_kind(ap: dict) -> str:
+        """分诊卡：要你定的（先问你、高风险）是 decide；直接修、决策代理已定、回复就行、要群友补信息是 info。"""
+        if ap.get("decided_go") or ap.get("rejected"):
+            return "info"
+        risk = str((ap.get("triage") or {}).get("risk") or "")
+        return "decide" if ap.get("gate") == "propose" or risk == "high" else "info"
+
+    def _feed(self, it: dict | None, text: str, now: float, kind: str) -> None:
+        with self._lock:
+            feed = list(self.meta.get("feed") or [])
+            feed.append({"at": now, "code": item_code(it) if it else "", "text": text[:800], "kind": kind})
+            self.meta["feed"] = feed[-FEED_KEEP:]
+            self._save_meta()
+
+    def _log_dm(self, now: float) -> None:
+        with self._lock:
+            self.meta["dm_log"] = [t for t in self.meta.get("dm_log") or [] if t > now - 86400] + [now]
+            self._save_meta()
+
+    def dm_mode(self) -> str:
+        m = self.b.cfg.get("autopilot_dm_mode") or "auto"
+        return m if m in DM_MODES else "auto"
+
+    def dm_24h(self, now: float | None = None) -> int:
+        now = now or time.time()
+        return sum(1 for t in self.meta.get("dm_log") or [] if t > now - 86400)
+
+    def batching(self, now: float | None = None) -> bool:
+        mode = self.dm_mode()
+        if mode != "auto":
+            return mode == "batch"
+        return self.dm_24h(now) >= int(self.b.cfg.get("autopilot_batch_at") or 15)
+
+    @staticmethod
+    def _batch_text(q: list[dict], info: int) -> str:
+        head = f"🤖 自动驾驶攒了 {len(q)} 件要你拍板" + (f"（另有 {info} 条进展记在管理台「自动驾驶」页）" if info else "") + "："
+        lines = [head]
+        for i, x in enumerate(q, 1):
+            body = x["text"].replace("🤖 ", "", 1).strip().splitlines()
+            lines.append(f"{i}. " + "\n   ".join(body[:5])[:400])
+        lines.append("逐件回：/做 编号、/别做 编号、合并 #PR号；/为什么 编号 看细节，/autopilot 看全部。")
+        return "\n\n".join(lines)
+
+    def flush_batch(self, now: float | None = None, force: bool = False) -> bool:
+        """攒着的 decide 够 BATCH_MAX 件、或最早那件等了 BATCH_WAIT，就合成一张卡发出（force 立刻发）。"""
+        now = now or time.time()
+        with self._lock:
+            q = list(self.meta.get("decide_q") or [])
+            if not q:
+                return False
+            if not force and len(q) < BATCH_MAX and now - min(x["at"] for x in q) < BATCH_WAIT:
+                return False
+            take, rest = q[:BATCH_CARD_ITEMS], q[BATCH_CARD_ITEMS:]
+            info = int(self.meta.get("held_info") or 0)   # 攒卡期间没私聊的进展
+            box = list(self.meta.get("batch_outbox") or [])
+            box.append({"text": self._batch_text(take, info), "at": now, "codes": sorted({x["code"] for x in take})})
+            self.meta.update(batch_outbox=box[-5:], decide_q=rest, batch_sent_at=now, held_info=0)
+            self._save_meta()
+        self._log_dm(now)
+        self._deliver_batch(now)
+        return True
+
+    def _deliver_batch(self, now: float | None = None) -> None:
+        def get() -> list:
+            return list(self.meta.get("batch_outbox") or [])
+
+        def put(box: list, sent: float | None, queued: bool = False) -> None:
+            with self._lock:
+                old = list(self.meta.get("batch_outbox") or [])
+                self.meta["batch_outbox"] = box
+                self._save_meta()
+            for m in old:
+                if m in box:
+                    continue
+                for code in m.get("codes") or []:
+                    it, _ = self._resolve_target(code)
+                    if it is not None:
+                        self._set(it, **({"card_queued_at": sent} if queued else {"notified_at": sent}))
+        self._send_box("decide-batch", get, put, now)
 
     def notice(self, text: str, now: float | None = None) -> None:
         """不属于某条反馈的私聊（beta 车次），同样先进持久发件箱。"""
@@ -1552,6 +1664,12 @@ class Autopilot:
         box = self.meta.get("outbox") or []
         if box and now - min(m.get("at", 0) for m in box) > 60:
             self._deliver_meta(now)
+            n += 1
+        if self.flush_batch(now):
+            n += 1
+        box = self.meta.get("batch_outbox") or []
+        if box and now - min(m.get("at", 0) for m in box) > 60:
+            self._deliver_batch(now)
             n += 1
         return n
 
@@ -1763,7 +1881,7 @@ class Autopilot:
             self._set(it, go=True, auto_go=True, stage="approved",
                       note=ap.get("note") or "主人没回复，按分诊推荐的方案做；要取舍的地方选最稳妥、改动最小的，并在提交说明里写清选了什么")
             self._notify(it, f"🤖 {item_code(it)} 等了 {_dur(wait)}没回复，按推荐方案开工了：{it.get('title', '')}\n"
-                             f"不想做回 /别做 {ref}（正在跑的这一轮会做完，不会自动合并）", now)
+                             f"不想做回 /别做 {ref}（正在跑的这一轮会做完，不会自动合并）", now, kind="info")
             started.append(it["id"])
         return started
 
@@ -1863,6 +1981,9 @@ class Autopilot:
             prev = self.meta.get("prev_mode") or "triage"
             self.b.cfg.set("autopilot_mode", prev)
             return f"自动驾驶已恢复：{MODES[prev]}"
+        if low in ("拍板", "卡片", "batch", "decide"):
+            n = len(self.meta.get("decide_q") or [])
+            return f"攒着的 {n} 件现在合成一张发给你。" if n and self.flush_batch(force=True) else "没有攒着要你拍板的。"
         parts = a.split(maxsplit=1)
         if parts[0] in ("模式", "mode") and len(parts) == 2:
             want = parts[1].strip()
@@ -1871,7 +1992,8 @@ class Autopilot:
                     self.b.cfg.set("autopilot_mode", k)
                     return f"自动驾驶模式：{zh}"
             return "模式只能是：" + " / ".join(f"{k}（{v}）" for k, v in MODES.items())
-        return "用法：/autopilot [状态|暂停|恢复|模式 off/triage/pr/merge/beta]；/做 N 或 #issue 批准开工；/别做 N 跳过"
+        return ("用法：/autopilot [状态|暂停|恢复|拍板|模式 off/triage/pr/merge/beta]；/做 N 或 #issue 批准开工；/别做 N 跳过；"
+                "拍板 = 把攒着要你定的现在合成一张卡发来")
 
     def status(self, now: float | None = None) -> str:
         now = now or time.time()
@@ -1905,6 +2027,9 @@ class Autopilot:
         qb = self.quota_brief(now)
         if qb:
             lines.append(qb)
+        pend = len(self.meta.get("decide_q") or [])
+        lines.append(f"私聊：{DM_MODES[self.dm_mode()]}（近 24 小时 {self.dm_24h(now)} 条"
+                     + ("，现在攒成一张发" if self.batching(now) else "") + (f"，攒着 {pend} 件待发" if pend else "") + "）")
         if health["cooled_modules"]:
             lines.append("❄️ 冷却冻结自动合并模块：" + "、".join(health["cooled_modules"]))
         if running:

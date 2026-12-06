@@ -7,6 +7,7 @@ import { useApi } from "../lib/useApi";
 
 const MODE: Record<string, string> = { off: "关", triage: "只分诊", pr: "出 PR", merge: "自动合并", beta: "自动合并并发 beta" };
 
+const DM: Record<string, string> = { each: "每条都私聊", batch: "攒成一张", auto: "多了再攒" };
 const POOL: Record<string, string> = { gemini: "Gemini", claude: "Claude / GPT" };
 const hm = (ts: number) => new Date(ts * 1000).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const pct = (v: number | null | undefined) => (v === null || v === undefined ? "—" : `${Math.round(v * 100)}%`);
@@ -71,6 +72,29 @@ export function Autopilot({ onMenu }: { onMenu: () => void }) {
                 <Row title="实现走" desc="强的先用">
                   <Tag>{d.quota.routes.impl || "排队"}</Tag>
                 </Row>
+              </Card>
+            </Group>
+          )}
+          {d.dm && (
+            <Group
+              title="私聊和动态"
+              meta={DM[d.dm.mode] ?? d.dm.mode}
+              footer="攒卡时只把要你拍板的（先问你、高风险、等合并、修不动的）合成一张私聊；进展只记在这里。微信里 /autopilot 拍板 立刻发。"
+            >
+              <Card>
+                <Row title="近 24 小时私聊" desc={d.dm.batching ? "现在攒成一张发" : "现在每条都发"}>
+                  <Tag tone={d.dm.batching ? "warn" : undefined}>{d.dm.dm_24h}</Tag>
+                </Row>
+                {d.dm.pending > 0 && (
+                  <Row title="攒着待发">
+                    <Tag tone="warn">{d.dm.pending}</Tag>
+                  </Row>
+                )}
+                {d.feed.slice(0, 20).map((f, i) => (
+                  <Row key={`${f.at}-${i}`} title={`${hm(f.at)} ${f.code}`} desc={f.text.replace(/^🤖\s*/, "").split("\n")[0].slice(0, 120)}>
+                    <Tag tone={f.kind === "decide" ? "warn" : undefined}>{f.kind === "decide" ? "要拍板" : "进展"}</Tag>
+                  </Row>
+                ))}
               </Card>
             </Group>
           )}

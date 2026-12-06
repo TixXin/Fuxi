@@ -237,6 +237,8 @@ export interface AutopilotDashboard {
   mode: string;
   health: AutopilotHealth;
   quota: AutopilotQuota | null;
+  feed: { at: number; code: string; text: string; kind: "decide" | "info" }[];
+  dm: { mode: "each" | "batch" | "auto"; dm_24h: number; batching: boolean; pending: number } | null;
   loop: {
     stages: { merged: number; released: number; confirmed: number };
     confirm: { asked: number; confirmed: number; broken: number; silent: number; waiting: number; rate: number | null };

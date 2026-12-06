@@ -786,9 +786,16 @@ def autopilot_dashboard(b: "Bridge") -> dict:
             if c.get("state") in ("preview", "sent"):
                 calls.append({"id": tid, "title": c.get("title", ""), "state": c.get("state"),
                               "testers": len(c.get("testers") or []), "results": len(c.get("results") or [])})
-    quota = (getattr(ap, "meta", None) or {}).get("quota") if ap is not None else None
+    meta = (getattr(ap, "meta", None) or {}) if ap is not None else {}
+    meta = meta if isinstance(meta, dict) else {}
+    quota = meta.get("quota")
+    feed = [f for f in (meta.get("feed") or [])[-60:] if isinstance(f, dict)][::-1]
+    dm = None
+    if ap is not None and callable(getattr(ap, "dm_mode", None)):
+        dm = {"mode": ap.dm_mode(), "dm_24h": ap.dm_24h(now), "batching": ap.batching(now),
+              "pending": len(meta.get("decide_q") or [])}
     return {"mode": ap.mode() if ap is not None else "", "health": health,
-            "quota": quota if isinstance(quota, dict) else None,
+            "quota": quota if isinstance(quota, dict) else None, "feed": feed, "dm": dm,
             "loop": {"stages": fb.stage_counts(), "confirm": fb.confirm_stats(now=now)},
             "profiles": _profile_stats(b), "calls": calls}
 

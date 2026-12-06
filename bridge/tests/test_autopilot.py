@@ -1063,6 +1063,61 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(b.autopilot.started_today(NOW + 40), 0)
 
 
+class BatchCardTest(unittest.TestCase):
+    def bridge(self, mode="auto"):
+        b = FakeBridge([item(51), item(52), item(53)])
+        b.cfg.set("autopilot_dm_mode", mode)
+        b.cfg.set("autopilot_batch_at", 3)
+        b.cfg.set("owner_notify_hours", "")
+        return b
+
+    def test_quiet_sends_each_then_batches_when_busy(self):
+        b = self.bridge()
+        ap = b.autopilot
+        it = b.feedback.get(51)
+        for k in range(3):
+            ap._notify(it, f"🤖 FB-51 第 {k} 条", NOW + k, kind="info")
+        self.assertEqual(len(b.sent), 3, "量少时每条都私聊")
+        self.assertTrue(ap.batching(NOW + 10))
+        ap._notify(it, "🤖 FB-51 CI 第 2 轮：重跑了", NOW + 10, kind="info")
+        self.assertEqual(len(b.sent), 3, "攒卡时进展不私聊")
+        self.assertEqual(it["autopilot"]["notified_at"], NOW + 10)
+        ap._notify(b.feedback.get(52), "🤖 FB-52 先问你：右键菜单要不要跟随暗色？\n方案一\n方案二", NOW + 20)
+        self.assertEqual(len(b.sent), 3, "要拍板的先攒着")
+        self.assertIn("攒着 1 件待发", ap.status())
+        ap.resend_pending(NOW + 20 + ap_mod.BATCH_WAIT + 1)
+        self.assertEqual(len(b.sent), 4)
+        card = b.sent[-1]
+        self.assertIn("攒了 1 件要你拍板（另有 1 条进展记在管理台", card)
+        self.assertIn("1. FB-52 先问你", card)
+        self.assertEqual(b.feedback.get(52)["autopilot"]["notified_at"], NOW + 20 + ap_mod.BATCH_WAIT + 1)
+        feed = ap.meta["feed"]
+        self.assertEqual([f["kind"] for f in feed[-2:]], ["info", "decide"])
+
+    def test_six_decisions_go_out_at_once_and_force_flush(self):
+        b = self.bridge(mode="batch")
+        ap = b.autopilot
+        for k in range(ap_mod.BATCH_MAX):
+            ap._notify(b.feedback.get(51 + k % 3), f"🤖 FB-{51 + k % 3} 要你定 {k}", NOW + k)
+        self.assertEqual(len(b.sent), 1)
+        self.assertIn(f"攒了 {ap_mod.BATCH_MAX} 件", b.sent[0])
+        ap._notify(b.feedback.get(53), "🤖 FB-53 没修成：卡住了", NOW + 100)
+        self.assertEqual(len(b.sent), 1)
+        self.assertIn("现在合成一张", ap.command("拍板"))
+        self.assertEqual(len(b.sent), 2)
+        self.assertEqual(ap.command("拍板"), "没有攒着要你拍板的。")
+
+    def test_each_mode_never_batches_and_card_kinds(self):
+        b = self.bridge(mode="each")
+        for k in range(10):
+            b.autopilot._notify(b.feedback.get(51), f"🤖 第 {k} 条", NOW + k, kind="info")
+        self.assertEqual(len(b.sent), 10)
+        self.assertEqual(ap_mod.Autopilot._card_kind({"gate": "propose"}), "decide")
+        self.assertEqual(ap_mod.Autopilot._card_kind({"gate": "auto_fix", "triage": {"risk": "high"}}), "decide")
+        self.assertEqual(ap_mod.Autopilot._card_kind({"gate": "auto_fix"}), "info")
+        self.assertEqual(ap_mod.Autopilot._card_kind({"gate": "propose", "decided_go": True}), "info")
+
+
 class ExplainTest(unittest.TestCase):
     def test_explain_walks_triage_decision_owner_and_ci(self):
         b = FakeBridge([item()])

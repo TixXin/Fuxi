@@ -716,6 +716,9 @@ class AssistMixin:
             )
             payload["fuxi_thinking"] = True
             return
+        known = self._known_issue(chat, payload, q) if BUG_Q.search(q) else ""
+        if known:
+            append_context(payload, known)
         is_q = knowledge.is_question(q) or bool(EXPLAIN_Q.search(q))
         want_research = is_q or bool(RESEARCH_Q.search(q))
         if want_research:
@@ -855,9 +858,12 @@ class AssistMixin:
         if sender and sender in masters:
             return False
         fb_pct = self.cfg.get("fuyu_feedback_pct")
-        if fb_pct <= 0 or not self._fb_cooldown_ok(chat):
+        if fb_pct <= 0:
             return False
-        if not boot_catchup and random.random() * 100 >= fb_pct:
+        known = self._known_issue(chat, payload, q)   # 认出来就当场挂上，回不回都挂
+        if not self._fb_cooldown_ok(chat):
+            return False
+        if not known and not boot_catchup and random.random() * 100 >= fb_pct:
             return False
         base_delay = self.cfg.get("fuyu_qa_delay") or 8
         wait_s = 10 if owner_at else max(10, base_delay)
@@ -866,7 +872,7 @@ class AssistMixin:
         if self._wait_qa_yield(chat, seq_before, remain):
             log.info("产品助手 %s：反馈兜底避让（%d 秒内群里已有新消息）", self.name_of(chat), wait_s)
             return True
-        blocks: list[str] = []
+        blocks: list[str] = [known] if known else []
         if notes:
             blocks.append("浮屿仓库的相关记录（对不上就别提）：\n" + "\n".join(notes))
         prof = getattr(self, "profiles", None)
@@ -894,6 +900,36 @@ class AssistMixin:
                  self.name_of(chat), "、原 @ 主人" if owner_at else "",
                  "、重启补回" if boot_catchup else "", fb_pct)
         return True
+
+    def _known_issue(self, chat: str, payload: dict, q: str) -> str:
+        """群友报的是不是已有反馈里的同一个问题：是就当场挂到那条上（反馈群里），返回给内核的一段【已核对】进度。"""
+        fb = getattr(self, "feedback", None)
+        if fb is None or not callable(getattr(fb, "known_issue", None)) or not self.cfg.get("feedback_known_reply"):
+            return ""
+        sender = payload.get("sender_id") or payload.get("user_id") or ""
+        if sender and sender in set(getattr(self, "masters", None) or []):
+            return ""
+        try:
+            it = fb.known_issue(q)
+        except Exception as e:
+            log.warning("认已知问题失败：%s", e)
+            return ""
+        if not it:
+            return ""
+        is_fb = getattr(self, "is_feedback_group", None)
+        if sender and callable(is_fb) and is_fb(chat):
+            try:
+                for rec in fb.records(list(payload.get("_mids") or [])):
+                    if rec.get("sender") == sender and not rec.get("role"):
+                        fb.mount(it, rec)
+            except Exception as e:
+                log.warning("挂到已知问题失败：%s", e)
+        state = fb.public_state(it)
+        n = len(it.get("reporters") or [])
+        log.info("产品助手 %s：认出已知问题 #%s「%s」（%s）", self.name_of(chat), it.get("id"), it.get("title"), state)
+        return (f"【已核对】群友这条说的和之前的反馈是同一个问题：「{it['title']}」（算上他一共 {n} 位群友报过），"
+                f"现在的进度：{state}。接话时把这个进度自然地告诉他（这条进度是刚查到的，可以说；不报编号、不提别人名字、"
+                "不夸大也不承诺时间），修好发版时浮汐会在群里 @ 报过的人。")
 
     def _try_feedback_fallback(self, chat: str, payload: dict, q: str, notes: list[str], seq_before: int | None,
                                owner_at: bool, boot_catchup: bool = False, msg_ts: float | None = None) -> bool:

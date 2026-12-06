@@ -37,11 +37,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import threading
 import time
+from collections import Counter
 
 # 「包含在 v0.3.12（2026-11-23 发布）」：fuyu.status 给出的修复版本和发布日期
 _FIXED_RELEASE = re.compile(r"包含在 (v[\w.-]+)（(\d{4}-\d{2}-\d{2}) 发布）")
@@ -51,6 +53,12 @@ log = logging.getLogger("fuxi.feedback")
 
 CATEGORIES = {"bug": "问题", "suggestion": "建议", "question": "提问"}
 MATCH_FLOOR = 0.5      # 没有模型时只靠字面相似度，阈值放高宁可漏配
+KNOWN_CAND = 0.3       # 新消息和已有反馈字面相似到这个程度，才交给模型判断是不是同一个问题
+KNOWN_FLOOR = 0.6      # 没有模型时只认这么像的
+KNOWN_DAYS = 60        # 只和这么多天内还有人提过的反馈比
+KNOWN_SYSTEM = ("你判断群友刚发的一条消息，说的是不是下面某条已有反馈里的同一个问题或同一个建议（同一个功能、同一种坏法）。"
+                "只是同一个功能但坏法不同、只是提到同一个词、或者消息太含糊看不出是哪个问题，都不算。"
+                '只输出 JSON：{"same": 编号或 null}')
 CANDIDATES = 8         # 每条反馈交给模型判断的候选 issue 数
 BATCH = 150            # 每次交给模型的消息条数
 CLASSIFY_EVERY = 3600
@@ -514,7 +522,9 @@ class Feedback:
         lines = []
         for n, m in enumerate(part, 1):
             role = {"owner": "（主人）", "bot": "（bot）"}.get(m.get("role") or "", "")
-            hint = f"（这条是在追问已有条目 #{follow[m['mid']][0]}）" if follow and m["mid"] in follow else ""
+            mounted = self.meta.get("mounted") or {}
+            hint = (f"（这条是在追问已有条目 #{follow[m['mid']][0]}）" if follow and m["mid"] in follow else
+                    f"（这条报的是已有条目 #{mounted[m['mid']][0]} 同一个问题）" if m["mid"] in mounted else "")
             lines.append(f"[{n}] {_hm(m['ts'])} {m.get('name') or '群友'}{role}：{m['text']}{hint}")
         prompt_user = "\n".join(lines)
         try:
@@ -735,6 +745,75 @@ class Feedback:
                 i["issue_score"] = next((s for s, c in cands[i["id"]] if c["number"] == i["issue"]), 0)
                 if i["status"] == "new":
                     i["status"] = "known"
+
+    # ---- 当场认出已知问题 ----
+    def find_known(self, text: str, k: int = 3, now: float | None = None) -> list[tuple[float, dict]]:
+        """新消息像哪几条已有的问题 / 建议：idf 加权的字面相似度，取「消息里的词被条目覆盖多少」和「条目标题被消息
+        覆盖多少」的平均，0~1。只比 KNOWN_DAYS 天内还有人提过、没忽略的。"""
+        from .fuyu import tokens
+        now = now or time.time()
+        q = Counter(tokens(own_words(text)))
+        if len(q) < 3:
+            return []
+        items = [i for i in self.items if i.get("category") in ("bug", "suggestion") and i.get("status") != "ignored"
+                 and float(i.get("last_seen") or 0) > now - KNOWN_DAYS * 86400]
+        if not items:
+            return []
+        docs, df = [], Counter()
+        for it in items:
+            tt = set(tokens(it.get("title") or ""))
+            dt = set(tokens(it.get("detail") or ""))
+            qt = set(tokens(" ".join(own_words(x.split("：", 1)[-1]) for x in it.get("quotes") or [])))
+            docs.append((it, tt, dt, qt))
+            df.update(tt | dt | qt)
+        n = len(items)
+        idf = lambda t: math.log(1 + n / (1 + df[t]))   # noqa: E731
+        qw = {t: idf(t) for t in q}
+        total = sum(qw.values()) or 1
+        scored = []
+        for it, tt, dt, qt in docs:
+            qcov = sum(w * (1.0 if t in tt else 0.7 if t in dt else 0.4 if t in qt else 0) for t, w in qw.items()) / total
+            tw = sum(idf(t) for t in tt) or 1
+            tcov = sum(idf(t) for t in tt if t in q) / tw
+            s = (qcov + tcov) / 2
+            if s > 0:
+                scored.append((round(s, 3), it))
+        scored.sort(key=lambda x: (-x[0], -x[1]["id"]))
+        return scored[:k]
+
+    def known_issue(self, text: str, now: float | None = None) -> dict | None:
+        """这条消息说的是不是已有的某条反馈：字面相似挑候选，模型判断是不是同一个问题（没模型只认很像的）。"""
+        cands = [(s, it) for s, it in self.find_known(text, now=now) if s >= KNOWN_CAND]
+        if not cands:
+            return None
+        loose = cands[0][1] if cands[0][0] >= KNOWN_FLOOR else None
+        if not self.complete:
+            return loose
+        lines = [f"#{it['id']} [{CATEGORIES.get(it['category'], it['category'])}] {it['title']}。{it.get('detail') or ''}"
+                 for _, it in cands]
+        try:
+            data = _json_block(self.complete(KNOWN_SYSTEM, f"群友的消息：{own_words(text)[:300]}\n\n已有反馈：\n" + "\n".join(lines)))
+        except Exception as e:
+            log.warning("认已知问题（模型）失败：%s", e)
+            return loose
+        iid = data.get("same")
+        return next((it for _, it in cands if it["id"] == iid), None)
+
+    def mount(self, it: dict, rec: dict, now: float | None = None) -> bool:
+        """把一条消息当场挂到已有反馈上（加反馈人、原话、群），修好发版时一起 @；整理时模型会看到「这条报的是 #N」。
+        已经挂过返回 False。"""
+        with self._lock:
+            if any(r.get("mid") == rec["mid"] for r in it.get("refs") or []):
+                return False
+            self._merge({"ref": it["id"], "category": it["category"], "title": it["title"], "_msgs": [rec]}, [rec])
+            cut = (now or time.time()) - 3 * 86400
+            mounted = {k: v for k, v in (self.meta.get("mounted") or {}).items() if float(v[1]) > cut}
+            mounted[rec["mid"]] = [it["id"], rec["ts"]]
+            self.meta["mounted"] = mounted
+            it["mounted"] = int(it.get("mounted") or 0) + 1
+            self._save()
+        log.info("当场把 %s 的消息挂到 #%s「%s」", rec.get("name") or rec.get("sender"), it["id"], it["title"])
+        return True
 
     # ---- 查询与操作 ----
     def get(self, iid: int) -> dict | None:
@@ -1302,4 +1381,7 @@ class Feedback:
         if cs["asked"]:
             loop += (f"；30 天回访 {cs['asked']}：好了 {cs['confirmed']}、还不行 {cs['broken']}、"
                      f"没回 {cs['silent']}、等回复 {cs['waiting']}")
+        mounted = sum(int(i.get("mounted") or 0) for i in self.items)
+        if mounted:
+            loop += f"；当场认出已知问题 {mounted} 次"
         return f"{len(self.items)} 条（待处理 {open_}），整理于 {when}{loop}{err}"

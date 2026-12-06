@@ -106,6 +106,7 @@ def gh_code(number: int) -> str:
 
 
 BATCH_WAIT = 30 * 60   # 攒卡：最早那件等了这么久就发
+AWAIT_SEC = 24 * 3600   # 「做」「按你推荐来」只对应一天内发出的卡
 BATCH_MAX = 6          # 攒卡：攒够这么多件就发
 BATCH_CARD_ITEMS = 10  # 一张卡最多列几件，多的下一张
 FEED_KEEP = 200        # 管理台「最近动态」留多少条
@@ -1648,6 +1649,27 @@ class Autopilot:
 
     def _all_items(self) -> list[dict]:
         return list(self.b.feedback.items) + self._all_gh_views()
+
+    def awaiting(self, now: float | None = None, within: float = AWAIT_SEC) -> list[dict]:
+        """等主人回 /做 /别做 的分诊卡（先问你、决策 agent 说要你定），最近发出的在前。
+        主人在私聊里只回「做」「按你推荐来」「别做」时就对应这些卡。"""
+        now = now or time.time()
+        out = []
+        for it in self._all_items():
+            ap = self.ap(it)
+            if ap.get("stage") != "triaged" or ap.get("go") or ap.get("rejected") or ap.get("coalesced_to"):
+                continue
+            d = ap.get("decided")
+            if not (d == "hold" or (ap.get("gate") == "propose" and d not in ("go", "skip"))):
+                continue
+            at = float(ap.get("notified_at") or ap.get("card_queued_at") or 0)
+            if at and now - at <= within:
+                out.append((at, it))
+        return [it for _, it in sorted(out, key=lambda x: -x[0])]
+
+    def card_at(self, it: dict) -> float:
+        ap = self.ap(it)
+        return float(ap.get("notified_at") or ap.get("card_queued_at") or 0)
 
     def resend_pending(self, now: float | None = None) -> int:
         now = now or time.time()

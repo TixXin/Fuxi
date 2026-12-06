@@ -63,6 +63,18 @@ BETA_RE = re.compile(
     r"(?:beta|测试版|内测版)(?:\s*版)?\s*(?:吧|呗|了|一下|出去)?[。！!~～]*$",
     re.I,
 )
+# 私聊回分诊卡：「做」「开工」「按你推荐来」「别做」，可带编号「做 56」「别做 #1516」（/做 /别做 由遥控命令处理）
+_CARD_REF = r"\s*(?P<ref>(?:fb-?|gh-?|#)?\d+)?"
+CARD_GO_RE = re.compile(
+    r"^(?:那就|就|好[，,]?\s*|可以[，,]?\s*)?"
+    r"(?:做|开工|开干|干吧|修吧|做吧|开工吧|按(?:你的?)?推荐(?:的方案|的)?(?:来|做|办)?|按你说的(?:来|做|办)|照推荐(?:的)?(?:来|做)?)"
+    r"(?:吧|呗)?" + _CARD_REF + r"\s*[。！!~～]*$",
+    re.I,
+)
+CARD_NO_RE = re.compile(
+    r"^(?:别做|不做|先别做|不用做|跳过)(?:了|吧)?" + _CARD_REF + r"\s*[。！!~～]*$",
+    re.I,
+)
 # 派给电脑的任务里像要动代码 / 发版的：写模式；其余（查、看、调研、分析）一律只读
 WRITE_TASK_RE = re.compile(
     r"适配|实现|开发|修复|修一下|修掉|改代码|重构|新增|加个|加上|提\s*pr|发版|发正式版|发布|发\s*beta|升级|迁移|写代码|补测试",
@@ -265,9 +277,20 @@ class OwnerAgent:
             return None
         clean = self._clean_text(payload)
         remote = getattr(self.b, "remote", None)
+        private = payload.get("chat_type") != "group"
+        remote_on = remote is not None and payload.get("chat_type") == "private" and remote.has_active()
 
-        # 0) 私聊直通模式：当前有活跃远程 Agent 会话时，主人私聊自动转发给电脑上的 Claude
-        if remote is not None and payload.get("chat_type") == "private" and remote.has_active():
+        # 1) 浮汐当场就能办的短回复：待确认动作、「合并」「发 beta」、回分诊卡的「做 / 别做 / 按你推荐来」。
+        #    远程会话开着也先在这里接，只让出比会话最近一次回话还早的东西（以前一律转给电脑上的 Claude：
+        #    「发 beta」在只读会话里跑了 6 分钟什么也没做）
+        if clean:
+            since = remote.last_reply_at() if remote_on and hasattr(remote, "last_reply_at") else 0.0
+            res = self._quick(chat, clean, private, since)
+            if res is not None:
+                return res
+
+        # 2) 私聊直通模式：当前有活跃远程 Agent 会话时，其余私聊转发给电脑上的 Claude
+        if remote_on:
             imgs = self._batch_images_b64(chat, batch)
             res = remote.handle_private_message(clean, images=imgs)
             if res is not None:
@@ -275,36 +298,6 @@ class OwnerAgent:
 
         if not clean:
             return None
-
-        # 1) 优先处理本会话的待确认动作（零额外模型调用）
-        pend = self._pop_pending(chat)
-        if pend:
-            first_line = clean.splitlines()[0].strip()
-            if CONFIRM_RE.match(first_line):
-                self.pending.pop(chat, None)
-                try:
-                    return str(pend["fn"]())
-                except Exception as e:
-                    log.exception("确认执行失败")
-                    return f"执行出错：{e}"
-            if CANCEL_RE.match(first_line):
-                self.pending.pop(chat, None)
-                return f"好，已取消：{pend['desc']}"
-
-        private = payload.get("chat_type") != "group"
-        # 2) 私聊回「合并」接最近通知里的 PR：不调模型，直接出合并预览
-        if private:
-            m = MERGE_RE.match(clean) if "\n" not in clean else None
-            if m:
-                res = self._merge_shortcut(chat, int(m.group(1)) if m.group(1) else 0)
-                if res is not None:
-                    self.note_owner_reply(chat)
-                    return res
-
-        # 2.5) 「发 beta」：不调模型，直接出确认
-        if "\n" not in clean and BETA_RE.match(clean):
-            self.note_owner_reply(chat)
-            return self._exec(chat, "autopilot_beta", {})
 
         # 3) 初筛：私聊和群里主人 @ / 引用浮汐每句都过路由，只跳过纯表情/图片占位；
         #    群里没 @ 的（刚聊过 3 分钟内的连续指挥）仍先走关键词初筛
@@ -402,6 +395,73 @@ class OwnerAgent:
             "fn": lambda _a=args: self._exec(chat, "remote_start", dict(_a)),
         }
         return "\n".join(lines)
+
+    def _quick(self, chat: str, clean: str, private: bool, since: float = 0.0) -> str | None:
+        """不调模型的短回复。since > 0（远程会话开着）时，只接比会话最近一次回话更新的待确认、通知和卡片。"""
+        first_line = clean.splitlines()[0].strip()
+        single = "\n" not in clean
+        pend = self._pop_pending(chat)
+        if pend and float(pend.get("at") or 0) >= since:
+            if CONFIRM_RE.match(first_line):
+                self.pending.pop(chat, None)
+                try:
+                    return str(pend["fn"]())
+                except Exception as e:
+                    log.exception("确认执行失败")
+                    return f"执行出错：{e}"
+            if CANCEL_RE.match(first_line):
+                self.pending.pop(chat, None)
+                return f"好，已取消：{pend['desc']}"
+        # 私聊回「合并」接最近通知里的 PR：不调模型，直接出合并预览
+        if private and single:
+            m = MERGE_RE.match(clean)
+            if m and (m.group(1) or self._latest_notice_at(chat) >= since):
+                res = self._merge_shortcut(chat, int(m.group(1)) if m.group(1) else 0)
+                if res is not None:
+                    self.note_owner_reply(chat)
+                    return res
+        # 「发 beta」：不调模型，直接出确认
+        if single and BETA_RE.match(clean):
+            self.note_owner_reply(chat)
+            return self._exec(chat, "autopilot_beta", {})
+        # 回分诊卡：「做」「按你推荐来」「别做」对应最近等你回的那张卡
+        if private and single:
+            res = self._card_shortcut(clean, since)
+            if res is not None:
+                self.note_owner_reply(chat)
+                return res
+        return None
+
+    def _latest_notice_at(self, chat: str) -> float:
+        memo = getattr(self.b, "memo", None)
+        try:
+            recent = memo.recent_notices(chat) if memo is not None else []
+        except Exception:
+            return 0.0
+        return float(recent[0].get("ts") or 0) if recent else 0.0
+
+    def _card_shortcut(self, clean: str, since: float = 0.0) -> str | None:
+        """「做 / 开工 / 按你推荐来 / 别做」，可带编号（做 56、别做 #1516）。不带编号时对应一天内唯一一张等你回的卡；
+        有好几张就列出来让你挑；一张都没有返回 None，交给后面的路由。"""
+        m_go, m_no = CARD_GO_RE.match(clean), CARD_NO_RE.match(clean)
+        m = m_go or m_no
+        ap = getattr(self.b, "autopilot", None)
+        if not m or ap is None or not hasattr(ap, "awaiting"):
+            return None
+        go = bool(m_go)
+        ref = (m.group("ref") or "").strip()
+        if ref:
+            return ap.approve(ref, go=go)
+        from .autopilot import item_code, item_cmd_ref
+        cards = [it for it in ap.awaiting() if ap.card_at(it) >= since]
+        if not cards:
+            return None
+        if len(cards) > 1:
+            verb = "做" if go else "别做"
+            listing = "、".join(item_code(it) for it in cards[:6])
+            return (f"等你回的卡有 {len(cards)} 张：{listing}。回「{verb} 编号」，"
+                    f"比如「{verb} {item_cmd_ref(cards[0])}」。")
+        return ap.approve(item_cmd_ref(cards[0]), go=go)
 
     def _merge_shortcut(self, chat: str, number: int) -> str | None:
         """私聊回「合并」：最近通知里只有一个 PR（或主人给了 PR 号）就直接出合并预览；对不上返回 None 交给路由器。"""

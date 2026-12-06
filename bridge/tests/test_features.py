@@ -408,6 +408,30 @@ class CareTest(unittest.TestCase):
         self.assertEqual(self.c.tick(manual=True), "sent")
         self.assertEqual((self.c.fails, self.c.retry_at), (0, 0.0))
 
+    def test_ignored_care_backs_off_even_when_owner_sends_commands(self):
+        """主人天天发 /命令、回卡片，但对搭话本身连着 3 条没接：降到每天最多一条；接了一句就恢复。"""
+        import time as _t
+        from fuxi_bridge.messages import Message
+        now = _t.time()
+        self.c.sent_at = [now - 3 * 86400, now - 2 * 86400, now - 3600]
+        hist = [
+            Message("wxid_m", 1, 1, "text", "wxid_m", False, int(now - 3 * 86400 + 600), "/状态", "", "m0"),
+            Message("wxid_m", 2, 2, "text", "wxid_m", False, int(now - 2 * 86400 + 300), "/做 51", "", "m0"),
+            Message("wxid_m", 3, 3, "text", "wxid_m", False, int(now - 86400), "合并", "", "m0"),   # 不在任何搭话的半小时内
+        ]
+        self.b.reader.history.return_value = hist
+        self.assertEqual(self.c._ignored_streak("wxid_m"), 3)
+        self.assertIn("降到每天最多一条", self.c.tick())
+        self.b.kernel.care_text.assert_not_called()
+        # 一天后可以再发一条
+        self.c.sent_at[-1] = now - 86400 - 60
+        self.assertEqual(self.c.tick(), "sent")
+        self.assertEqual(len(self.c.sent_at), 4)
+        self.assertEqual(care.Care(self.b, self.path).sent_at[-1], self.c.sent_at[-1], "搭话时间要存盘")
+        # 接了一句（不是命令）就清零
+        hist.append(Message("wxid_m", 4, 4, "text", "wxid_m", False, int(self.c.sent_at[-1] + 120), "刚忙完", "", "m0"))
+        self.assertEqual(self.c._ignored_streak("wxid_m"), 0)
+
     def test_relogin_clears_backoff(self):
         self.b.send.return_value = mock.Mock(ok=False, error="放弃发送")
         self.c.tick()

@@ -278,6 +278,18 @@ class AutoGoTest(unittest.TestCase):
         b.autopilot.queue(NOW + 120)
         self.assertEqual(sum("开工了" in t for t in b.sent), 1, "只通知一次")
 
+    def test_awaiting_lists_cards_waiting_for_owner(self):
+        """「做」「按你推荐来」靠 awaiting() 找卡：先问你、还没开工、一天内发出的。"""
+        b = FakeBridge([item(51), item(52), item(53)])
+        b.autopilot.record(51, {"event": "triage", "triage": TRIAGE, "gate": "propose"}, now=NOW)
+        b.autopilot.record(52, {"event": "triage", "triage": TRIAGE, "gate": "propose"}, now=NOW + 10)
+        b.autopilot.record(53, {"event": "triage", "triage": {**TRIAGE, "decision": "auto_fix"}, "gate": "auto_fix"}, now=NOW + 20)
+        ids = [it["id"] for it in b.autopilot.awaiting(NOW + 30)]
+        self.assertEqual(ids, [52, 51], "直接修的不算；新的在前")
+        b.autopilot.approve("52")
+        self.assertEqual([it["id"] for it in b.autopilot.awaiting(NOW + 40)], [51], "批了就不再等")
+        self.assertEqual(b.autopilot.awaiting(NOW + 2 * 86400), [], "过了一天不再对应")
+
     def test_reply_wins(self):
         b = FakeBridge([item()])
         self.triaged(b)

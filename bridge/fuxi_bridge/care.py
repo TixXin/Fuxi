@@ -49,6 +49,9 @@ class Care:
     BACKOFF_MAX = 7200
     FAIL_DAILY_CAP = 3       # 当天失败这么多次就不再试，明天重新开始
     MAX_UNANSWERED = 2       # 对方连续这么多条自己发出的消息都没回复，暂停主动搭话直到对方开口
+    IGNORED_CAP = 3          # 连续这么多条搭话对方都没接（只算对搭话本身的回应），降到每天最多一条
+    REPLY_WINDOW = 1800      # 搭话后这么久内对方说了句不是 / 命令的话，算接了
+    KEEP_SENT = 20
 
     def __init__(self, bridge: "Bridge", state_path: str, interval: float = 60):
         self.b = bridge
@@ -63,6 +66,7 @@ class Care:
         self.fails_today = 0
         self.retry_at = 0.0    # 退避到这个时间（time.time()）之前不再尝试
         self._wx_bad = False   # 上一轮看到微信窗口不正常
+        self.sent_at: list[float] = []   # 最近几次搭话的时间（秒），判断主人接没接
         self._lock = threading.Lock()
         self._load()
 
@@ -72,13 +76,14 @@ class Care:
             with open(self.path) as f:
                 d = json.load(f)
             self.last_ms, self.day, self.sent_today = int(d.get("last", 0)), d.get("day", ""), int(d.get("sent", 0))
+            self.sent_at = [float(x) for x in d.get("sent_at") or []][-self.KEEP_SENT:]
         except (OSError, ValueError):
             pass
 
     def _save(self) -> None:
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"last": self.last_ms, "day": self.day, "sent": self.sent_today}, f)
+            json.dump({"last": self.last_ms, "day": self.day, "sent": self.sent_today, "sent_at": self.sent_at}, f)
         os.replace(tmp, self.path)
 
     def _today(self) -> int:
@@ -181,6 +186,31 @@ class Care:
                 break
         return streak
 
+    def _ignored_streak(self, chat: str) -> int:
+        """最近连续几条搭话对方没接。主人天天发遥控命令、回自动驾驶卡片，那些不算接话：
+        只看每条搭话之后 REPLY_WINDOW 内（到下一条搭话为止）有没有一句不是 / 开头的话。"""
+        if not self.sent_at:
+            return 0
+        reader = getattr(self.b, "reader", None)
+        try:
+            hist = reader.history(chat, int(self.sent_at[0]) - 1) if reader is not None else []
+        except Exception:
+            return 0
+        if not isinstance(hist, (list, tuple)):
+            return 0
+        theirs = [float(m.create_time) for m in hist
+                  if not getattr(m, "is_self", False) and str(getattr(m, "text", "") or "").strip()
+                  and not str(m.text).strip().startswith("/") and getattr(m, "type", "text") == "text"]
+        streak = 0
+        stamps = list(self.sent_at)
+        for i in range(len(stamps) - 1, -1, -1):
+            start = stamps[i]
+            end = min(start + self.REPLY_WINDOW, stamps[i + 1] if i + 1 < len(stamps) else float("inf"))
+            if any(start < t <= end for t in theirs):
+                break
+            streak += 1
+        return streak
+
     def _tick(self, manual: bool = False) -> str:
         b = self.b
         if not b.care_on:
@@ -213,6 +243,10 @@ class Care:
             return "内核没给目标"
         if not manual and self._unanswered_streak(chat) >= self.MAX_UNANSWERED:
             return f"对方已连续 {self.MAX_UNANSWERED} 条未回复，等对方开口后再搭话"
+        if not manual and self.sent_at and time.time() - self.sent_at[-1] < 86400:
+            ignored = self._ignored_streak(chat)
+            if ignored >= self.IGNORED_CAP:
+                return f"最近 {ignored} 条搭话都没接，降到每天最多一条"
         if not b.allowlist.allows(chat):
             return f"{b.name_of(chat)} 不在白名单"
         allowed, reason = b.kernel.send_permission(chat, b.name_of(chat))
@@ -235,6 +269,7 @@ class Care:
         self.last_ms = int(time.time() * 1000)
         self._today()
         self.sent_today += 1
+        self.sent_at = (self.sent_at + [time.time()])[-self.KEEP_SENT:]
         self._save()
         try:
             b.kernel.care_sent(chat, text, chat.endswith("@chatroom"), uuid.uuid4().hex[:16])

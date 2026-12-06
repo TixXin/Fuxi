@@ -173,3 +173,79 @@ class OwnerAgentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuickReplyTest(unittest.TestCase):
+    """私聊短回复：「做」「按你推荐来」对应最近等你回的分诊卡；远程会话开着时「发 beta」「合并」和新卡片的回复不再被转给电脑。
+    2026-12-04/06 真实对话：「按你推荐来」「做」都没接住，要重打 /做 编号；「发 beta」被只读会话接走跑了 6 分钟。"""
+
+    def setUp(self):
+        self.b, self.a = make_bridge()
+        now = time.time()
+        self.card = {"source": "github", "id": 1516, "autopilot": {"stage": "triaged", "gate": "propose", "notified_at": now - 60}}
+        ap = mock.Mock()
+        ap.awaiting.return_value = [self.card]
+        ap.card_at.side_effect = lambda it: it["autopilot"]["notified_at"]
+        ap.approve.side_effect = lambda ref, go=True: f"{'做' if go else '别做'}:{ref}"
+        ap.mode.return_value = "beta"
+        ap.meta = {}
+        self.b.autopilot = ap
+        self.b.remote = mock.Mock()
+        self.b.remote.has_active.return_value = False
+        self.b.remote.handle_private_message.return_value = "已发给 MAC（#R2）继续执行…"
+
+    def dm(self, text):
+        return self.a.maybe_handle("wxid_owner", p(text, chat_type="private", at_me=False))
+
+    def test_go_binds_to_the_only_waiting_card(self):
+        self.assertEqual(self.dm("做"), "做:#1516")
+        self.assertEqual(self.dm("按你推荐来"), "做:#1516")
+        self.assertEqual(self.dm("别做"), "别做:#1516")
+        self.assertEqual(self.dm("做 56"), "做:56")
+        self.b.kernel.complete.assert_not_called()
+
+    def test_several_cards_are_listed(self):
+        now = time.time()
+        other = {"source": "fb", "id": 57, "autopilot": {"notified_at": now - 30}}
+        self.b.autopilot.awaiting.return_value = [other, self.card]
+        with mock.patch("fuxi_bridge.autopilot.item_code", side_effect=lambda it: f"X-{it['id']}"), \
+             mock.patch("fuxi_bridge.autopilot.item_cmd_ref", side_effect=lambda it: str(it["id"])):
+            out = self.dm("按你推荐来")
+        self.assertIn("等你回的卡有 2 张：X-57、X-1516", out)
+        self.assertIn("「做 57」", out)
+        self.b.autopilot.approve.assert_not_called()
+
+    def test_no_card_falls_through_to_router(self):
+        self.b.autopilot.awaiting.return_value = []
+        self.b.kernel.complete.return_value = '{"mode":"chat"}'
+        self.assertIsNone(self.dm("做"))
+        self.b.kernel.complete.assert_called_once()
+
+    def test_remote_session_keeps_its_own_follow_ups(self):
+        r = self.b.remote
+        r.has_active.return_value = True
+        r.last_reply_at.return_value = time.time()          # 会话刚回过话，比卡片新
+        self.assertEqual(self.dm("按你推荐来"), "已发给 MAC（#R2）继续执行…")
+        self.assertEqual(self.dm("再看下第二条"), "已发给 MAC（#R2）继续执行…")
+        self.b.autopilot.approve.assert_not_called()
+        # 卡片比会话最近一次回话新：回卡片
+        r.last_reply_at.return_value = time.time() - 600
+        self.assertEqual(self.dm("做"), "做:#1516")
+
+    def test_ship_beta_is_never_sent_to_remote_session(self):
+        r = self.b.remote
+        r.has_active.return_value = True
+        r.last_reply_at.return_value = time.time()
+        out = self.dm("发 beta")
+        self.assertIn("【确认】立即排一班 beta", out)
+        self.b.autopilot.request_beta.return_value = "好，已排入立即发 beta 车次"
+        r.last_reply_at.return_value = time.time() - 1      # 确认比会话回话新
+        self.assertEqual(self.dm("好"), "好，已排入立即发 beta 车次")
+        r.handle_private_message.assert_not_called()
+
+    def test_confirm_older_than_remote_reply_goes_to_remote(self):
+        self.a.pending["wxid_owner"] = {"at": time.time() - 120, "desc": "x", "fn": lambda: "bridge"}
+        r = self.b.remote
+        r.has_active.return_value = True
+        r.last_reply_at.return_value = time.time() - 10     # 会话在确认之后又问了一句
+        self.assertEqual(self.dm("好"), "已发给 MAC（#R2）继续执行…")

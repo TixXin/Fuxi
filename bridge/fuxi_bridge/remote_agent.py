@@ -187,6 +187,14 @@ class RemoteAgent:
               f"后续在私聊里直接回复都会转发给电脑上的 Claude 接着做；发「停一下」打断当前轮，发「退出 agent」或「关闭终端」结束。{offline}")
         return dict(sess), dm
 
+    def last_reply_at(self) -> float:
+        """活跃会话最近一次回话的时间；没有会话返回 0。"""
+        with self._lock:
+            s = self.active
+            if not s or s.get("status") != "active":
+                return 0.0
+            return float(s.get("replied_at") or s.get("created_at") or 0)
+
     def has_active(self) -> bool:
         with self._lock:
             return bool(self.active and self.active.get("status") == "active")
@@ -309,6 +317,7 @@ class RemoteAgent:
                 s["claude_session_id"] = claude_session_id
             s["turns"] = int(s.get("turns") or 0) + 1
             s["last_at"] = now
+            s["replied_at"] = now
             s["in_flight"] = False
             s["warned_long"] = False
             if s.get("status") == "active" and s["queue"]:

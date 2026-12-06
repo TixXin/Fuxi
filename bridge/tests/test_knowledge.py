@@ -527,6 +527,18 @@ class AssistTest(unittest.TestCase):
         self.assertEqual(p["text"], "@浮汐 哈哈哈")
         self.assertFalse(p.get("fuxi_context"))                       # 不是提问：什么都不加
 
+    def test_owner_question_is_not_handed_back_to_owner(self):
+        """主人自己在群里问资料里没有的：不私聊「群求助」给他自己，也不让浮汐说「转给开发者」。"""
+        b = assist_bridge()
+        b.masters = ["wxid_owner"]
+        with mock.patch("threading.Thread") as th:
+            th.return_value.start = lambda: th.call_args.kwargs["target"]()
+            p = {**payload("@浮汐 能导出到 Notion 吗", name="煜哥"), "sender_id": "wxid_owner"}
+            b._assist("g@chatroom", p)
+        self.assertNotIn("会转给开发者", p.get("fuxi_context", ""))
+        self.assertIn("问的是开发者本人", p.get("fuxi_context", ""))
+        b.send.assert_not_called()
+
     def test_version_question_uses_fuyu(self):
         b = assist_bridge()
         b.fuyu.latest.return_value = {"tag_name": "v0.3.13"}

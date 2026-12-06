@@ -733,7 +733,7 @@ class AssistMixin:
                     append_context(
                         payload,
                         *evidence,
-                        "浮屿资料与仓库里暂未查到这个问题的直接答案。请坦诚直说目前没有对应资料、会转给开发者确认，严禁编造。",
+                        self._unknown_note(payload, "浮屿资料与仓库里暂未查到这个问题的直接答案。请坦诚直说目前没有对应资料、会转给开发者确认，严禁编造。"),
                         NO_PROMISE_RULE,
                     )
                     self._handoff(chat, payload, q)
@@ -756,7 +756,7 @@ class AssistMixin:
             blocks.append("浮屿仓库的最新情况，回答版本、修没修时参考；开发记录未必就是对方说的问题，对不上就别提：\n" + "\n".join(notes))
             log.info("产品助手 %s：附上仓库信息 %d 条", self.name_of(chat), len(notes))
         if not hits and not sure and is_q:
-            blocks.append("浮屿资料里没找到这个问题的答案。不确定就直说不知道或需要核实源码，严禁猜测编造原因，简短告诉对方会转给开发者即可。")
+            blocks.append(self._unknown_note(payload, "浮屿资料里没找到这个问题的答案。不确定就直说不知道或需要核实源码，严禁猜测编造原因，简短告诉对方会转给开发者即可。"))
             self._handoff(chat, payload, q)
         if blocks:
             append_context(payload, *blocks, NO_PROMISE_RULE)
@@ -1073,7 +1073,7 @@ class AssistMixin:
         if hits or notes:
             blocks.append("群里没直接 @ 你，但这个问题资料里有答案；自然顺手帮答一句即可，别用客服腔。")
         elif allow_unknown:
-            blocks.append("群友问了一个浮屿产品问题，但文档里暂时没写答案。严禁编造，简短自然地说文档里没找到、会转给开发者确认即可，别用客服腔。")
+            blocks.append(self._unknown_note(payload, "群友问了一个浮屿产品问题，但文档里暂时没写答案。严禁编造，简短自然地说文档里没找到、会转给开发者确认即可，别用客服腔。"))
             self._handoff(chat, payload, q)
         else:
             return False
@@ -1393,7 +1393,20 @@ class AssistMixin:
             self.notify_owner(text)
         threading.Thread(target=go, name="fb-notify", daemon=True).start()
 
+    def _from_owner(self, payload: dict) -> bool:
+        sender = payload.get("sender_id") or payload.get("user_id") or ""
+        return bool(sender) and sender in set(getattr(self, "masters", None) or [])
+
+    def _unknown_note(self, payload: dict, default: str) -> str:
+        """资料里没答案时给模型的提示。问的是主人（开发者本人）就别说「转给开发者」。"""
+        if self._from_owner(payload):
+            return "问的是开发者本人。浮屿资料和仓库里没查到这个问题的直接答案：直说没查到，严禁编造，别说转给开发者。"
+        return default
+
     def _handoff(self, chat: str, payload: dict, q: str) -> None:
+        if self._from_owner(payload):   # 主人自己在群里问的，转人工就是转回给他自己
+            log.info("产品助手 %s：资料里没找到，提问的是主人，不转人工", self.name_of(chat))
+            return
         now = time.time()
         recent = [t for t, c in self.handoffs if now - t < 3600]
         if len(recent) >= 10 or any(c == chat and now - t < 180 for t, c in self.handoffs):

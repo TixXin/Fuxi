@@ -28,7 +28,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
-from . import jobs, research
+from . import jobs, profiles, research
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -129,6 +129,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.feedback = feedback.Feedback(os.path.join(state, "feedback"),
                                           complete=lambda system, text: self.kernel.complete(system, text, 2500),
                                           fuyu=self.fuyu)
+        self.profiles = profiles.Profiles(os.path.join(state, "feedback", "profiles.json"))
+        self.feedback.profiles = self.profiles
         self.outreach = outreach.Outreach(self, os.path.join(state, "outreach"))
         self.community = community.CommunityWatcher(self, os.path.join(state, "community"))
         self.groupqr = groupqr.GroupQr(self, os.path.join(state, "groupqr"))

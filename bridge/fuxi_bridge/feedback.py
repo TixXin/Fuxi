@@ -74,6 +74,12 @@ _FOLLOW_ASK = re.compile(
     r"修(?:复|好)?了?(?:吗|没|么|嘛|没有)|修没修|有没有修|(?:修复|解决|处理|搞定|改)(?:好)?了?(?:吗|没|么|嘛)|"
     r"什么时候(?:能)?(?:修|好|解决|更新|改)|进度|怎么样了|好了(?:吗|没|么)|有(?:消息|进展)(?:吗|没|了吗)")
 FOLLOWUP_MAX_CHARS = 60
+# 发版回访后反馈人说「好了」：只认短句，且不带问句语气（「好了吗」是问进度）
+_FOLLOW_OK = re.compile(
+    r"(?:已经|现在|终于|确实|更新后|更新完|升级后)?(?:好了|可以了|正常了|解决了|修好了|没问题了|没事了|没再出现|不会了|"
+    r"ok了|搞定了)(?![吗没么嘛呢？?])|确认(?:修复|好了|解决)|感谢修复|修复了[，,。！!~～]*(?:谢|感谢|👍)", re.I)
+OK_MAX_CHARS = 16
+CONFIRM_SILENT_DAYS = 7   # 回访后这么多天没回，算「没回」
 COVER_SUFFIX = "_vcover.jpg"
 
 
@@ -134,14 +140,37 @@ def _own_words(text: str) -> str:
     return " ".join(x for x in out if x)
 
 
+def own_words(text: str) -> str:
+    """本人打的字（去掉看图 / 语音识别、引用和占位），给反馈人档案认环境用。"""
+    return _own_words(text)
+
+
 def followup_kind(text: str) -> str:
-    """像在追问反馈：「还没好 / 还是这样」→ broken，「修好了吗 / 进度」→ ask，否则空串。"""
+    """像在追问反馈：「还没好 / 还是这样」→ broken，「修好了吗 / 进度」→ ask，
+    「好了 / 可以了」这类确认（短句）→ ok，否则空串。ok 只在条目回访过时才算数（见 confirm）。"""
     words = _own_words(text)
     if not words or len(words) > FOLLOWUP_MAX_CHARS:
         return ""
     if _FOLLOW_BROKEN.search(words):
         return "broken"
-    return "ask" if _FOLLOW_ASK.search(words) else ""
+    if _FOLLOW_ASK.search(words):
+        return "ask"
+    return "ok" if len(words) <= OK_MAX_CHARS and _FOLLOW_OK.search(words) else ""
+
+
+def stage(it: dict) -> str:
+    """闭环到了哪一步：confirmed（反馈人确认好了）| released（修复随测试版或正式版发出）
+    | merged（修复已合并或已处理，还没发版）| 空串（还没修完）。reopened 等未完成状态返回空串。"""
+    if it.get("status") != "fixed":
+        return ""
+    if (it.get("confirm") or {}).get("state") == "confirmed":
+        return "confirmed"
+    if it.get("released_in") or it.get("fixed_in"):
+        return "released"
+    return "merged"
+
+
+STAGE_ZH = {"merged": "已合并", "released": "已发版", "confirmed": "反馈人已确认"}
 
 
 def _day(ts: float | None = None) -> str:
@@ -187,6 +216,7 @@ class Feedback:
         self.meta: dict = self._read("meta.json", {})
         self.items: list[dict] = self._read("items.json", [])
         self.followup_days = lambda: FOLLOWUP_DAYS   # 桥接换成读设置「反馈追问天数」
+        self.profiles = None   # 桥接挂上 profiles.Profiles：新条目缺平台时用反馈人档案补
 
     # ---- 文件 ----
     def _path(self, name: str) -> str:
@@ -454,6 +484,12 @@ class Feedback:
             kind = followup_kind(m.get("text") or "")
             if not kind:
                 continue
+            if kind == "ok":
+                it = self.confirm_target(m["chat"], m["sender"], m["ts"])
+                if it:
+                    self.confirm(it, m["sender"], m["ts"], m)
+                    out[m["mid"]] = (it["id"], False)
+                continue
             it = self.find_followup(m["chat"], m["sender"], m["ts"])
             if it:
                 out[m["mid"]] = (it["id"], self.note_followup(it, [m], broken=kind == "broken", now=now))
@@ -535,7 +571,31 @@ class Feedback:
         cur["refs"] = refs[-MAX_REFS:]
         if cur["category"] == "question" and it.get("answered") and cur["status"] == "new":
             cur["status"] = "answered"
+        self._apply_profiles(cur)
         return new, cur
+
+    def _apply_profiles(self, cur: dict) -> None:
+        """反馈人档案 ↔ 条目：条目缺平台用档案补；只有一个反馈人、条目平台明确而档案没有时记进档案；
+        每个反馈人的环境写进 env（开 issue、自动驾驶分诊时带上）。"""
+        prof = self.profiles
+        reps = [r for r in cur.get("reporters") or [] if r.get("wxid")]
+        if prof is None or not reps:
+            return
+        plat = cur.get("platform") or "未知"
+        if plat in ("Windows", "macOS") and len(reps) == 1 and not prof.platform(reps[0]["wxid"]):
+            prof.update(reps[0]["wxid"], reps[0].get("name") or "", {"platform": plat}, "item", cur.get("last_seen"))
+        known = {prof.platform(r["wxid"]) for r in reps} - {""}
+        if plat == "未知" and known:
+            cur["platform"] = known.pop() if len(known) == 1 else "都有"
+            cur["platform_from"] = "profile"
+        env = {r["wxid"]: prof.env(r["wxid"]) for r in reps}
+        env = {k: v for k, v in env.items() if v}
+        if env:
+            cur["env"] = env
+
+    def env_lines(self, it: dict) -> list[str]:
+        """条目里各反馈人的环境（不带人名，开 issue 用）：去重后的「Windows 11 · 浮屿 0.3.15」。"""
+        return list(dict.fromkeys(v for v in (it.get("env") or {}).values() if v))
 
     @staticmethod
     def _refs_from_quotes(it: dict, recs: list[dict]) -> list[dict]:
@@ -718,8 +778,96 @@ class Feedback:
                 it["reopened_from"] = it["status"]
                 it["reopened_at"] = now
                 it["status"] = "reopened"
+            conf = it.get("confirm") or {}
+            if broken and conf.get("state") in ("asked", "silent", "confirmed"):
+                conf.update(state="broken", at=ts)
+                it["confirm"] = conf
             self._save()
             return reopened
+
+    # ---- 发版回访 ----
+    def ask_confirm(self, items: list[dict], tag: str, now: float | None = None) -> None:
+        """修复随 tag 发出、群里已 @ 反馈人请他更新后回一句：记下回访，等「好了 / 还不行」。"""
+        now = now or time.time()
+        with self._lock:
+            for it in items:
+                it["released_in"] = tag
+                conf = it.get("confirm") or {}
+                if conf.get("state") == "confirmed":
+                    continue
+                it["confirm"] = {"state": "asked", "tag": tag, "asked_at": now}
+            self._save()
+
+    def confirm_target(self, chat: str, sender: str, ts: float | None = None) -> dict | None:
+        """sender 报过、已回访（还没确认）的条目里最近回访的那条；同一个群的才算，回访后 FOLLOWUP_DAYS 内有效。"""
+        ts = ts or time.time()
+        best = None
+        for it in self.items:
+            conf = it.get("confirm") or {}
+            if it["status"] != "fixed" or conf.get("state") not in ("asked", "silent"):
+                continue
+            if it.get("chats") and chat not in it["chats"]:
+                continue
+            if not any(r.get("wxid") == sender for r in it.get("reporters") or []):
+                continue
+            asked = float(conf.get("asked_at") or 0)
+            if asked > ts + 60 or ts - asked > self.followup_days() * 86400:
+                continue
+            if best is None or asked > best[0]:
+                best = (asked, it)
+        return best[1] if best else None
+
+    def confirm(self, it: dict, sender: str, ts: float | None = None, rec: dict | None = None) -> bool:
+        """反馈人回访后说好了：记成反馈人确认。同一条消息只记一次；返回这次是否新记。"""
+        ts = ts or time.time()
+        with self._lock:
+            conf = it.get("confirm") or {}
+            mid = (rec or {}).get("mid") or ""
+            if mid and mid in (conf.get("mids") or []):
+                return False
+            by = conf.setdefault("by", [])
+            if sender and sender not in by:
+                by.append(sender)
+            if mid:
+                conf["mids"] = ((conf.get("mids") or []) + [mid])[-10:]
+            fresh = conf.get("state") != "confirmed"
+            conf.update(state="confirmed", at=ts)
+            it["confirm"] = conf
+            if rec and rec.get("text"):
+                q = f"{_hm(ts)} {rec.get('name') or ''}：{rec['text'][:200]}"
+                if q not in it.setdefault("quotes", []):
+                    it["quotes"] = (it["quotes"] + [q])[-8:]
+            self._save()
+            return fresh
+
+    def confirm_stats(self, days: int = 30, now: float | None = None) -> dict:
+        """最近 days 天回访过的条目：确认好了 / 说还不行 / 没回（超过 CONFIRM_SILENT_DAYS 天）/ 等回复。"""
+        now = now or time.time()
+        out = {"asked": 0, "confirmed": 0, "broken": 0, "silent": 0, "waiting": 0}
+        for it in self.items:
+            conf = it.get("confirm") or {}
+            asked = float(conf.get("asked_at") or 0)
+            if not asked or now - asked > days * 86400:
+                continue
+            out["asked"] += 1
+            st = conf.get("state")
+            if st in ("confirmed", "broken"):
+                out[st] += 1
+            elif now - asked > CONFIRM_SILENT_DAYS * 86400:
+                out["silent"] += 1
+            else:
+                out["waiting"] += 1
+        replied = out["confirmed"] + out["broken"]
+        out["rate"] = round(out["confirmed"] / replied, 2) if replied else None
+        return out
+
+    def stage_counts(self) -> dict:
+        out = {"merged": 0, "released": 0, "confirmed": 0}
+        for it in self.items:
+            s = stage(it)
+            if s:
+                out[s] += 1
+        return out
 
     def _fix_status(self, it: dict) -> str:
         """仓库缓存里这条的进度原句（优先看结单时记的 PR，其次 issue）；没有返回空串。"""
@@ -809,6 +957,7 @@ class Feedback:
         with self._lock:
             for it in items:
                 it["fixed_in"], it["status"] = tag, "fixed"
+                it["released_in"] = tag
             self._save()
 
     def mark_issue(self, it: dict, number: int, agent: bool = False, local: bool = False,
@@ -953,6 +1102,8 @@ class Feedback:
                  it.get("detail") or "",
                  f"平台：{it.get('platform') or '未知'}；提到 {it['count']} 次；反馈人：{who}"
                  + (f"；附图 {img_cnt} 张" if img_cnt else ""),
+                 ("环境：" + "；".join(self.env_lines(it))) if it.get("env") else "",
+                 self._confirm_line(it),
                  f"首次 {time.strftime('%m-%d %H:%M', time.localtime(it['first_seen']))}，"
                  f"最近 {time.strftime('%m-%d %H:%M', time.localtime(it['last_seen']))}",
                  f"认领：{it['claimed_by']}" + (f"（分支 {it['claimed_branch']}）" if it.get("claimed_branch") else "")
@@ -967,6 +1118,23 @@ class Feedback:
             lines.append(f"自动驾驶分诊：{it['autopilot'].get('gate', '')}；{tri.get('root_cause') or tri.get('reason') or ''}")
             lines += [f"  {i}. {p}" for i, p in enumerate(tri.get("plan") or [], 1)]
         return "\n".join(x for x in lines if x)
+
+    @staticmethod
+    def _confirm_line(it: dict) -> str:
+        st = stage(it)
+        conf = it.get("confirm") or {}
+        if not st and conf.get("state") != "broken":
+            return ""
+        rel = it.get("released_in") or it.get("fixed_in") or ""
+        line = f"闭环：{STAGE_ZH.get(st, '待复核')}" + (f"（{rel}）" if rel and st != "merged" else "")
+        when = lambda k: time.strftime("%m-%d %H:%M", time.localtime(float(conf[k])))  # noqa: E731
+        if conf.get("state") == "asked":
+            line += f"；{when('asked_at')} 已 @ 反馈人回访，等回话"
+        elif conf.get("state") == "confirmed" and conf.get("at"):
+            line += f"；{when('at')} 反馈人说好了"
+        elif conf.get("state") == "broken" and conf.get("at"):
+            line += f"；{when('at')} 回访时反馈人说还不行"
+        return line
 
     def _agent_line(self, it: dict) -> str:
         if not it.get("agent_at"):
@@ -1021,7 +1189,12 @@ class Feedback:
         elif it.get("status") in ("fixed", "reopened"):
             extra = f"PR #{it['agent_pr']}" if it.get("agent_pr") else (f"issue #{it['issue']}" if it.get("issue") else "")
             if it["status"] == "fixed":
-                tag = " → 已处理" + (f"（{extra}）" if extra else "")
+                st = stage(it)
+                rel = it.get("released_in") or it.get("fixed_in") or ""
+                tag = (f" → {STAGE_ZH[st]}" + (f" {rel}" if st != "merged" and rel else "")
+                       + (f"（{extra}）" if extra else ""))
+                if (it.get("confirm") or {}).get("state") == "asked":
+                    tag += "，等反馈人回话"
             else:
                 tag = " → 待复核：反馈人说还有问题" + (f"（之前 {extra}）" if extra else "")
         elif it.get("issue"):
@@ -1095,4 +1268,10 @@ class Feedback:
         at = self.meta.get("classified_at")
         when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "从未"
         err = f"；上次出错：{self.meta['last_error']}" if self.meta.get("last_error") else ""
-        return f"{len(self.items)} 条（待处理 {open_}），整理于 {when}{err}"
+        sc = self.stage_counts()
+        cs = self.confirm_stats()
+        loop = f"；已修 {sc['merged']} 合并 / {sc['released']} 发版 / {sc['confirmed']} 确认"
+        if cs["asked"]:
+            loop += (f"；30 天回访 {cs['asked']}：好了 {cs['confirmed']}、还不行 {cs['broken']}、"
+                     f"没回 {cs['silent']}、等回复 {cs['waiting']}")
+        return f"{len(self.items)} 条（待处理 {open_}），整理于 {when}{loop}{err}"

@@ -1078,11 +1078,12 @@ class Autopilot:
             lines = [f"{k}. {it['title']}" for k, it in enumerate(its, 1)]
             text = (f"{others + ' ' if others else ''}浮屿测试版 {tag} 已发布，修好了之前反馈的：\n"
                     + "\n".join(lines)
-                    + "\n在 设置 → 关于 → 版本 里切到「测试版」通道即可更新体验，还有问题随时在群里说～")
+                    + "\n在 设置 → 关于 → 版本 里切到「测试版」通道即可更新体验，好了还是还不行都回我一句～")
             job = self.b.send(SendJob(chat=chat, text=text, at=at, source="api"))
             if job.ok:
                 for it in its:
                     self._set(it, beta_notified_tag=tag)
+                self.b.feedback.ask_confirm(its, tag, now)
                 if outreach is not None and hasattr(outreach, "bot_posted"):
                     outreach.bot_posted(chat, now)
                 log.info("自动 beta 通知 %s 已发到 %s（%d 条）", tag, chat, len(its))

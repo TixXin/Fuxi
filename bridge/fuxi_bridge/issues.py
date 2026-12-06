@@ -89,6 +89,7 @@ def draft(it: dict, note: str = "", fix: bool = True, local: bool = False,
         "",
         f"- 类别：{fb.CATEGORIES[it['category']]}",
         f"- 平台：{it.get('platform') or '未知'}",
+        *[f"- 反馈人环境：{scrub(e)}" for e in list(dict.fromkeys((it.get("env") or {}).values()))[:4]],
         f"- 群里反馈：{first}" + (f" ~ {last}" if last != first else "") + f"，{max(people, 1)} 人提到",
     ]
     quotes = [quote_line(q) for q in (it.get("quotes") or [])[-6:]]

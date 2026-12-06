@@ -387,7 +387,7 @@ def announce_act(b: "Bridge", code: str, action: str, confirm: bool = False) -> 
 
 
 def _feedback_row(fb, it: dict, quote_limit: int = 5) -> dict:
-    from .feedback import CATEGORIES, fb_code, media_summary
+    from .feedback import CATEGORIES, STAGE_ZH, fb_code, media_summary, stage
     try:
         progress = fb.progress(it)
     except Exception:
@@ -411,10 +411,21 @@ def _feedback_row(fb, it: dict, quote_limit: int = 5) -> dict:
                "media_summary": media_summary([fn for fn, _, _ in files]),
                "progress": progress,
                "agent": fb._agent_line(it),
-               "autopilot": it.get("autopilot") or {}})
+               "autopilot": it.get("autopilot") or {},
+               "stage": stage(it),
+               "stage_zh": STAGE_ZH.get(stage(it), ""),
+               "released_in": it.get("released_in") or it.get("fixed_in"),
+               "confirm": {k: v for k, v in (it.get("confirm") or {}).items() if k != "by" and k != "mids"},
+               "env": fb.env_lines(it)})
 
 
 # ---- 群反馈 ----
+def _profile_stats(b) -> dict:
+    from .profiles import Profiles
+    prof = getattr(b, "profiles", None)
+    return prof.stats() if isinstance(prof, Profiles) else {}
+
+
 def feedback_list(b: "Bridge", days: int = 30, ignored: bool = False, status: str = "") -> dict:
     fb = b.feedback
     cut = time.time() - days * 86400
@@ -425,6 +436,8 @@ def feedback_list(b: "Bridge", days: int = 30, ignored: bool = False, status: st
     items.sort(key=lambda i: -i["last_seen"])
     rows = [_feedback_row(fb, it, quote_limit=5) for it in items[:200]]
     return {"items": rows, "brief": fb.brief(), "groups": b.cfg.get("feedback_groups") or [],
+            "loop": {"stages": fb.stage_counts(), "confirm": fb.confirm_stats()},
+            "profiles": _profile_stats(b),
             "classifying": getattr(fb, "classifying", False), "last_error": fb.meta.get("last_error", ""),
             "digest_time": b.cfg.get("digest_time"), "group_summary_time": b.cfg.get("group_summary_time")}
 

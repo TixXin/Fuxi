@@ -18,6 +18,7 @@
   /kb /资料                资料库状态；/kb sync 同步；/kb search 问题；/kb faq；/kb add 问题 | 回答；/kb del 编号
   /fb /反馈                最近 7 天群反馈；/fb 1（或 FB-1）看详情；/fb sync 整理；/fb digest 摘要；/fb summary 小结
   /ignore /忽略 编号        忽略该反馈（支持 1 或 FB-1）
+  /档案 /profile [名字] [环境] 反馈人档案（平台、系统、浮屿版本、通道、显示器）；带环境是手动补，如 /档案 小明 win11 0.3.15
   /fix /修 编号 [参数]      预览开 issue 并派修；参数支持 cloud|mac|win、fg|bg、noimg 及补充说明；
                            确认回 /fix 编号 y（如 /fix 1 mac fg → /fix 1 y 在 Mac 弹 Ghostty 前台修）
   /issue /开issue 编号      只开 issue 不派代理（支持 noimg 与补充说明，确认回 /issue 编号 y）
@@ -373,9 +374,32 @@ class Control:
         if cmd in ("小结", "summary"):
             return b.feedback.group_summary() or "今天还没有反馈，今晚不会发群小结。"
         groups = b.cfg.get("feedback_groups")
-        head = (f"反馈群：{'、'.join(groups)}；{b.feedback.brief()}\n" if groups
+        head = (f"反馈群：{'、'.join(groups)}；{b.feedback.brief()}\n{getattr(b, 'profiles', None) and b.profiles.brief() or ''}\n" if groups
                 else "还没设置反馈群（/set 反馈群 群名）\n")
         return head + b.feedback.listing()
+
+    def profiles(self, arg: str) -> str:
+        from . import profiles as prof_mod
+        b = self.b
+        raw = arg.strip()
+        if not raw:
+            return b.profiles.listing()
+        name, _, rest = raw.partition(" ")
+        hits = b.profiles.find(name)
+        if not hits:
+            return f"档案里没有「{name}」（只有在反馈群说过话的群友才有档案）"
+        if len(hits) > 1:
+            return "对上多个人，换个更完整的名字：\n" + "\n".join(f"- {p.get('name') or w}" for w, p in hits[:10])
+        wxid, p = hits[0]
+        if rest.strip():
+            got = b.profiles.owner_set(wxid, p.get("name") or "", rest)
+            if not got:
+                return f"「{rest.strip()}」里没认出平台、版本、通道或显示器"
+            p = b.profiles.get(wxid)
+        env = prof_mod.env_text(p) or "未知"
+        asked = ("；" + time.strftime("%m-%d %H:%M", time.localtime(p["asked_at"])) + " 问过平台") if p.get("asked_at") else ""
+        src = "、".join(f"{k}←{v}" for k, v in (p.get("src") or {}).items())
+        return f"{p.get('name') or wxid}：{env}{asked}" + (f"\n来源：{src}" if src else "")
 
     def outreach(self, arg: str) -> str:
         b = self.b
@@ -604,6 +628,7 @@ COMMANDS = {
     "/浮屿": "fuyu", "/fuyu": "fuyu",
     "/反馈": "feedback", "/fb": "feedback", "/feedback": "feedback",
     "/忽略": "ignore", "/ignore": "ignore",
+    "/档案": "profiles", "/profile": "profiles",
     "/修": "fix", "/fix": "fix",
     "/开issue": "open_issue", "/issue": "open_issue",
     "/自动驾驶": "autopilot", "/autopilot": "autopilot",

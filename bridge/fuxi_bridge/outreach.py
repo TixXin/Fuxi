@@ -331,7 +331,7 @@ class Outreach:
             others = " ".join("@" + n for n in names[1:8])
             lines = [f"{k}. {it['title']}" for k, it in enumerate(its, 1)]
             text = (f"{others + ' ' if others else ''}浮屿 {tag} 发布了，修好了之前在群里反馈的：\n" + "\n".join(lines)
-                    + "\n更新到最新版试试，还有问题随时在群里说～")
+                    + "\n更新到最新版试试，好了还是还不行都回我一句，我好记下～")
             out.append((chat, text, at, its))
         return out
 
@@ -342,6 +342,7 @@ class Outreach:
         from .app import SendJob
         for chat, text, at, its in self.fix_notes(tag):
             self.b.feedback.mark_fixed(its, tag)
+            self.b.feedback.ask_confirm(its, tag)
             if mode == "preview":
                 try:
                     self.b.announcer.create(f"fix-{tag}-{chat}", chat, text, None, at=at)

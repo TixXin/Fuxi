@@ -12,7 +12,7 @@ import re
 import threading
 import time
 
-from . import feedback, knowledge, selfstate
+from . import feedback, knowledge, profiles, selfstate
 from .sending import SendJob
 
 log = logging.getLogger("fuxi")
@@ -869,9 +869,19 @@ class AssistMixin:
         blocks: list[str] = []
         if notes:
             blocks.append("浮屿仓库的相关记录（对不上就别提）：\n" + "\n".join(notes))
+        prof = getattr(self, "profiles", None)
+        env = prof.env(sender) if prof is not None and sender else ""
+        if prof is not None and sender and prof.should_ask(sender) and not profiles.parse_env(q).get("platform"):
+            prof.mark_asked(sender, payload.get("senderName") or "")
+            ask = ("这位群友还没说过用的是 Windows 还是 Mac：接话时顺口问这一句就行（只问平台这一个，"
+                   "别连着问版本号或复现步骤）")
+        else:
+            ask = "不要追问系统版本、浮屿版本号或复现步骤"
+            if env:
+                blocks.append(f"这位群友的环境（之前说过的）：{env}。不用复述，也别再问。")
         blocks.append(
             "群友在反馈一个新问题或建议，没直接 @ 你，开发者暂时没回复；"
-            "请像群里熟人一样简短自然地接一句（一两句话即可，别用机械套话，不要追问系统版本、浮屿版本号或复现步骤，别用客服腔）。"
+            f"请像群里熟人一样简短自然地接一句（一两句话即可，别用机械套话，{ask}，别用客服腔）。"
             "只回应对方刚才这条新反馈本身，不要主动翻旧账提对方以前问过的其他问题，"
             "也严禁凭历史记忆复述「还没修 / 下个版本会做 / 还没定」等未经本轮核实的版本或排期结论。"
         )
@@ -927,6 +937,8 @@ class AssistMixin:
         if not kind or not days or not self._followup_target_ok(payload, sender):
             return False
         ts = float(msg_ts) if msg_ts else time.time()
+        if kind == "ok":
+            return self._try_feedback_confirm(chat, payload, q, sender, ts, seq_before, boot_catchup)
         it = fb.find_followup(chat, sender, ts, days)
         if not it:
             return False
@@ -962,6 +974,40 @@ class AssistMixin:
             "这位群友在追问自己之前报过的问题，没 @ 你。下面是这条反馈的真实记录，只按它回答：不编进度、"
             "版本号和时间，不承诺什么时候修好，也不用报编号；简短自然地告诉对方现在的状态，别用客服腔，别追问系统版本：\n"
             + fb.followup_facts(it),
+        )
+        payload["at_me"] = True
+        table[(chat, sender)] = time.monotonic()
+        self._mark_fb_ack(chat)
+        self._mark_fuyu_proactive(chat)
+        return True
+
+    def _try_feedback_confirm(self, chat: str, payload: dict, q: str, sender: str, ts: float,
+                              seq_before: int | None, boot_catchup: bool) -> bool:
+        """发版回访后反馈人说「好了」：记成反馈人确认，简短接一句。没回访过的「好了」当普通聊天。"""
+        fb = self.feedback
+        it = fb.confirm_target(chat, sender, ts)
+        if not it:
+            return False
+        rec = {"mid": payload.get("msg_id") or f"{chat}:{ts}", "ts": ts, "chat": chat, "sender": sender,
+               "name": payload.get("senderName") or "", "text": q}
+        fresh = fb.confirm(it, sender, ts, rec)
+        log.info("产品助手 %s：%s 确认 %s「%s」已经好了", self.name_of(chat), rec["name"] or "群友",
+                 feedback.fb_code(it["id"]), it["title"])
+        self.events.publish("feedback", {"id": it["id"]})
+        if not fresh or (not boot_catchup and self._owner_recently_active(chat)):
+            return True
+        table = getattr(self, "_fb_followup_at", None)
+        if table is None:
+            table = self._fb_followup_at = {}
+        last = table.get((chat, sender), 0.0)
+        if last and time.monotonic() - last < FB_FOLLOWUP_COOLDOWN:
+            return True
+        if not boot_catchup and self._wait_qa_yield(chat, seq_before, 6, sender=sender):
+            return True
+        append_context(
+            payload,
+            f"这位群友之前反馈的「{it['title']}」修好发版后你 @ 过他，他刚说已经好了。"
+            "简短自然地回一句（一句话即可），别客服腔，别再问别的。",
         )
         payload["at_me"] = True
         table[(chat, sender)] = time.monotonic()

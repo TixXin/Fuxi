@@ -47,10 +47,19 @@ class GroupWorkMixin:
             else:
                 role = "owner" if m.sender in self.masters else ""
                 name = self.name_of(m.sender) if m.sender else "群友"
+            text = self._render(m)
             try:
-                self.feedback.add(m.msg_id, float(m.create_time), m.chat, m.sender, name, self._render(m), role)
+                self.feedback.add(m.msg_id, float(m.create_time), m.chat, m.sender, name, text, role)
             except OSError as e:
                 log.warning("反馈收集写入失败：%s", e)
+            prof = getattr(self, "profiles", None)
+            if prof is not None and not role and m.sender and m.type in ("text", "quote"):
+                try:
+                    got = prof.learn(m.sender, name, feedback.own_words(text), float(m.create_time))
+                    if got:
+                        log.info("反馈人档案：%s 补上 %s", name, "、".join(got))
+                except Exception:
+                    log.exception("反馈人档案更新出错")
             if m.type in ("image", "video") and m.media and not m.is_self and hasattr(self, "images"):
                 threading.Thread(target=self._capture_feedback_media, args=(m,), name="fb-media", daemon=True).start()
 

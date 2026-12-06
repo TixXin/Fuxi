@@ -122,6 +122,9 @@ ITEMS: list[Item] = [
          "自动驾驶的 PR 要你回「合并」时，通知送到后多少秒没回复就开 GitHub 自动合并（CI 全过才合，不绕过检查）；"
          "回 /别合 编号 可拦下；0 = 关闭，一直等你回", min=0, max=86400),
     Item("autopilot_daily_cap", "自动修复上限", "int", 15, "自动驾驶每天最多开工修几条（你 /做 批准的不占名额）", min=0, max=50),
+    Item("autopilot_cap_ample", "额度充足时修复上限", "int", 30,
+         "Mac 上 agy 的主实现模型额度还剩 60% 以上时，每天最多开工修几条（平时按「自动修复上限」；比它小时不生效）",
+         min=0, max=100),
     Item("autopilot_gh_author_daily_cap", "单账号日自动修复上限", "int", 1,
          "同一个外部 GitHub 账号每天最多自动开工修几条（超出的改为先问你，防刷单耗尽额度）；0 = 不单独限制", min=0, max=20),
     Item("autopilot_github_issues", "自动处理仓库issue", "bool", True,

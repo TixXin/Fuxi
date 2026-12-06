@@ -1030,6 +1030,39 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class QuotaTest(unittest.TestCase):
+    def test_quota_report_status_and_ample_cap(self):
+        b = FakeBridge([item()])
+        b.cfg.set("autopilot_daily_cap", 15)
+        b.cfg.set("autopilot_cap_ample", 30)
+        self.assertEqual(b.autopilot.daily_cap(NOW), 15)
+        self.assertEqual(b.autopilot.queue(NOW)["daily_cap_ample"], 30)
+        b.autopilot.record_quota({"pools": {"gemini": {"pct": 88, "reset": NOW + 3600}, "claude": {"pct": 26}},
+                                  "holds": {"claude": NOW + 7200}, "ample": True,
+                                  "routes": {"triage": "gemini-4-neon-high", "impl": "gemini-4-carbon-high"}}, now=NOW)
+        self.assertEqual(b.autopilot.daily_cap(NOW + 60), 30)
+        self.assertEqual(b.autopilot.daily_cap(NOW + 7200), 15, "Mac 超过一小时没报就不放宽")
+        brief = b.autopilot.quota_brief(NOW + 60)
+        self.assertIn("Gemini 88%、Claude/GPT 26%", brief)
+        self.assertIn("Claude/GPT 冷却到", brief)
+        self.assertIn("实现走 gemini-4-carbon-high", brief)
+        b.autopilot.record_quota({"pools": {"gemini": {"pct": 88}}, "ample": True}, now=time.time())
+        self.assertIn("今天开工 0/30", b.autopilot.status())
+        b.cfg.set("autopilot_cap_ample", 5)
+        self.assertEqual(b.autopilot.daily_cap(NOW + 60), 15, "放宽值比平时小不生效")
+
+    def test_quota_hold_requeues_like_auth_hold(self):
+        b = FakeBridge([item(52, issue=1467)])
+        b.cfg.set("autopilot_mode", "beta")
+        b.autopilot.record(52, {"event": "triage", "triage": {**TRIAGE, "kind": "feature", "effort": "L"},
+                                "gate": "propose"}, now=NOW)
+        b.autopilot.approve("52")
+        b.autopilot.record(52, {"event": "start", "branch": "autopilot/fb-52"}, now=NOW + 10)
+        b.autopilot.record(52, {"event": "quota_hold", "reason": "agy 额度用完"}, now=NOW + 30)
+        self.assertEqual(b.feedback.get(52)["autopilot"]["stage"], "approved")
+        self.assertEqual(b.autopilot.started_today(NOW + 40), 0)
+
+
 class ExplainTest(unittest.TestCase):
     def test_explain_walks_triage_decision_owner_and_ci(self):
         b = FakeBridge([item()])

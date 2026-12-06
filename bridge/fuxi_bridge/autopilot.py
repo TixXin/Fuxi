@@ -589,7 +589,8 @@ class Autopilot:
             and not any(self.ap(x).get("stage") == "running" for x in self._all_items())
             and (now - float(self.meta.get("idle_patrol_at") or 0)) >= 12 * 3600
         )
-        return {"mode": mode, "daily_cap": cap, "started_today": self.started_today(now),
+        return {"mode": mode, "daily_cap": cap, "daily_cap_ample": max(cap, int(self.b.cfg.get("autopilot_cap_ample") or 0)),
+                "started_today": self.started_today(now),
                 "deny_paths": list(self.b.cfg.get("autopilot_deny_paths") or []),
                 "cooled_modules": health["cooled_modules"],
                 "health": health,
@@ -901,6 +902,42 @@ class Autopilot:
             self.meta["manual_beta_at"] = now
             self._save_meta()
         return "好，已排入立即发 beta 车次：Mac 守护进程下一轮轮询（≤60s）即启动打包发布。"
+
+    def record_quota(self, body: dict, now: float | None = None) -> dict:
+        """Mac 守护进程报的 agy 额度和路由：{pools: {池: {pct, reset}}, holds: {池: 冷却到}, routes: {triage, impl}, ample}。"""
+        now = now or time.time()
+        pools = {str(p)[:20]: {"pct": int((v or {}).get("pct") or 0), "reset": float((v or {}).get("reset") or 0)}
+                 for p, v in (body.get("pools") or {}).items() if isinstance(v, dict)}
+        holds = {str(p)[:20]: float(t) for p, t in (body.get("holds") or {}).items() if isinstance(t, (int, float))}
+        routes = {k: _clip((body.get("routes") or {}).get(k), 60) for k in ("triage", "impl")}
+        with self._lock:
+            self.meta["quota"] = {"pools": pools, "holds": holds, "routes": routes,
+                                  "ample": bool(body.get("ample")), "at": now}
+            self._save_meta()
+        return {"quota": self.meta["quota"]}
+
+    def daily_cap(self, now: float | None = None) -> int:
+        """今天的开工上限：Mac 刚报过额度充足就用「额度充足时修复上限」，否则「自动修复上限」。"""
+        now = now or time.time()
+        cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
+        q = self.meta.get("quota") or {}
+        if q.get("ample") and now - float(q.get("at") or 0) < 3600:
+            cap = max(cap, int(self.b.cfg.get("autopilot_cap_ample") or 0))
+        return cap
+
+    def quota_brief(self, now: float | None = None) -> str:
+        now = now or time.time()
+        q = self.meta.get("quota") or {}
+        if not q.get("pools"):
+            return ""
+        zh = {"gemini": "Gemini", "claude": "Claude/GPT"}
+        pools = "、".join(f"{zh.get(p, p)} {v['pct']}%" for p, v in q["pools"].items())
+        held = [f"{zh.get(p, p)} 冷却到 {time.strftime('%m-%d %H:%M', time.localtime(t))}"
+                for p, t in (q.get("holds") or {}).items() if t > now]
+        r = q.get("routes") or {}
+        stale = "（Mac 超过 1 小时没报了）" if now - float(q.get("at") or 0) > 3600 else ""
+        return (f"agy 额度：{pools}" + (f"（{'；'.join(held)}）" if held else "")
+                + f"；分诊走 {r.get('triage') or '排队'}，实现走 {r.get('impl') or '排队'}{stale}")
 
     def record_idle_patrol(self, _body: dict, now: float | None = None) -> dict:
         now = now or time.time()
@@ -1296,7 +1333,7 @@ class Autopilot:
                 )
                 if not is_gh:
                     self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
-            elif ev == "auth_hold":
+            elif ev in ("auth_hold", "quota_hold"):
                 cur_ap = self.ap(it)
                 if cur_ap.get("stage") == "pr":
                     extra_rb: dict = {}
@@ -1853,7 +1890,7 @@ class Autopilot:
                for it in items
                if self.ap(it).get("stage") == "pr" and (self.ap(it).get("finished_at") or 0) > now - 7 * 86400]
         merged = [f"{item_code(it)}→#{self.ap(it)['pr']}" for it in items if self.ap(it).get("stage") == "merged"]
-        cap = int(self.b.cfg.get("autopilot_daily_cap") or 0)
+        cap = self.daily_cap(now)
         health = self.health_metrics(now)
         lines = [f"自动驾驶：{MODES[self.mode()]}；今天开工 {self.started_today(now)}/{cap}（24h 出 PR {health['prs_24h']}，合并 {health['merged_24h']}）",
                  "近 7 天分诊：" + ("，".join(f"{DECISIONS.get(k, k)} {v}" for k, v in by_gate.items()) or "无"),
@@ -1865,6 +1902,9 @@ class Autopilot:
                  + (f"；反馈人确认好了 {int(round(health['confirm_rate_30d'] * 100))}%（30 天回访 {health['confirm_asked_30d']} 条）"
                     if health.get("confirm_rate_30d") is not None else
                     (f"；30 天回访 {health['confirm_asked_30d']} 条，还没人回" if health.get("confirm_asked_30d") else ""))]
+        qb = self.quota_brief(now)
+        if qb:
+            lines.append(qb)
         if health["cooled_modules"]:
             lines.append("❄️ 冷却冻结自动合并模块：" + "、".join(health["cooled_modules"]))
         if running:

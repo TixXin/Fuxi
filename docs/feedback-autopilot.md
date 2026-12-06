@@ -82,7 +82,17 @@ flowchart TD
   数据迁移、`package.json` 依赖变更（禁区清单放 settings，可调）；
 - 当天自动修复数未超上限（默认 3），同一模块 48h 内没有被 reopened 过；
 - 没有人工会话已认领（`in_progress`）、没有开着的同主题 PR；
-- `agy usage` 剩余额度高于阈值（Gemini 周额度 > 20%、实现用的池 > 15%）。
+- `agy usage` 剩余额度高于阈值（见下面「额度路由」）。
+
+额度路由（守护进程每轮读一次 `agy usage`）：agy 有两个额度池，Gemini 和 Claude/GPT，各有 5 小时和每周额度，
+取两者里更紧的那个。分诊按 `AUTOPILOT_TRIAGE_ROUTE`（默认 `gemini-4-neon-high,claude-sonnet-5-5-medium`）、
+实现 / 修 CI / 解冲突按 `AUTOPILOT_IMPL_ROUTE`（默认 `gemini-4-carbon-high,claude-opus-5-5-high`）依次挑第一个
+额度池还剩 20% 以上、没在冷却的模型，都在隔离用户的 agy 沙盒里跑。调用撞了额度（429、quota、resource exhausted
+这类报错，只看报错本身）就把那个池冷却到它的重置时间（读不到就一小时），条目发 `quota_hold` 放回队列，
+不计失败次数；两个池都不够时分诊和开工都排队，不重试。gemini-api（按次计费的 $100 额度）和 DeepSeek（内核用）
+不进这条线：分诊和实现都要读仓库，只在隔离用户的 agy 沙盒里做。
+守护进程把额度和路由报给 bridge（`POST /autopilot/quota`），`/autopilot` 和管理台「自动驾驶」页显示；
+实现用的主模型那个池还剩 60% 以上时，当天开工上限放宽到设置「额度充足时修复上限」（默认 30），否则按「自动修复上限」。
 
 例：FB-51「右键菜单风格不搭、没有暗黑模式」→ `kind=ux`，`product_call=true`（菜单视觉风格要主人定）→ `propose`。
 FB-49「待办每日重复失效」这种有明确预期行为、能写单测的 → `auto_fix`。

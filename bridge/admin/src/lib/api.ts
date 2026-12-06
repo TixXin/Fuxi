@@ -225,9 +225,18 @@ export interface AutopilotHealth {
   slop_rate_7d: number;
 }
 
+export interface AutopilotQuota {
+  pools: Record<string, { pct: number; reset: number }>;
+  holds: Record<string, number>;
+  routes: { triage?: string; impl?: string };
+  ample: boolean;
+  at: number;
+}
+
 export interface AutopilotDashboard {
   mode: string;
   health: AutopilotHealth;
+  quota: AutopilotQuota | null;
   loop: {
     stages: { merged: number; released: number; confirmed: number };
     confirm: { asked: number; confirmed: number; broken: number; silent: number; waiting: number; rate: number | null };

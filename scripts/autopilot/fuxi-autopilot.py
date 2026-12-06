@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import datetime
 import fcntl
 import json
 import os
@@ -65,6 +66,19 @@ IMPL_MODEL = os.environ.get("AUTOPILOT_IMPL_MODEL", "gemini-4-carbon-high")
 REVIEW_MODEL = os.environ.get("AUTOPILOT_REVIEW_MODEL", "")
 POLL_SEC = 60
 MIN_GEMINI_PCT = 20
+# 额度路由：agy 有两个额度池（Gemini、Claude/GPT，各有 5 小时和每周额度），都在隔离用户的 agy 沙盒里跑。
+# 分诊用便宜的、实现用强的，按顺序挑第一个额度池还剩 MIN_POOL_PCT 以上、没在冷却的；都不够就排队，不重试。
+TRIAGE_ROUTE = [m.strip() for m in (os.environ.get("AUTOPILOT_TRIAGE_ROUTE")
+                                    or f"{TRIAGE_MODEL},claude-sonnet-5-5-medium").split(",") if m.strip()]
+IMPL_ROUTE = [m.strip() for m in (os.environ.get("AUTOPILOT_IMPL_ROUTE")
+                                  or f"{IMPL_MODEL},claude-opus-5-5-high").split(",") if m.strip()]
+ROUTES = {"triage": TRIAGE_ROUTE, "impl": IMPL_ROUTE}
+MIN_POOL_PCT = MIN_GEMINI_PCT
+AMPLE_PCT = 60            # 主实现模型的额度池还剩这么多时，每天开工上限放宽到 bridge 的「额度充足时修复上限」
+QUOTA_HOLD = 3600         # 调用撞了额度、又读不到重置时间时，这个池先冷却多久
+QUOTA_REPORT_EVERY = 600
+POOL_ZH = {"gemini": "Gemini", "claude": "Claude/GPT"}
+ROUTE_NOW = {"triage": TRIAGE_MODEL, "impl": IMPL_MODEL}
 MAX_DIFF_LINES = 600
 OWNER_MAX_DIFF_LINES = 3000
 AUTO_MERGE_LINES = 300
@@ -349,6 +363,18 @@ class AuthNeeded(RuntimeError):
     """隔离用户 agy 登录态失效：暂停领活并回退队列，绝不误标条目为 stuck。"""
 
 
+class QuotaHit(RuntimeError):
+    """agy 某个额度池用完了：这个池冷却到重置时间，条目放回队列，不计失败次数。"""
+
+    def __init__(self, pool: str, msg: str):
+        super().__init__(msg)
+        self.pool = pool
+
+
+QUOTA_ERR_RE = re.compile(r"quota|rate[ _-]?limit|resource[ _-]?exhausted|\b429\b|usage limit|"
+                          r"limit (?:reached|exceeded)|too many requests", re.I)
+
+
 class AgyTimeout(RuntimeError):
     """agy 执行单轮超时（rc=3 / 124）：若已写完代码或已提交则自动衔接快速收尾，不直接丢弃成果。"""
 
@@ -422,14 +448,104 @@ def clippy_power_ok() -> bool:
     return pct is None or pct >= CLIPPY_MIN_BATTERY
 
 
-def gemini_pct() -> tuple[int | None, bool]:
-    """返回 (剩余额度百分比, 是否未登录)。调用前先自动解锁 autopilot.keychain-db。"""
+def pool_of(model: str) -> str:
+    return "claude" if re.match(r"(claude|gpt)", model or "", re.I) else "gemini"
+
+
+def _iso_ts(s: str) -> float:
+    try:
+        return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def parse_usage(out: str) -> dict:
+    """agy usage 的输出 → {池: {"pct": 剩余百分比（5 小时和每周取小的）, "reset": 那个更紧的额度的重置时间}}。"""
+    pools: dict = {}
+    for line in (out or "").splitlines():
+        m = re.search(r"(\d+)%", line)
+        if not m:
+            continue
+        low = line.lower()
+        pool = "claude" if ("claude" in low or "gpt" in low) else "gemini" if "gemini" in low else ""
+        if not pool:
+            continue
+        r = re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", line)
+        pct, reset = int(m.group(1)), _iso_ts(r.group(0)) if r else 0.0
+        cur = pools.get(pool)
+        if cur is None or pct < cur["pct"]:
+            pools[pool] = {"pct": pct, "reset": reset}
+    return pools
+
+
+def agy_pools() -> tuple[dict | None, bool]:
+    """返回 ({池: {pct, reset}}, 是否未登录)；读不了返回 (None, …)。调用前先自动解锁 autopilot.keychain-db。"""
     ensure_keychain()
     rc, out = as_auto(["agy", "usage"], timeout=60)
     if rc != 0:
         return None, bool(AUTH_ERR_RE.search(out or ""))
-    pcts = [int(m) for m in re.findall(r"Gemini Models\s+\S.*?(\d+)%", out)]
-    return (min(pcts) if pcts else None), False
+    return parse_usage(out), False
+
+
+def gemini_pct() -> tuple[int | None, bool]:
+    """返回 (Gemini 池剩余额度百分比, 是否未登录)。"""
+    pools, auth = agy_pools()
+    if pools is None:
+        return None, auth
+    return (pools.get("gemini") or {}).get("pct"), False
+
+
+def pick_model(lane: str, pools: dict, holds: dict | None = None, now: float | None = None) -> str | None:
+    """这条线（triage / impl）按顺序挑第一个额度够、没在冷却的模型；都不行返回 None（排队）。"""
+    now = now or time.time()
+    for m in ROUTES[lane]:
+        p = pool_of(m)
+        info = pools.get(p)
+        if not info or info["pct"] < MIN_POOL_PCT or float((holds or {}).get(p) or 0) > now:
+            continue
+        return m
+    return None
+
+
+def live_holds(st: dict, now: float | None = None) -> dict:
+    now = now or time.time()
+    holds = {p: t for p, t in (st.get("quota_hold") or {}).items() if float(t) > now}
+    if holds != (st.get("quota_hold") or {}):
+        st["quota_hold"] = holds
+        save_state(st)
+    return holds
+
+
+def hold_pool(st: dict, pool: str, pools: dict | None = None, now: float | None = None) -> float:
+    """调用撞了额度：这个池冷却到它的重置时间（读不到就一小时），并马上换路由。"""
+    now = now or time.time()
+    reset = float(((pools if pools is not None else LAST_POOLS) or {}).get(pool, {}).get("reset") or 0)
+    until = reset if reset > now else now + QUOTA_HOLD
+    st.setdefault("quota_hold", {})[pool] = until
+    save_state(st)
+    for lane in ROUTE_NOW:
+        ROUTE_NOW[lane] = pick_model(lane, LAST_POOLS or {}, st["quota_hold"], now)
+    log(f"agy {POOL_ZH.get(pool, pool)} 额度撞线，冷却到 {time.strftime('%m-%d %H:%M', time.localtime(until))}；"
+        f"现在分诊走 {ROUTE_NOW['triage'] or '排队'}，实现走 {ROUTE_NOW['impl'] or '排队'}")
+    return until
+
+
+LAST_POOLS: dict = {}
+
+
+def report_quota(st: dict, pools: dict, holds: dict, ample: bool, now: float | None = None) -> None:
+    """额度和路由变了、或每 10 分钟，报给 bridge（/autopilot 和管理台显示）。"""
+    now = now or time.time()
+    body = {"pools": pools, "holds": holds, "routes": dict(ROUTE_NOW), "ample": ample}
+    sig = json.dumps({**body, "pools": {p: v["pct"] for p, v in pools.items()}}, sort_keys=True)
+    if sig == st.get("quota_sig") and now - float(st.get("quota_reported_at") or 0) < QUOTA_REPORT_EVERY:
+        return
+    try:
+        api("POST", "/autopilot/quota", body, timeout=8)
+        st["quota_sig"], st["quota_reported_at"] = sig, now
+        save_state(st)
+    except Exception as e:
+        log(f"上报额度出错：{e}")
 
 
 # ---------- 材料 ----------
@@ -848,6 +964,10 @@ def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, 
         err_tail = (res.get("error") or res.get("response") or out)[-400:]
         if AUTH_ERR_RE.search(err_tail) or AUTH_ERR_RE.search(out[-1000:]):
             raise AuthNeeded(f"agy 未登录或认证过期：{err_tail[-200:]}")
+        # 只看报错本身（模型的回答里可能正好在讲限流代码）
+        quota_src = (res.get("error") or "") + ("" if res else out[-600:])
+        if QUOTA_ERR_RE.search(quota_src):
+            raise QuotaHit(pool_of(model), f"agy {model} 额度用完：{quota_src[-200:]}")
         if rc in (3, 124) or "timed out" in (res.get("error") or "").lower():
             raise AgyTimeout(f"agy 超时（rc={rc}）：{err_tail[-240:]}")
         raise RuntimeError(f"agy 失败（rc={rc}）：{(res.get('response') or out)[-400:]}")
@@ -1034,6 +1154,7 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
             run(["gh", "issue", "edit", str(n), "-R", q["repo"], "--remove-label", "needs-info"],
                 timeout=60, logf=logf)
     log(f"{code} 开始分诊：{it.get('title')}")
+    model = ROUTE_NOW["triage"] or TRIAGE_MODEL
     try:
         log("准备材料：原话/Issue 全部评论、截图、仓库近况")
         inbox = prepare_inbox(it, q["repo"], logf)
@@ -1043,11 +1164,11 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
             live_comments = [{"body": c.get("body") or ""} for c in fb_loaded.get("comments") or []]
         log("准备 main 分支只读检出")
         wt = auto_checkout("triage", None, logf)
-        log(f"agy 分诊中（{TRIAGE_MODEL}）")
+        log(f"agy 分诊中（{model}）")
         source_label = "GitHub 仓库公开 Issue" if src == "github" else "微信用户群反馈"
         prompt = render("triage.md", repo=q["repo"], code=code, source_label=source_label, inbox=inbox,
                         deny="、".join(q.get("deny_paths") or []))
-        res = agy_json(prompt, wt, inbox, TRIAGE_MODEL, os.path.join(SRC_DIR, "triage.schema.json"),
+        res = agy_json(prompt, wt, inbox, model, os.path.join(SRC_DIR, "triage.schema.json"),
                        TRIAGE_TIMEOUT, logf)
         t = res.get("structured_output") or {}
         if not t.get("decision"):
@@ -1056,6 +1177,10 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
         log(f"{code} 分诊因 agy 未登录暂停（不计失败次数）：{e}")
         notify_auth_needed(st, str(e))
         return None
+    except QuotaHit as e:
+        log(f"{code} 分诊撞了额度，放回队列（不计失败次数）：{e}")
+        hold_pool(st, e.pool)
+        return None
     except Exception as e:
         fails[slug] = fails.get(slug, 0) + 1
         save_state(st)
@@ -1063,7 +1188,7 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
         if fails[slug] >= 3:
             post_event(n, "triage", source=src,
                        triage={"decision": "propose", "reason": f"自动分诊连续失败：{str(e)[:200]}"},
-                       gate="propose", model=TRIAGE_MODEL)
+                       gate="propose", model=model)
         return None
     g, why = gate(t, q.get("deny_paths") or [])
     decided = None
@@ -1078,7 +1203,7 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
     if src == "github":
         extra_ev["comments"] = int(fb_loaded.get("total_comments") or it.get("comments") or 0)
         extra_ev["author"] = fb_loaded.get("author") or it.get("author") or ""
-    post_event(n, "triage", source=src, triage=t, gate=g, gate_why=why, model=TRIAGE_MODEL,
+    post_event(n, "triage", source=src, triage=t, gate=g, gate_why=why, model=model,
                decided=decided or {}, **extra_ev)
     if src == "github":
         maybe_reply_github_issue(it, t, g, logf, existing_comments=live_comments, decided=decided)
@@ -1182,8 +1307,8 @@ def implement_round(it: dict, q: dict, t: dict, wt: str, inbox: str, issue: int,
                     title_en=t.get("title_en") or "fix: ...", release_note=t.get("release_note") or "…",
                     release_note_en=t.get("release_note_en") or "…", extra=extra)
     try:
-        agy_json(prompt, wt, inbox, IMPL_MODEL, None, timeout, logf)
-    except AuthNeeded:
+        agy_json(prompt, wt, inbox, ROUTE_NOW["impl"] or IMPL_MODEL, None, timeout, logf)
+    except (AuthNeeded, QuotaHit):
         raise
     except AgyTimeout as e:
         if auto_commits(wt, logf) > 0:
@@ -1198,10 +1323,10 @@ def implement_round(it: dict, q: dict, t: dict, wt: str, inbox: str, issue: int,
                 release_note_en=t.get("release_note_en") or "…", extra=WRAPUP_EXTRA,
             )
             try:
-                agy_json(wrap_prompt, wt, inbox, IMPL_MODEL, None, WRAPUP_TIMEOUT, logf)
+                agy_json(wrap_prompt, wt, inbox, ROUTE_NOW["impl"] or IMPL_MODEL, None, WRAPUP_TIMEOUT, logf)
                 if auto_commits(wt, logf) > 0:
                     return
-            except AuthNeeded:
+            except (AuthNeeded, QuotaHit):
                 raise
             except Exception as e2:
                 raise Stuck(f"{e}；快速收尾提交仍失败：{e2}") from None
@@ -1945,6 +2070,10 @@ def _ci_fix(it: dict, q: dict, st: dict) -> None:
         log(f"{code} 修 CI 因 agy 未登录暂停并保留重试资格：{e}")
         post_event(n, "auth_hold", source=src, reason=str(e))
         notify_auth_needed(st, str(e))
+    except QuotaHit as e:
+        log(f"{code} 修 CI 撞了额度，排队并保留重试资格：{e}")
+        post_event(n, "quota_hold", source=src, reason=str(e))
+        hold_pool(st, e.pool)
     except Stuck as e:
         log(f"{code} 修 CI 没成：{e}")
         post_event(n, "ci_gave_up", source=src, reason=str(e))
@@ -1975,7 +2104,7 @@ def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | Non
              + "".join(f"### {name}\n```\n{text[-3000:]}\n```\n" for name, text in logs.items())
              + "\n提交信息写 `fix(ci): ...`，正文说明修了什么；**不要**再写 Release note 行（第一个提交已经写过）。"
              + "这台机器是 macOS，Windows 专属的失败没法在本地复现，就按日志推断改。")
-    log(f"agy 按 CI 日志修（{IMPL_MODEL}）")
+    log(f"agy 按 CI 日志修（{ROUTE_NOW['impl'] or IMPL_MODEL}）")
     implement_round(it, q, t, wt, inbox, issue, extra, logf)
     rc, new = as_auto(["git", "rev-list", "--count", f"{before.strip()}..HEAD"], cwd=wt, logf=logf)
     if rc != 0 or not new.strip().isdigit() or int(new.strip()) == 0:
@@ -2044,7 +2173,7 @@ def _rebase_conflict(it: dict, q: dict, st: dict) -> None:
             log("存在代码冲突，唤醒 agy 按原方案消解冲突")
             prompt = render("rebase.md", repo=q["repo"], code=code, issue=issue, branch=branch,
                             inbox=inbox, deny="、".join(q.get("deny_paths") or []))
-            agy_json(prompt, wt, inbox, IMPL_MODEL, None, IMPL_TIMEOUT, logf)
+            agy_json(prompt, wt, inbox, ROUTE_NOW["impl"] or IMPL_MODEL, None, IMPL_TIMEOUT, logf)
         # 确认 rebase 已彻底完成且基于最新 origin/main
         if as_auto(["test", "-d", ".git/rebase-merge"], cwd=wt)[0] == 0 or as_auto(["test", "-d", ".git/rebase-apply"], cwd=wt)[0] == 0:
             as_auto(["git", "rebase", "--abort"], cwd=wt, logf=logf)
@@ -2084,6 +2213,10 @@ def _rebase_conflict(it: dict, q: dict, st: dict) -> None:
         log(f"{code} 解冲突因 agy 未登录暂停并保留重试资格：{e}")
         post_event(n, "auth_hold", source=src, reason=str(e))
         notify_auth_needed(st, str(e))
+    except QuotaHit as e:
+        log(f"{code} 解冲突撞了额度，排队并保留重试资格：{e}")
+        post_event(n, "quota_hold", source=src, reason=str(e))
+        hold_pool(st, e.pool)
     except Stuck as e:
         log(f"{code} 解冲突没成：{e}")
         post_event(n, "rebase_gave_up", source=src, reason=str(e))
@@ -2109,7 +2242,8 @@ def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list
     return (f"## 改了什么\n\n{t.get('summary') or it.get('title')}\n\n{t.get('root_cause') or ''}\n\n{plan}\n"
             f"{vis_sec}\n"
             f"## 关联\n\n{link_line}\n\n"
-            f"## 自动驾驶\n\n本 PR 由浮汐反馈自动驾驶生成：分诊 `{TRIAGE_MODEL}`，实现 `{IMPL_MODEL}`（agy 沙盒、隔离用户），"
+            f"## 自动驾驶\n\n本 PR 由浮汐反馈自动驾驶生成：分诊 `{(it.get('autopilot') or {}).get('model') or TRIAGE_MODEL}`，"
+            f"实现 `{ROUTE_NOW['impl'] or IMPL_MODEL}`（agy 沙盒、隔离用户），"
             f"交叉审查 Claude（无工具）。\n\n"
             f"{sha_line}"
             f"- 本地门禁 `pnpm check` + `pnpm test:changed --since origin/main`：{'通过' if tests_ok else '未通过'}\n"
@@ -2179,7 +2313,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
             else:
                 rounds_used = rnd
                 round_to = WRAPUP_TIMEOUT if (rnd == 1 and resumed_uncommitted) else IMPL_TIMEOUT
-                log(f"第 {rnd}/{MAX_IMPL_ROUNDS} 轮：agy {'快速收尾提交' if (rnd == 1 and resumed_uncommitted) else '写代码'}（{IMPL_MODEL}）")
+                log(f"第 {rnd}/{MAX_IMPL_ROUNDS} 轮：agy {'快速收尾提交' if (rnd == 1 and resumed_uncommitted) else '写代码'}（{ROUTE_NOW['impl'] or IMPL_MODEL}）")
                 t_c0 = time.monotonic()
                 implement_round(it, q, t, wt, inbox, issue, extra, logf, timeout=round_to)
                 code_sec += time.monotonic() - t_c0
@@ -2352,6 +2486,10 @@ def _work(it: dict, q: dict, st: dict) -> None:
         log(f"{code} 因 agy 未登录暂停并放回待修队列：{e}")
         post_event(n, "auth_hold", source=src, reason=str(e))
         notify_auth_needed(st, str(e))
+    except QuotaHit as e:
+        log(f"{code} 撞了额度，放回待修队列（不计失败次数）：{e}")
+        post_event(n, "quota_hold", source=src, reason=str(e))
+        hold_pool(st, e.pool)
     except Stuck as e:
         msg = str(e)
         hard_stop = msg.startswith(("改到了禁区", "交叉审查拦截可疑改动")) or bool(notes_of(os.path.join(AUTO_WT, slug)))
@@ -2522,8 +2660,8 @@ def tick(st: dict, async_lanes: bool = False) -> None:
     has_idle_due = bool(q.get("idle_due"))
     if q["mode"] == "off" or not (q["triage"] or q["work"] or has_idle_due):
         return
-    pct, auth_err = gemini_pct()
-    if pct is None:
+    pools, auth_err = agy_pools()
+    if pools is None:
         log(f"{AUTO_USER} 下 agy usage 失败（没登录？跑 status 自检）")
         if auth_err:
             notify_auth_needed(st)
@@ -2531,10 +2669,19 @@ def tick(st: dict, async_lanes: bool = False) -> None:
     if st.get("auth_alert_at"):
         st.pop("auth_alert_at", None)
         save_state(st)
-    if pct < MIN_GEMINI_PCT:
-        log(f"agy Gemini 额度只剩 {pct}%，暂停")
+    LAST_POOLS.clear()
+    LAST_POOLS.update(pools)
+    holds = live_holds(st)
+    for lane in ROUTE_NOW:
+        ROUTE_NOW[lane] = pick_model(lane, pools, holds)
+    pct = int((pools.get(pool_of(IMPL_ROUTE[0])) or {}).get("pct") or 0)
+    ample = pct >= AMPLE_PCT
+    report_quota(st, pools, holds, ample)
+    if not ROUTE_NOW["triage"] and not ROUTE_NOW["impl"]:
+        brief = "，".join(f"{POOL_ZH.get(p, p)} {v['pct']}%" for p, v in pools.items())
+        log(f"agy 额度都不够（{brief}），排队等额度")
         return
-    if q["triage"]:
+    if q["triage"] and ROUTE_NOW["triage"]:
         t0 = q["triage"][0]
         slug = f"triage-{item_slug(t0)}"
         if async_lanes:
@@ -2543,6 +2690,8 @@ def tick(st: dict, async_lanes: bool = False) -> None:
         else:
             triage(t0, q, st)
             return
+    if not ROUTE_NOW["impl"]:   # 实现额度不够：修 CI、解冲突、新开工都排队
+        return
     rebases = [
         x for x in q["work"]
         if (x.get("autopilot") or {}).get("stage") == "pr"
@@ -2585,7 +2734,8 @@ def tick(st: dict, async_lanes: bool = False) -> None:
         if (x.get("autopilot") or {}).get("go") and not (x.get("autopilot") or {}).get("decided_go")
     ]
     auto_go = [x for x in fresh_work if x not in manual_go]
-    rem_cap = max(0, int(q.get("daily_cap") or 0) - int(q.get("started_today") or 0))
+    cap = int((q.get("daily_cap_ample") if ample else 0) or q.get("daily_cap") or 0)   # 额度充足时放宽
+    rem_cap = max(0, cap - int(q.get("started_today") or 0))
     eligible = manual_go + auto_go[:rem_cap]
     if not eligible:
         return
@@ -2612,7 +2762,7 @@ def main_loop(once: bool = False) -> None:
     if not TOKEN:
         log(f"{AGENT_ENV} 里没有 FUXI_API_TOKEN")
         return
-    log(f"启动：{BASE}，隔离用户 {AUTO_USER}，分诊 {TRIAGE_MODEL}，实现 {IMPL_MODEL}")
+    log(f"启动：{BASE}，隔离用户 {AUTO_USER}，分诊 {' → '.join(TRIAGE_ROUTE)}，实现 {' → '.join(IMPL_ROUTE)}")
     while True:
         st = load_state()
         try:
@@ -2674,6 +2824,11 @@ def status() -> None:
             ensure_keychain()
             rc2, out2 = as_auto(["agy", "usage"], timeout=60)
             print("agy：" + (out2.strip() if rc2 == 0 else f"不可用（{out2.strip()[-200:]}）"))
+            if rc2 == 0:
+                pools = parse_usage(out2)
+                holds = {p: t for p, t in (load_state().get("quota_hold") or {}).items() if float(t) > time.time()}
+                print(f"路由：分诊 {pick_model('triage', pools, holds) or '排队'}（{' → '.join(TRIAGE_ROUTE)}），"
+                      f"实现 {pick_model('impl', pools, holds) or '排队'}（{' → '.join(IMPL_ROUTE)}）")
     print("launchd：" + ("运行中" if run(["launchctl", "list", "com.fuxi.autopilot"], timeout=10)[0] == 0 else "未安装"))
 
 

@@ -415,6 +415,11 @@ def serve(bridge: "Bridge") -> None:
                 if body is None:
                     return
                 return self._json(200, {"ok": True, **bridge.autopilot.record_graduate(body)})
+            if path == "/autopilot/quota":
+                body = self._body()
+                if body is None:
+                    return
+                return self._json(200, {"ok": True, **bridge.autopilot.record_quota(body)})
             if path == "/autopilot/idle_patrol":
                 body = self._body()
                 if body is None:

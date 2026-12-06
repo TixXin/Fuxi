@@ -7,6 +7,8 @@ import { useApi } from "../lib/useApi";
 
 const MODE: Record<string, string> = { off: "关", triage: "只分诊", pr: "出 PR", merge: "自动合并", beta: "自动合并并发 beta" };
 
+const POOL: Record<string, string> = { gemini: "Gemini", claude: "Claude / GPT" };
+const hm = (ts: number) => new Date(ts * 1000).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const pct = (v: number | null | undefined) => (v === null || v === undefined ? "—" : `${Math.round(v * 100)}%`);
 
 export function Autopilot({ onMenu }: { onMenu: () => void }) {
@@ -47,6 +49,31 @@ export function Autopilot({ onMenu }: { onMenu: () => void }) {
               </Row>
             </Card>
           </Group>
+          {d.quota && (
+            <Group
+              title="额度路由"
+              meta={d.quota.ample ? "额度充足：今天上限放宽" : undefined}
+              footer={`Mac 上 agy 的两个额度池，${hm(d.quota.at)} 报的；低于 20% 或撞了额度就换下一个模型，都不够就排队。`}
+            >
+              <Card>
+                {Object.entries(d.quota.pools).map(([k, v]) => {
+                  const hold = d.quota?.holds[k];
+                  const held = hold !== undefined && hold * 1000 > Date.now();
+                  return (
+                    <Row key={k} title={POOL[k] ?? k} desc={held ? `撞了额度，冷却到 ${hm(hold)}` : v.reset ? `${hm(v.reset)} 重置` : undefined}>
+                      <Tag tone={held || v.pct < 20 ? "bad" : v.pct < 60 ? "warn" : "mint"}>{v.pct}%</Tag>
+                    </Row>
+                  );
+                })}
+                <Row title="分诊走" desc="便宜的先用">
+                  <Tag>{d.quota.routes.triage || "排队"}</Tag>
+                </Row>
+                <Row title="实现走" desc="强的先用">
+                  <Tag>{d.quota.routes.impl || "排队"}</Tag>
+                </Row>
+              </Card>
+            </Group>
+          )}
           <Group title="群反馈闭环" footer="发版通知会 @ 反馈人请他回「好了 / 还不行」；超过 7 天没回算没回。">
             <Card>
               <Row title="已合并、还没发版">

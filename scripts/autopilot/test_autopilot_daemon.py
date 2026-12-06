@@ -686,6 +686,77 @@ if __name__ == "__main__":
     unittest.main()
 
 
+USAGE = ("Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-13T03:17:54Z\n"
+         "Gemini Models\tFive Hour Limit Remaining\t35%\t2026-12-06T08:17:54Z\n"
+         "Claude and GPT models\tWeekly Limit Remaining\t26%\t2026-12-10T11:25:48Z\n"
+         "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n")
+
+
+class QuotaRouteTest(unittest.TestCase):
+    def test_parse_usage_takes_tighter_limit(self):
+        pools = DAEMON.parse_usage(USAGE)
+        self.assertEqual(pools["gemini"]["pct"], 35)
+        self.assertEqual(pools["gemini"]["reset"], DAEMON._iso_ts("2026-12-06T08:17:54Z"))
+        self.assertEqual(pools["claude"]["pct"], 26)
+        self.assertEqual(DAEMON.parse_usage("Error: x"), {})
+
+    def test_pick_model_cheap_for_triage_strong_for_impl_and_falls_back(self):
+        g = {"gemini": {"pct": 80, "reset": 0}, "claude": {"pct": 50, "reset": 0}}
+        self.assertEqual(DAEMON.pick_model("triage", g), DAEMON.TRIAGE_ROUTE[0])
+        self.assertEqual(DAEMON.pick_model("impl", g), DAEMON.IMPL_ROUTE[0])
+        low = {**g, "gemini": {"pct": 10, "reset": 0}}
+        self.assertEqual(DAEMON.pool_of(DAEMON.pick_model("impl", low)), "claude")
+        self.assertEqual(DAEMON.pick_model("triage", g, holds={"gemini": 9e12}), "claude-sonnet-5-5-medium")
+        self.assertIsNone(DAEMON.pick_model("impl", {"gemini": {"pct": 5, "reset": 0}, "claude": {"pct": 3, "reset": 0}}))
+        self.assertIsNone(DAEMON.pick_model("impl", g, holds={"gemini": 9e12, "claude": 9e12}))
+        self.assertIsNotNone(DAEMON.pick_model("impl", g, holds={"gemini": 1.0}), "冷却过期了就恢复")
+
+    def test_quota_error_raises_quota_hit_but_answer_mentioning_rate_limit_does_not(self):
+        import json as _json
+        from unittest import mock
+
+        def fake(out_lines, rc):
+            def as_auto(args, **kw):
+                if args[:2] == ["agy", "-p"]:
+                    for ln in out_lines:
+                        kw["on_line"](ln)
+                    return rc, "\n".join(out_lines)
+                return 0, ""
+            return as_auto
+        with tempfile.TemporaryDirectory() as d:
+            logf = os.path.join(d, "agy.log")
+            with mock.patch.object(DAEMON, "as_auto", fake(["Error: 429 Too Many Requests: quota exceeded"], 1)):
+                with self.assertRaises(DAEMON.QuotaHit) as cm:
+                    DAEMON.agy_json("hi", d, d, "claude-opus-5-5-high", None, 120, logf)
+                self.assertEqual(cm.exception.pool, "claude")
+            err = _json.dumps({"event": "result", "result": {"status": "ERROR", "error": "RESOURCE_EXHAUSTED"}})
+            with mock.patch.object(DAEMON, "as_auto", fake([err], 1)):
+                with self.assertRaises(DAEMON.QuotaHit):
+                    DAEMON.agy_json("hi", d, d, "gemini-4-carbon-high", None, 120, logf)
+            ans = _json.dumps({"event": "result", "result": {"status": "ERROR", "error": "model refused",
+                                                             "response": "我加了 rate limit 处理"}})
+            with mock.patch.object(DAEMON, "as_auto", fake([ans], 1)):
+                with self.assertRaises(RuntimeError) as cm2:
+                    DAEMON.agy_json("hi", d, d, "gemini-4-carbon-high", None, 120, logf)
+                self.assertNotIsInstance(cm2.exception, DAEMON.QuotaHit)
+
+    def test_hold_pool_until_reset_and_reroute(self):
+        from unittest import mock
+        now = DAEMON._iso_ts("2026-12-06T07:00:00Z")
+        pools = DAEMON.parse_usage(USAGE)
+        st: dict = {}
+        with mock.patch.object(DAEMON, "save_state"), mock.patch.object(DAEMON, "log"):
+            DAEMON.LAST_POOLS.clear()
+            DAEMON.LAST_POOLS.update(pools)
+            until = DAEMON.hold_pool(st, "gemini", now=now)
+            self.assertEqual(until, pools["gemini"]["reset"])
+            self.assertEqual(DAEMON.ROUTE_NOW["impl"], "claude-opus-5-5-high")
+            until = DAEMON.hold_pool(st, "claude", pools={"claude": {"pct": 0, "reset": 0}}, now=now)
+            self.assertEqual(until, now + DAEMON.QUOTA_HOLD)
+            self.assertIsNone(DAEMON.ROUTE_NOW["impl"])
+            self.assertEqual(DAEMON.live_holds(st, now=max(st["quota_hold"].values()) + 1), {})
+
+
 class ClippyPowerTest(unittest.TestCase):
     def test_runs_on_battery_when_charged_enough(self):
         from unittest import mock

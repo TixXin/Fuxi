@@ -27,7 +27,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
-from . import faqgrow, jobs, profiles, research, sending, testers
+from . import faqgrow, jobs, moderation, profiles, research, sending, testers
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -140,6 +140,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.community = community.CommunityWatcher(self, os.path.join(state, "community"))
         self.groupqr = groupqr.GroupQr(self, os.path.join(state, "groupqr"))
         self.faqgrow = faqgrow.FaqGrow(self, os.path.join(state, "faqgrow"))
+        self.moderation = moderation.Moderation(self, os.path.join(state, "moderation.json"))
         self.remote = remote_agent.RemoteAgent(self, os.path.join(state, "remote"))
         # 后台任务（调研等）：self.jobs 已被异步发送占用，这里叫 tasks
         self.tasks = jobs.JobStore(os.path.join(state, "jobs"))
@@ -627,6 +628,31 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             self._save_catchup(state)
         return dispatched
 
+    def _check_account(self) -> str:
+        """和上次运行时登录的微信号比（/state/account.json）。换了号（切到备用号）就清掉读消息的水位：
+        新号库里的消息序号和旧号对不上，不清会漏掉新消息；清掉后每个会话从当前最新开始读，不回放历史。
+        返回给主人的提醒，没换返回空串。"""
+        path = os.path.join(os.path.dirname(self.reader.state_path), "account.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                prev = str((json.load(f) or {}).get("wxid") or "")
+        except (OSError, ValueError, AttributeError):
+            prev = ""
+        cur = self.self_wxid
+        if prev == cur:
+            return ""
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"wxid": cur, "since": time.time(), "prev": prev}, f)
+        os.replace(path + ".tmp", path)
+        if not prev:
+            return ""
+        self.reader.watermarks = {}
+        self.reader._save()
+        log.warning("微信号换了：%s… → %s…，读消息的水位已重置", prev[:6], cur[:6])
+        return (f"【换号】浮汐现在登录的是另一个微信号（{cur[:6]}…，之前是 {prev[:6]}…）。读消息的位置已重置，"
+                "不会回放旧消息。按浮汐 docs/backup-account.md 核对：新号在反馈群里、是换码群的群主或管理员、和你是好友；"
+                "发 /状态 看一眼白名单和反馈群。")
+
     def _dispatch(self, chat: str, batch: list[Message], seen: float | None = None, seq_before: int | None = None,
                   boot_catchup: bool = False) -> None:
         if self.paused:
@@ -932,6 +958,11 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         threading.Thread(target=serve_admin, args=(self,), name="admin", daemon=True).start()
         threading.Thread(target=self.scheduler.loop, name="schedule", daemon=True).start()
         try:
+            account_notice = self._check_account()
+        except Exception as e:
+            log.warning("核对微信号出错：%s", e)
+            account_notice = ""
+        try:
             n_catchup = self._boot_catchup()
         except Exception as e:
             log.warning("启动时跳过停机补偿（微信可能待登录）：%s", e)
@@ -939,6 +970,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         if n_catchup:
             log.info("重启补回：已提交 %d 批未回复消息", n_catchup)
         log.info("开始监听全部会话（self=%s）", self.self_wxid[:6] + "…")
+        if account_notice:
+            self.notify_owner(account_notice)
         next_cfg = 0.0
         next_relogin = 0.0
         cycle = self.relogin_timer

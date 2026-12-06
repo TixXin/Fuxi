@@ -34,6 +34,7 @@
   /outreach /营业          群营业状态；/outreach idle 试写；/outreach welcome；/outreach fix v0.3.14
   /fuyu /浮屿              浮屿版本与动态；/fuyu 1244 查进度；/fuyu search 问题；/fuyu sync
   /cron /定时              等发的定时消息；/cron cancel 编号 取消
+  /mod /群管               最近疑似广告、刷屏的记录（只提醒你，不踢人）
   /qr /换码                群二维码自动换的状态；/换码 预演 截图解码发给你；/换码 立即 现在检查并换
                            /换码 人数 数群人数；/换码 下一群 群名 满 190 人自动换群；/换码 换群 群名 现在换
   /agent                   查看远程电脑节点（mac/win）与活跃会话；/agent stop 打断当前轮；/agent exit 结束并关窗
@@ -590,6 +591,10 @@ class Control:
         except AnnounceError as e:
             return str(e)
 
+    def moderation(self, arg: str) -> str:
+        mod = getattr(self.b, "moderation", None)
+        return mod.listing() if mod is not None else "群治理未启用。"
+
     def group_qr(self, arg: str) -> str:
         qr = getattr(self.b, "groupqr", None)
         return qr.command(arg) if qr else "换码未启用。"
@@ -719,6 +724,7 @@ COMMANDS = {
     "/营业": "outreach", "/outreach": "outreach",
     "/定时": "scheduled", "/cron": "scheduled", "/sched": "scheduled",
     "/换码": "group_qr", "/qr": "group_qr",
+    "/群管": "moderation", "/mod": "moderation",
     "/agent": "remote_agent",
     "/任务": "tasks", "/tasks": "tasks",
     "/调研": "research", "/research": "research",

@@ -9,7 +9,7 @@ import os
 import threading
 import time
 
-from . import feedback, fuyu, mediaread
+from . import feedback, fuyu, mediaread, outreach
 from .messages import Message
 from .sending import SendJob, _h
 
@@ -31,11 +31,15 @@ class GroupWorkMixin:
 
     def _collect(self, new: list[Message]) -> None:
         """反馈群的每条消息都记下来（不管白名单、静默、有没有 @ bot），整理交给 feedback.py。"""
+        mod = getattr(self, "moderation", None)
         for m in new:
             try:
                 self.outreach.observe(m)
             except Exception:
                 log.exception("群营业观察消息出错")
+            if mod is not None and m.type == "system":
+                for j in outreach.parse_join(m.text):
+                    mod.note_join(m.chat, j["wxid"], float(m.create_time))
             if m.type in ("system", "revoke") or not m.text.strip():
                 continue
             if m.is_self:
@@ -49,6 +53,9 @@ class GroupWorkMixin:
                 role = "owner" if m.sender in self.masters else ""
                 name = self.name_of(m.sender) if m.sender else "群友"
             text = self._render(m)
+            if mod is not None and not role:   # 模型确认要几秒，放线程池里，别卡住收消息
+                pool = getattr(self, "pool", None)
+                (pool.submit if pool is not None else (lambda f, *a: f(*a)))(self._moderate, mod, m, name, text)
             try:
                 self.feedback.add(m.msg_id, float(m.create_time), m.chat, m.sender, name, text, role)
             except OSError as e:
@@ -104,6 +111,13 @@ class GroupWorkMixin:
         return ""
 
     # ---------- 读懂反馈文件和录屏 ----------
+    @staticmethod
+    def _moderate(mod, m: Message, name: str, text: str) -> None:
+        try:
+            mod.observe(m, name, text)
+        except Exception:
+            log.exception("群治理出错")
+
     def _read_feedback_file(self, m: Message, waits: tuple[float, ...] = (5, 30, 120)) -> str:
         """群友发的日志 / 文本 / zip：等微信下好，读出报错行交模型总结，补写到收件箱那条消息上。返回总结。"""
         title = mediaread.file_title(m.text)

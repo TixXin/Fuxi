@@ -609,6 +609,16 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
                 )
                 self.assertIn('"go": true', captured_auto_go[0])
                 self.assertIn('"approval_source": "silence_auto_go"', captured_auto_go[0])
+                # 决策 agent 判 go 的单子（go=False、decided_go=True）同样算批准，不然消解冲突后的交叉审查会退回
+                DAEMON.review(
+                    {"title": "待办分组", "detail": "下拉分组", "autopilot": {"gate": "propose", "go": False, "decided_go": True, "note": "最小改动"}},
+                    {"decision": "propose", "product_call": True},
+                    "check ok",
+                    "diff --git a/x b/x",
+                    "/tmp/rv3.log",
+                )
+                self.assertIn('"go": true', captured_auto_go[1])
+                self.assertIn('"approval_source": "decision_agent"', captured_auto_go[1])
             finally:
                 DAEMON.claude_json = orig_claude_json2
 

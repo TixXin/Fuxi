@@ -1810,7 +1810,8 @@ def claude_json(prompt: str, body: str, schema_file: str, logf: str, timeout: in
 
 def review(it: dict, t: dict, tests: str, diff: str, logf: str, enrichment: str = "") -> dict:
     ap = it.get("autopilot") or {}
-    is_approved = bool(ap.get("go") or ap.get("auto_go") or ap.get("gate") == "auto_fix")
+    # 主人 /做、静默自动开工、决策 agent 判 go、规则自动修，四种都算正式批准
+    is_approved = bool(ap.get("go") or ap.get("auto_go") or ap.get("decided_go") or ap.get("gate") == "auto_fix")
     if ap.get("decided_go"):
         ap_src = "decision_agent"
     elif ap.get("go"):

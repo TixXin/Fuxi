@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  Bot,
   Inbox,
   LayoutDashboard,
   Megaphone,
@@ -40,6 +41,7 @@ export const NAV: { label: string; items: NavItem[] }[] = [
     items: [
       { id: "announce", label: "发版公告", icon: Megaphone },
       { id: "feedback", label: "群反馈", icon: Inbox },
+      { id: "autopilot", label: "自动驾驶", icon: Bot },
       { id: "knowledge", label: "资料库", icon: BookOpen },
     ],
   },

@@ -684,3 +684,18 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClippyPowerTest(unittest.TestCase):
+    def test_runs_on_battery_when_charged_enough(self):
+        from unittest import mock
+        out_ac = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t80%; charged;"
+        out_b = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t{}%; discharging;"
+        with mock.patch.object(DAEMON, "run", return_value=(0, out_ac)):
+            self.assertTrue(DAEMON.clippy_power_ok())
+        with mock.patch.object(DAEMON, "run", return_value=(0, out_b.format(64))):
+            self.assertEqual(DAEMON.battery_pct(), 64)
+            self.assertTrue(DAEMON.clippy_power_ok())
+        with mock.patch.object(DAEMON, "run", return_value=(0, out_b.format(12))):
+            self.assertFalse(DAEMON.clippy_power_ok())
+

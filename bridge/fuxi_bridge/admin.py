@@ -14,6 +14,7 @@
   POST /api/allow {add:[chat_id], remove:[chat_id], confirm}   移出要 confirm
   GET  /api/announce                 待发和最近的公告；GET /api/announce/<编号>/image 预览图
   POST /api/announce/<编号>/publish {confirm: true} | /cancel
+  GET  /api/autopilot                自动驾驶看板：健康度、闭环三态与回访、反馈人档案、测试员点名
   GET  /api/feedback?days=&ignored=1  群反馈条目；GET /api/feedback/preview/digest|group 预览摘要/小结
   POST /api/feedback/<id>/ignore | /unignore；POST /api/feedback/classify 后台立即整理
 
@@ -167,6 +168,8 @@ def make_handler(bridge: "Bridge", token: str, static_dir: str, ping: float = PI
             if m:
                 data, ctype = handlers.announce_image(bridge, m.group(1))
                 return self._send(200, data, ctype) or True
+            if path == "/api/autopilot":
+                return self._json(200, {"ok": True, **handlers.autopilot_dashboard(bridge)}) or True
             if path == "/api/feedback":
                 days = (qs.get("days") or ["30"])[0]
                 return self._json(200, {"ok": True, **handlers.feedback_list(

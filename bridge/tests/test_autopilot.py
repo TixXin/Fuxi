@@ -429,6 +429,22 @@ class CiRepairTest(unittest.TestCase):
         self.assertIn("已经自动处理 2 轮还没过", b.sent[-1])
         self.assertEqual(b.autopilot.queue(NOW + 310)["work"], [])
 
+    def test_health_splits_reruns_from_code_fixes(self):
+        b = FakeBridge([item()])
+        self.pr(b)
+        b.autopilot.record(51, {"event": "ci_failed", "checks": "regression"}, now=NOW + 60)
+        b.autopilot.record(51, {"event": "ci_fix_start"}, now=NOW + 80)
+        b.autopilot.record(51, {"event": "ci_rerun", "reason": "抖动"}, now=NOW + 100)
+        h = b.autopilot.health_metrics(NOW + 200)
+        self.assertEqual((h["ci_rerun_only_7d"], h["ci_code_fix_7d"]), (1, 0))
+        b.autopilot.record(51, {"event": "ci_failed", "checks": "rust"}, now=NOW + 300)
+        b.autopilot.record(51, {"event": "ci_fix_start"}, now=NOW + 310)
+        b.autopilot.record(51, {"event": "ci_fix_pushed", "reason": "clippy"}, now=NOW + 320)
+        h = b.autopilot.health_metrics(NOW + 400)
+        self.assertEqual((h["ci_rerun_only_7d"], h["ci_code_fix_7d"]), (0, 1))
+        for k in ("owner_override_7d", "triaged_7d", "confirm_rate_30d", "confirm_asked_30d"):
+            self.assertIn(k, h)
+
     def test_gave_up_and_stale_fix_is_picked_again(self):
         b = FakeBridge([item()])
         self.pr(b)

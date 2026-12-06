@@ -404,6 +404,24 @@ def on_ac_power() -> bool:
     return rc != 0 or "AC Power" in out
 
 
+CLIPPY_MIN_BATTERY = 30
+
+
+def battery_pct() -> int | None:
+    rc, out = run(["pmset", "-g", "batt"], timeout=10)
+    m = re.search(r"(\d+)%", out or "") if rc == 0 else None
+    return int(m.group(1)) if m else None
+
+
+def clippy_power_ok() -> bool:
+    """改了 Rust 就要跑 clippy（CI 在 Windows 和 macOS 上都以 -D warnings 跑）：插电直接跑；用电池时电量够也跑，
+    只在电量低于 CLIPPY_MIN_BATTERY 时跳过（#1470 就是用电池时跳过 clippy、推上去才被 CI 拦下）。"""
+    if on_ac_power():
+        return True
+    pct = battery_pct()
+    return pct is None or pct >= CLIPPY_MIN_BATTERY
+
+
 def gemini_pct() -> tuple[int | None, bool]:
     """返回 (剩余额度百分比, 是否未登录)。调用前先自动解锁 autopilot.keychain-db。"""
     ensure_keychain()
@@ -1315,7 +1333,9 @@ def run_regression_with_deflake(wt: str, cmd: list[str], label: str, logf: str) 
 
 
 def _run_rust_clippy_if_needed(wt: str, touched: list[str], logf: str) -> tuple[bool, str]:
-    if any(f.startswith("src-tauri/") for f in touched) and on_ac_power():
+    if any(f.startswith("src-tauri/") for f in touched) and not clippy_power_ok():
+        log(f"改动涉及 src-tauri/，但电量低于 {CLIPPY_MIN_BATTERY}% 且没插电，这轮跳过 cargo clippy（CI 会再查）")
+    if any(f.startswith("src-tauri/") for f in touched) and clippy_power_ok():
         log("改动涉及 src-tauri/，跑 cargo clippy --all-targets -- -D warnings")
         rc3, out3 = as_auto(
             ["pnpm", "heavy", "--label", "autopilot-cargo", "--", "cargo", "clippy", "--all-targets",

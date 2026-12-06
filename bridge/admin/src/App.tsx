@@ -8,6 +8,7 @@ import { ALL } from "./nav";
 import { Overview } from "./pages/Overview";
 import { Announce } from "./pages/Announce";
 import { Chats } from "./pages/Chats";
+import { Autopilot } from "./pages/Autopilot";
 import { Feedback } from "./pages/Feedback";
 import { Knowledge } from "./pages/Knowledge";
 import { Persona } from "./pages/Persona";
@@ -92,9 +93,10 @@ export function App() {
         {page === "chats" && <Chats onMenu={openNav} />}
         {page === "announce" && <Announce onMenu={openNav} />}
         {page === "feedback" && <Feedback onMenu={openNav} />}
+        {page === "autopilot" && <Autopilot onMenu={openNav} />}
         {page === "persona" && <Persona onMenu={openNav} />}
         {page === "send" && <Send onMenu={openNav} />}
-        {!["overview", "stream", "settings", "knowledge", "chats", "announce", "feedback", "persona", "send"].includes(page) && (
+        {!["overview", "stream", "settings", "knowledge", "chats", "announce", "feedback", "autopilot", "persona", "send"].includes(page) && (
           <Placeholder title={item.label} phase={item.phase} onMenu={openNav} />
         )}
       </main>

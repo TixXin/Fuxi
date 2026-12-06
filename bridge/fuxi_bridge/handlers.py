@@ -764,3 +764,22 @@ def template_delete(b: "Bridge", name: str) -> list[dict]:
 
 def job_get(b: "Bridge", jid: str) -> dict:
     return _sched_call(b.jobs.get, jid)
+
+
+def autopilot_dashboard(b: "Bridge") -> dict:
+    """管理台「自动驾驶」页：健康度、闭环三态与回访、反馈人档案和测试员。"""
+    now = time.time()
+    ap = getattr(b, "autopilot", None)
+    health = ap.health_metrics(now) if ap is not None else {}
+    fb = b.feedback
+    tst = getattr(b, "testers", None)
+    calls = []
+    if tst is not None:
+        for tid, c in tst.calls.items():
+            if c.get("state") in ("preview", "sent"):
+                calls.append({"id": tid, "title": c.get("title", ""), "state": c.get("state"),
+                              "testers": len(c.get("testers") or []), "results": len(c.get("results") or [])})
+    return {"mode": ap.mode() if ap is not None else "", "health": health,
+            "loop": {"stages": fb.stage_counts(), "confirm": fb.confirm_stats(now=now)},
+            "profiles": _profile_stats(b), "calls": calls}
+

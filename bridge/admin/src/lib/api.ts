@@ -210,6 +210,32 @@ export interface FeedbackList {
   group_summary_time: string;
 }
 
+export interface AutopilotHealth {
+  pr_total_7d: number;
+  prs_24h: number;
+  merged_24h: number;
+  avg_cycle_min_7d: number;
+  avg_rounds_7d: number;
+  ci_first_pass_rate_7d: number;
+  ci_rerun_only_7d: number;
+  ci_code_fix_7d: number;
+  triaged_7d: number;
+  owner_override_7d: number;
+  owner_override_rate_7d: number;
+  slop_rate_7d: number;
+}
+
+export interface AutopilotDashboard {
+  mode: string;
+  health: AutopilotHealth;
+  loop: {
+    stages: { merged: number; released: number; confirmed: number };
+    confirm: { asked: number; confirmed: number; broken: number; silent: number; waiting: number; rate: number | null };
+  };
+  profiles: { total?: number; platform?: number; windows?: number; macos?: number; version?: number; beta?: number; testers?: number };
+  calls: { id: string; title: string; state: string; testers: number; results: number }[];
+}
+
 export interface Persona {
   name: string;
   age: number;
@@ -308,6 +334,7 @@ export const api = {
   announce: () => request<{ pending: Announcement[]; recent: Announcement[]; target: string }>("GET", "/api/announce"),
   announceAct: (code: string, action: "publish" | "cancel") =>
     request<{ item: Announcement }>("POST", `/api/announce/${code}/${action}`, { confirm: action === "publish" }),
+  autopilot: () => request<AutopilotDashboard>("GET", "/api/autopilot"),
   feedback: (ignored: boolean) => request<FeedbackList>("GET", `/api/feedback?days=30${ignored ? "&ignored=1" : ""}`),
   feedbackIgnore: (id: number, on: boolean) => request<{ status: string }>("POST", `/api/feedback/${id}/${on ? "ignore" : "unignore"}`),
   feedbackClassify: () => request<{ started: boolean }>("POST", "/api/feedback/classify"),

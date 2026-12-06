@@ -464,7 +464,24 @@ class Autopilot:
         timed_prs = [self.ap(it).get("metrics") for it in pr_items if isinstance(self.ap(it).get("metrics"), dict) and int((self.ap(it).get("metrics") or {}).get("total_sec") or 0) > 0]
         avg_cycle_min = round(sum(float(m["total_sec"]) for m in timed_prs) / 60.0 / len(timed_prs), 1) if timed_prs else 0.0
         avg_rounds = round(sum(int(m.get("rounds") or 0) for m in timed_prs) / len(timed_prs), 1) if timed_prs else 0.0
+        ci_rerun_only = sum(1 for it in pr_items if int(self.ap(it).get("ci_rounds") or 0) > 0
+                            and int(self.ap(it).get("ci_reruns") or 0) > 0 and not int(self.ap(it).get("ci_fixes") or 0))
+        ci_code_fix = sum(1 for it in pr_items if int(self.ap(it).get("ci_fixes") or 0) > 0)
+        decided = [it for it in items if float(self.ap(it).get("triaged_at") or 0) > now - 7 * 86400]
+        overrides = sum(1 for it in decided if self.ap(it).get("rejected") or self.ap(it).get("merge_hold"))
+        conf = {}
+        try:
+            conf = self.b.feedback.confirm_stats(days=30, now=now)
+        except Exception:
+            pass
         return {
+            "ci_rerun_only_7d": ci_rerun_only,
+            "ci_code_fix_7d": ci_code_fix,
+            "triaged_7d": len(decided),
+            "owner_override_7d": overrides,
+            "owner_override_rate_7d": round(overrides / len(decided), 3) if decided else 0.0,
+            "confirm_asked_30d": int(conf.get("asked") or 0),
+            "confirm_rate_30d": conf.get("rate"),
             "pr_total_7d": pr_total,
             "prs_24h": prs_24h,
             "merged_24h": merged_24h,
@@ -1330,6 +1347,8 @@ class Autopilot:
                 ap = self._set(it, ci_fix_due=False, ci_fixing=now, ci_rounds=int(self.ap(it).get("ci_rounds") or 0) + 1)
             elif ev in ("ci_rerun", "ci_fix_pushed"):
                 extra_sha = {"reviewed_sha": _clip(body.get("reviewed_sha"), 64)} if body.get("reviewed_sha") else {}
+                kind_key = "ci_reruns" if ev == "ci_rerun" else "ci_fixes"
+                extra_sha[kind_key] = int(self.ap(it).get(kind_key) or 0) + 1
                 ap = self._set(it, ci_fixing=None, ci_failed_at=None, ci_failed=None,
                                ci_last=_clip(body.get("reason"), 300), **extra_sha)
                 what = "重跑了失败的任务" if ev == "ci_rerun" else "改了代码推到同一个 PR"
@@ -1772,7 +1791,12 @@ class Autopilot:
                  "近 7 天分诊：" + ("，".join(f"{DECISIONS.get(k, k)} {v}" for k, v in by_gate.items()) or "无"),
                  f"健康度（Slop Meter）：首轮 CI 绿灯 {int(round(health['ci_first_pass_rate_7d'] * 100))}%"
                  f"，重开/回退率 {int(round(health['slop_rate_7d'] * 100))}%"
-                 + (f"，均耗时 {health['avg_cycle_min_7d']}m（均 {health['avg_rounds_7d']} 轮）" if health.get("avg_cycle_min_7d") else "")]
+                 + (f"，均耗时 {health['avg_cycle_min_7d']}m（均 {health['avg_rounds_7d']} 轮）" if health.get("avg_cycle_min_7d") else ""),
+                 f"CI 没首轮过的 PR：只是重跑抖动 {health['ci_rerun_only_7d']}，改代码修 {health['ci_code_fix_7d']}；"
+                 f"你推翻的决定 {health['owner_override_7d']}/{health['triaged_7d']}"
+                 + (f"；反馈人确认好了 {int(round(health['confirm_rate_30d'] * 100))}%（30 天回访 {health['confirm_asked_30d']} 条）"
+                    if health.get("confirm_rate_30d") is not None else
+                    (f"；30 天回访 {health['confirm_asked_30d']} 条，还没人回" if health.get("confirm_asked_30d") else ""))]
         if health["cooled_modules"]:
             lines.append("❄️ 冷却冻结自动合并模块：" + "、".join(health["cooled_modules"]))
         if running:

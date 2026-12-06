@@ -166,7 +166,9 @@ class Outreach:
         now = now or time.time()
         # 进群欢迎 24 小时即时响应（只避开手动配置的静默时段 quiet，不受 open_hours 营业时段限制）
         quiet = (self.b.cfg.get("quiet") or "").strip()
-        if not getattr(self.b, "paused", False) and not (quiet and in_window(quiet, now)):
+        night = getattr(self.b, "night", None)
+        offline = bool(night is not None and night.active(self.b, now))   # 夜间下线微信不在线：留到早上再欢迎，别把重试次数耗在夜里
+        if not getattr(self.b, "paused", False) and not (quiet and in_window(quiet, now)) and not offline:
             self._welcome_due(now)
         window = self.b.cfg.get("open_hours")
         if not in_window(window, now):

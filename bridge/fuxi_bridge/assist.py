@@ -56,6 +56,10 @@ FEEDBACK_RE = re.compile(
     re.I,
 )
 FEEDBACK_ACK_COOLDOWN = 120
+OWNER_DUP_SEC = 600            # 给主人的同一条提醒 10 分钟内只发一次
+FB_SENDER_ACK_SEC = 600        # 同一位群友 10 分钟内只回执一次（分几条补充细节时别每条都回）
+TALK_WINDOW = 3600             # 主动开口的额度按最近一小时算
+TALK_MIN = 3                   # 群里没人说话时也留几句的额度（欢迎、修好的回访之类）
 FB_FOLLOWUP_COOLDOWN = 600     # 同一位群友追问反馈，10 分钟内只主动答一次
 FOLLOWUP_WINDOW = 180          # 浮汐刚问过某群友问题后，3 分钟内同人回答自动续接
 FOLLOWUP_MAX_TURNS = 1         # 最多自动续接 1 轮，防刷屏抢话
@@ -645,6 +649,48 @@ class AssistMixin:
         else:
             self._assist_proactive(chat, payload, q, seq_before, boot_catchup=boot_catchup,
                                    msg_ts=msg_ts, followup_img=followup_img)
+        # 要开口（带了资料 / 被 @ 说了句正经话）才附上群里的规矩；「谢谢」「哈哈」不加料
+        if payload.get("fuxi_context") or ((payload.get("at_me") or payload.get("reply_to_bot")) and len(q) >= 4):
+            append_context(payload, self._group_manners())
+
+    def _group_manners(self) -> str:
+        """用户群里每一轮都带：怎么称呼开发者、管理命令不外露、话短（2026-11-24～12-06 群聊复盘）。"""
+        masters = getattr(self, "masters", None) or []
+        try:
+            owner = self.name_of(masters[0]).split(" - ")[0].strip() if masters else ""
+        except Exception:
+            owner = ""
+        owner = owner if owner and not owner.startswith("wxid_") else "开发者"
+        return (f"【群里说话的规矩】这是公开的用户群：称呼开发者用「{owner}」，绝不叫「主人」；群友看不到也用不了管理和遥控命令"
+                "（/ 开头的命令、换码、白名单、设置、自动驾驶指令），别跟群友讲这些；一两句话说完，颜文字写在句子里，别单独发一条。")
+
+    def _talk_budget_ok(self, chat: str) -> bool:
+        """没被 @ 时主动开口的额度：最近一小时浮汐在这个群发的话不超过群友的 group_talk_ratio%（至少留 TALK_MIN 句）。
+        复盘时浮汐的发言和全体群友一样多，有天群友 24 条、浮汐 35 条。"""
+        ratio = int(self.cfg.get("group_talk_ratio") or 0)
+        reader = getattr(self, "reader", None)
+        if ratio <= 0 or reader is None:
+            return True
+        try:
+            hist = reader.history(chat, int(time.time() - TALK_WINDOW))
+        except Exception:
+            return True
+        if not isinstance(hist, (list, tuple)):
+            return True
+        mine = sum(1 for m in hist if getattr(m, "is_self", False))
+        theirs = sum(1 for m in hist if not getattr(m, "is_self", False) and getattr(m, "type", "") not in ("system", "pat"))
+        return mine < max(TALK_MIN, -(-theirs * ratio // 100))
+
+    def _fb_sender_ok(self, chat: str, sender: str) -> bool:
+        table = getattr(self, "_fb_sender_at", None) or {}
+        last = table.get((chat, sender), 0.0)
+        return not last or time.monotonic() - last >= FB_SENDER_ACK_SEC
+
+    def _mark_fb_sender(self, chat: str, sender: str) -> None:
+        table = getattr(self, "_fb_sender_at", None)
+        if table is None:
+            table = self._fb_sender_at = {}
+        table[(chat, sender)] = time.monotonic()
 
     def _inject_self_state(self, chat: str, payload: dict, q: str) -> None:
         """主人私聊和主人 @ 的每一轮都附上实时自身状态 + 不许空头承诺；
@@ -863,6 +909,9 @@ class AssistMixin:
         known = self._known_issue(chat, payload, q)   # 认出来就当场挂上，回不回都挂
         if not self._fb_cooldown_ok(chat):
             return False
+        if sender and not self._fb_sender_ok(chat, sender):
+            log.info("产品助手 %s：同一位群友 10 分钟内回执过，这条补充不再接话", self.name_of(chat))
+            return False
         if not known and not boot_catchup and random.random() * 100 >= fb_pct:
             return False
         base_delay = self.cfg.get("fuyu_qa_delay") or 8
@@ -887,13 +936,15 @@ class AssistMixin:
                 blocks.append(f"这位群友的环境（之前说过的）：{env}。不用复述，也别再问。")
         blocks.append(
             "群友在反馈一个新问题或建议，没直接 @ 你，开发者暂时没回复；"
-            f"请像群里熟人一样简短自然地接一句（一两句话即可，别用机械套话，{ask}，别用客服腔）。"
+            f"请像群里熟人一样简短自然地接一句（一句话，别用「记下了转给开发者」这类机械套话，{ask}，别用客服腔）。"
             "只回应对方刚才这条新反馈本身，不要主动翻旧账提对方以前问过的其他问题，"
             "也严禁凭历史记忆复述「还没修 / 下个版本会做 / 还没定」等未经本轮核实的版本或排期结论。"
         )
         append_context(payload, *blocks)
         payload["at_me"] = True
         self._mark_fb_ack(chat)
+        if sender:
+            self._mark_fb_sender(chat, sender)
         self._mark_fuyu_proactive(chat)
         self._notify_feedback(chat, payload, q)
         log.info("产品助手 %s：反馈兜底接话（未 @%s%s，概率 %d%%）",
@@ -1099,6 +1150,9 @@ class AssistMixin:
         # 主人刚刚在群里说话（3 分钟内）：主动让贤，不打断主人和群友的一对一交流
         if not boot_catchup and self._owner_recently_active(chat):
             log.info("产品助手 %s：主人正在群里活跃，主动让贤", self.name_of(chat))
+            return
+        if not boot_catchup and not self._talk_budget_ok(chat):
+            log.info("产品助手 %s：最近一小时说得比群友多，没被 @ 就不接话", self.name_of(chat))
             return
         talking_other = self._talking_to_other(payload)
         owner_at = bool(payload.get("at_owner_only"))
@@ -1318,6 +1372,9 @@ class AssistMixin:
         from . import outreach
 
         now = now or time.time()
+        if self._owner_dup(text, now):
+            log.info("同一条提醒 %d 分钟内发过，不再私聊：%s", OWNER_DUP_SEC // 60, text.splitlines()[0][:40])
+            return True
         window = (self.cfg.get("owner_notify_hours") or "").strip() if hasattr(self, "cfg") else ""
         if not window or outreach.in_window(window, now):
             self.tell_owner(text)
@@ -1329,6 +1386,19 @@ class AssistMixin:
                 self._save_owner_queue(q)
             cnt = len(q)
         log.info("非主人通知时段（%s），暂存 1 条私聊提醒（当前待发 %d 条）", window, cnt)
+        return False
+
+    def _owner_dup(self, text: str, now: float) -> bool:
+        """同一条提醒（去掉空白后一样）OWNER_DUP_SEC 内只发一次：复盘时「CI 没过」「已合并」各连发了两遍。"""
+        key = re.sub(r"\s+", "", text or "")
+        seen = getattr(self, "_owner_sent", None)
+        if seen is None:
+            seen = self._owner_sent = {}
+        for k in [k for k, t in seen.items() if now - t > OWNER_DUP_SEC]:
+            seen.pop(k, None)
+        if key in seen:
+            return True
+        seen[key] = now
         return False
 
     def flush_owner_notify(self, now: float | None = None) -> int:
@@ -1387,11 +1457,23 @@ class AssistMixin:
                     latest = max(items, key=lambda it: it.get("last_seen", 0))
                     if time.time() - latest.get("last_seen", 0) <= 7200:
                         iid = latest["id"]
+                        if self._autopilot_takes(latest):
+                            log.info("群反馈 FB-%s 交给自动驾驶分诊卡，不再单独私聊主人", iid)
+                            return
                         hint = (f"已归类为反馈 FB-{iid}「{latest['title']}」\n"
                                 f"回复 /fb {iid} 看详情，/issue {iid} 开 issue，/fix {iid} [mac|win] [fg] 派修")
             text = f"【浮屿群反馈】{sender} 在「{chat_name}」反馈：\n{q[:300]}\n\n{hint}"
             self.notify_owner(text)
         threading.Thread(target=go, name="fb-notify", daemon=True).start()
+
+    def _autopilot_takes(self, it: dict) -> bool:
+        """自动驾驶开着、这条是 bug 或建议：它会分诊并发卡片，【浮屿群反馈】这条私聊就重复了
+        （复盘时 25 条群反馈提醒只引出过 2 次操作）。"""
+        ap = getattr(self, "autopilot", None)
+        try:
+            return ap is not None and ap.mode() != "off" and it.get("category") in ("bug", "suggestion")
+        except Exception:
+            return False
 
     def _from_owner(self, payload: dict) -> bool:
         sender = payload.get("sender_id") or payload.get("user_id") or ""

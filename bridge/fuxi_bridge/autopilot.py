@@ -113,6 +113,22 @@ FEED_KEEP = 200        # 管理台「最近动态」留多少条
 DM_MODES = {"each": "每条都私聊", "batch": "攒成一张", "auto": "多了再攒"}
 
 
+NET_ERR = re.compile(r"unable to access|SSL_ERROR|SSL_connect|Could not resolve host|Connection (?:reset|refused|timed out)|"
+                     r"Remote end closed|Operation timed out|TLS handshake|early EOF|RPC failed", re.I)
+
+
+def plain_reason(reason) -> str:
+    """Mac 回报的出错原因 → 给主人看的人话：网络错误不贴原文，去掉 JSON 和多余空白。
+    复盘时卡片里直接贴了「LibreSSL SSL_connect: SSL_ERROR_SYSCALL…」和 agy 的 JSON。"""
+    t = str(reason or "")
+    if NET_ERR.search(t):
+        head = t.split("：", 1)[0] if "：" in t[:40] else ""
+        return (head + "：" if head and not NET_ERR.search(head) else "") + "连不上 GitHub（网络抖动），不是代码的问题"
+    t = re.sub(r"\{[^{}]{40,}\}", "（详情见管理台）", t)
+    t = re.sub(r"`([^`]*)`", r"\1", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def item_code(it: dict) -> str:
     if it.get("source") == "github":
         return gh_code(int(it["id"]))
@@ -1327,7 +1343,7 @@ class Autopilot:
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 没开成自动合并：{ap['auto_merge_error']}\n"
                                  f"{ap.get('pr_url', '')}\n要合就回「合并」。", now)
             elif ev == "stuck":
-                ap = self._set(it, **base_extra, stage="stuck", finished_at=now, stuck=_clip(body.get("reason"), 400))
+                ap = self._set(it, **base_extra, stage="stuck", finished_at=now, stuck=_clip(plain_reason(body.get("reason")), 400))
                 if not is_gh:
                     self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
                 hint = (f"要人接手就看 {it.get('html_url') or f'issue #{iid}'}，或补充说明后 /做 {ref} 再试一次。"
@@ -1404,7 +1420,7 @@ class Autopilot:
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} CI 第 {ap.get('ci_rounds')} 轮：{what}。"
                                  f"\n{ap['ci_last']}", now, kind="info")
             elif ev == "ci_gave_up":
-                ap = self._set(it, ci_fixing=None, ci_fix_due=False, ci_last=_clip(body.get("reason"), 300))
+                ap = self._set(it, ci_fixing=None, ci_fix_due=False, ci_last=_clip(plain_reason(body.get("reason")), 300))
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} CI 不自动修了：{ap['ci_last']}\n"
                                  f"{ap.get('pr_url', '')}\n要人看一下。", now)
             elif ev == "conflict_detected":
@@ -1425,7 +1441,7 @@ class Autopilot:
                              now, kind="info")
             elif ev == "rebase_gave_up":
                 ap = self._set(it, rebasing=None, rebase_due=False, merge_hold=True,
-                               rebase_error=_clip(body.get("reason"), 300))
+                               rebase_error=_clip(plain_reason(body.get("reason")), 300))
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 自动消解冲突未成功：{ap['rebase_error']}\n"
                                  f"{ap.get('pr_url', '')}\n需要人工处理。", now)
             elif ev == "decided_merge":
@@ -1915,6 +1931,10 @@ class Autopilot:
         ref = item_cmd_ref(it)
         gate = ap.get("gate") or "propose"
         head = f"🤖 {code} 分诊：{DECISIONS.get(gate, gate)}"
+        if ap.get("decided") == "go" and gate != "auto_fix":     # 决策 agent 已经判了做：别再写「先问你」
+            head = f"🤖 {code} 分诊：已开工（决策 agent 判的）"
+        elif ap.get("decided") == "skip":
+            head = f"🤖 {code} 分诊：不做（决策 agent 判的）"
         wait = self.auto_go_wait()
         later = f"，{_dur(wait)}没回复就按推荐方案自动开工" if wait else ""
         if gate == "auto_fix" and self.mode() not in FIXING:

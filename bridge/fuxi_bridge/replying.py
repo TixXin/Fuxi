@@ -36,6 +36,28 @@ ACK_TEXTS = ("收到，我查一下～", "收到，在查，稍等哈", "看到�
 # 像在问问题 / 报问题：问号、疑问词、报错词，或者够长的一段话（「@浮汐 谢谢」这种不应）
 _ASKING = re.compile(r"[?？]|怎么|为什么|为啥|咋|如何|能不能|可不可以|是不是|有没有|吗|哪|多少|啥|什么|"
                      r"报错|不行|不能|失败|没反应|闪退|卡|bug", re.I)
+# 没有字母、数字、汉字的短气泡（「🥺」「(｡•̀ᴗ-)✧」「~~」）：群里并进上一条，别单独占一条
+_NO_WORDS = re.compile(r"^[^0-9A-Za-z\u4e00-\u9fff]{1,12}$")
+GROUP_MAX_BUBBLES = 3
+
+
+def tidy_bubbles(bubbles: list[str], group: bool) -> list[str]:
+    """群里：纯表情 / 颜文字气泡并进上一条，最多 GROUP_MAX_BUBBLES 条（多的接到最后一条里）。私聊原样。
+    复盘时群里 22 条浮汐发言是单独的颜文字，111 条是 15 秒内连发。"""
+    if not group:
+        return bubbles
+    out: list[str] = []
+    for b in bubbles:
+        t = b.strip()
+        if out and _NO_WORDS.match(t.replace(" ", "")):
+            out[-1] = out[-1].rstrip() + " " + t
+        else:
+            out.append(b)
+    if len(out) > GROUP_MAX_BUBBLES:
+        out = out[:GROUP_MAX_BUBBLES - 1] + ["\n".join(x.strip() for x in out[GROUP_MAX_BUBBLES - 1:])]
+    return out
+
+
 THUMB_ONLY = "只收到缩略图，原图还没下载下来，看不清细节；别猜图里有什么，请对方说下截图里是什么或再发一次原图"
 
 
@@ -212,6 +234,7 @@ class ReplyMixin:
             tr.reason = f"内核决定不回：{resp.get('reason') or resp.get('skipped') or resp.get('action')}"
             return False
         bubbles = [b for b in (resp.get("bubbles") or [resp.get("reply") or ""]) if b and b.strip()]
+        bubbles = tidy_bubbles(bubbles, chat.endswith("@chatroom"))
         allowed, reason = self.kernel.send_permission(chat, self.name_of(chat))
         if not allowed:
             log.info("内核不允许在 %s 发言：%s", chat, reason)

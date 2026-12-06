@@ -387,18 +387,26 @@ class AssistTest(unittest.TestCase):
             b._assist("g@chatroom", p5)
         self.assertFalse(p5["at_me"])
         # 群友只 @ 主人说正事（无特定 bug 词也能接住，且避让为 10 秒）；光秃秃只 @ 不接
+        # 同一位群友（u2）10 分钟内回执过一次：1700 秒时不再接，过了 10 分钟再说正事才接
         p6 = {**payload("@煜哥 - tixxin\u2005用户群的二维码过期了", at=False), "sender_id": "wxid_u2",
               "at_other": True, "at_owner_only": True}
+        p6b = dict(p6)
         with mock.patch("threading.Thread"), \
              mock.patch("fuxi_bridge.assist.random.random", return_value=0.0), \
              mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1700.0), \
+             mock.patch.object(b, "_wait_qa_yield", return_value=False):
+            b._assist("g@chatroom", p6b)
+        self.assertFalse(p6b["at_me"])
+        with mock.patch("threading.Thread"), \
+             mock.patch("fuxi_bridge.assist.random.random", return_value=0.0), \
+             mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1950.0), \
              mock.patch.object(b, "_wait_qa_yield", return_value=False) as wy:
             b._assist("g@chatroom", p6)
         self.assertTrue(p6["at_me"])
         self.assertEqual(wy.call_args.args[2], 10)
         p7 = {**payload("@煜哥 - tixxin", at=False), "sender_id": "wxid_u2", "at_other": True, "at_owner_only": True}
         with mock.patch("fuxi_bridge.assist.random.random", return_value=0.0), \
-             mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1900.0):
+             mock.patch("fuxi_bridge.assist.time.monotonic", return_value=2600.0):
             b._assist("g@chatroom", p7)
         self.assertFalse(p7["at_me"])
 

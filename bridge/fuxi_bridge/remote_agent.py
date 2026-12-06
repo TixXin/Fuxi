@@ -23,6 +23,14 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("fuxi.remote")
 
+
+def wechat_plain(text: str) -> str:
+    """电脑上的 Claude 写的是 markdown：微信显示不了加粗和标题，也别把它给自己会话用的状态符（↩ ⋯ ✓）发出来。"""
+    t = re.sub(r"\*\*(.+?)\*\*", r"\1", text or "")
+    t = re.sub(r"(?m)^#{1,6}\s+", "", t)
+    t = re.sub(r"(?m)^\s*[↩⋯✓]\s*$", "", t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
 IDLE_TIMEOUT = 2 * 3600        # 2 小时无互动自动关闭，防忘关影响正常聊天
 TURN_WARN_SEC = 15 * 60        # 单轮跑超 15 分钟提醒一次
 NODE_ONLINE_SEC = 45           # 45 秒内有长轮询/心跳视为在线
@@ -120,6 +128,7 @@ class RemoteAgent:
 
     def _send_chat(self, to: str, texts: list[str]) -> None:
         ch = getattr(self.b, "_control_hashes", None)
+        texts = [wechat_plain(t) for t in texts]
 
         def go():
             for t in texts:

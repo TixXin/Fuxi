@@ -1313,13 +1313,19 @@ class Feedback:
         return f"{fb_code(it['id'])} [{CATEGORIES[it['category']]}] {it['title']}{heat}{tag}"
 
     # ---- 摘要与小结 ----
-    def digest(self, since: float) -> str:
-        """给主人的摘要：since 之后有动静的条目。"""
+    def digest(self, since: float, open_only: bool = False) -> str:
+        """给主人的摘要：since 之后有动静的条目。open_only：已修好、已解答的只记个数，不逐条列（设置「摘要只列没处理完的」）。"""
         items = [i for i in self.items if i["last_seen"] >= since and i["status"] != "ignored"]
         head = f"【浮屿群反馈摘要】{time.strftime('%m-%d %H:%M', time.localtime(since))} 以来"
         if not items:
             return head + "没有新的反馈。"
-        out = [head + f"共 {len(items)} 条（/fb 编号 看原话，/ignore 编号 不再提醒）："]
+        done = [i for i in items if i["status"] in ("fixed", "answered")] if open_only else []
+        if open_only:
+            items = [i for i in items if i not in done]
+            if not items:
+                return head + f"有动静的 {len(done)} 条都已修好或解答，没有要你处理的。"
+        tail = f"；另有 {len(done)} 条已修好或已解答，不列了" if done else ""
+        out = [head + f"共 {len(items)} 条要看（/fb 编号 看原话，/ignore 编号 不再提醒{tail}）："]
         for cat, zh in CATEGORIES.items():
             group = sorted((i for i in items if i["category"] == cat), key=lambda i: -len(i["reporters"]))
             if not group:

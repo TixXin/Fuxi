@@ -27,7 +27,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
-from . import faqgrow, jobs, moderation, profiles, research, sending, testers
+from . import faqgrow, jobs, moderation, owneranswers, profiles, research, selfcheck, sending, testers
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -38,6 +38,9 @@ from .sender import Sender
 from .sending import SendingMixin, SendJob, _h, _squash  # noqa: F401  SendJob/_squash 其他模块和测试从这里导入
 
 log = logging.getLogger("fuxi")
+GROUP_SETTLE_CAP = 45   # 群里有人连发：最多等这么久就处理，别让人等太久
+MISSED_RETRY_SEC = 120  # 群里 @ 浮汐因为出错没回上：过这么久补一次
+MISSED_RETRY_REASONS = ("内核出错", "发送失败", "超过发送频率上限", "发送途中被暂停")
 
 # 交给内核的消息类型：文本 + 解析过的 appmsg（引用、链接、文件、拍一拍…）
 ACCEPT_TYPES = ("text",) + messages.APP_KINDS + messages.MEDIA_KINDS
@@ -92,6 +95,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.pending: dict[str, list[Message]] = {}
         self.pending_at: dict[str, float] = {}
         self.pending_seen: dict[str, float] = {}   # 最后一条待处理消息被读到的时刻（time.time）
+        self.pending_first: dict[str, float] = {}  # 这一批第一条进来的时刻（monotonic），连发最多等到 GROUP_SETTLE_CAP
         self.latency = timing.LatencyStats()
         self.events = events.Events()   # 管理台的对话流和今天的数字（只在内存）
         self.chat_locks: dict[str, threading.Lock] = collections.defaultdict(threading.Lock)
@@ -141,6 +145,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.groupqr = groupqr.GroupQr(self, os.path.join(state, "groupqr"))
         self.faqgrow = faqgrow.FaqGrow(self, os.path.join(state, "faqgrow"))
         self.moderation = moderation.Moderation(self, os.path.join(state, "moderation.json"))
+        self.owner_answers = owneranswers.OwnerAnswers(self)
+        self.selfcheck = selfcheck.SelfCheck(self, os.path.join(state, "selfcheck.json"))
         self.remote = remote_agent.RemoteAgent(self, os.path.join(state, "remote"))
         # 后台任务（调研等）：self.jobs 已被异步发送占用，这里叫 tasks
         self.tasks = jobs.JobStore(os.path.join(state, "jobs"))
@@ -167,13 +173,14 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         c = self.cfg
         new = {
             "settle": c.get("settle_ms") / 1000, "group_settle": c.get("group_settle_ms") / 1000,
+            "group_burst": c.get("group_burst_ms") / 1000,
             "stale": c.get("stale_sec"), "boot_catchup_min": c.get("boot_catchup_min"),
             "reply_self": c.get("reply_self"),
             "rate_chat": c.get("rate_chat"), "rate_global": c.get("rate_global"), "quiet": c.get("quiet"),
             "extra_names": c.get("self_names"), "masters": c.get("owners"),
             "care_on": c.get("care_on"), "vision_mode": c.get("vision"), "voice_mode": c.get("voice"),
         }
-        labels = {"settle": "settle_ms", "group_settle": "group_settle_ms", "stale": "stale_sec",
+        labels = {"settle": "settle_ms", "group_settle": "group_settle_ms", "group_burst": "group_burst_ms", "stale": "stale_sec",
                   "extra_names": "self_names", "masters": "owners", "vision_mode": "vision", "voice_mode": "voice"}
         changed = []
         for attr, v in new.items():
@@ -366,17 +373,17 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 if seq_log is not None:
                     lg = seq_log.setdefault(chat, collections.deque(maxlen=50))
                     lg.extend((seq0 + i + 1, m.sender) for i, m in enumerate(acc))
+                if chat not in self.pending_at:
+                    self.pending_first[chat] = time.monotonic()
                 self.pending.setdefault(chat, []).extend(acc)
                 self.pending_at[chat] = time.monotonic()
                 self.pending_seen[chat] = time.time()
         now = time.monotonic()
-        ready = [
-            c for c, t in self.pending_at.items()
-            if now - t >= (self.group_settle if c.endswith("@chatroom") else self.settle)
-        ]
+        ready = [c for c, t in self.pending_at.items() if self._settled(c, now - t, now)]
         for chat in ready:
             batch = self.pending.pop(chat, [])
             self.pending_at.pop(chat, None)
+            self.pending_first.pop(chat, None)
             seen = self.pending_seen.pop(chat, time.time())
             chunks = self._split_by_sender(batch)
             cur_seq = self._chat_msg_seq.get(chat, 0)
@@ -384,6 +391,36 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 # 同一合并窗口里后面已有其他发言人的消息 → 告诉前一批（用于主动答疑让贤）
                 seq_for_chunk = cur_seq - 1 if idx < len(chunks) - 1 else cur_seq
                 self.pool.submit(self._dispatch, chat, chunk, seen, seq_for_chunk)
+
+    def _settled(self, chat: str, quiet: float, now: float) -> bool:
+        """这一批能处理了吗。私聊安静 settle 秒；群里安静 group_settle 秒，但没 @ 浮汐（或只 @ 了一句「在吗」这种半截话）时
+        等对方停 group_burst 秒，免得人分几条说完一件事、浮汐每条都接一句（11-27 一小时 44 条）。最多等 GROUP_SETTLE_CAP。"""
+        if not chat.endswith("@chatroom"):
+            return quiet >= self.settle
+        if quiet < self.group_settle:
+            return False
+        burst = getattr(self, "group_burst", 0) or 0
+        if burst <= self.group_settle or quiet >= burst:
+            return True
+        first = getattr(self, "pending_first", {}).get(chat)
+        if first is not None and now - first >= GROUP_SETTLE_CAP:
+            return True
+        batch = self.pending.get(chat) or []
+        return bool(batch) and self._addressed_whole(chat, batch[-1])
+
+    def _addressed_whole(self, chat: str, m: Message) -> bool:
+        """@ 了浮汐（或引用浮汐、拍一拍）且这句话本身说完整了（去掉 @ 后 4 个字以上，或带问号）。"""
+        names = [n for n in self.self_names(chat) if n]
+        at_me = (self.self_wxid in messages.at_users(m.source)
+                 or any(re.search(rf"@{re.escape(n)}", m.text or "", re.I) for n in names)
+                 or (m.quote or {}).get("sender") == self.self_wxid or m.type == "pat")
+        if not at_me:
+            return False
+        bare = m.text or ""
+        for n in names:
+            bare = re.sub(rf"@{re.escape(n)}", "", bare, flags=re.I)
+        bare = bare.strip(" \u2005")
+        return m.type != "text" or len(bare) >= 4 or bool(re.search(r"[?？]", bare))
 
     @staticmethod
     def _split_by_sender(batch: list[Message]) -> list[list[Message]]:
@@ -417,9 +454,22 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         ch = getattr(self, "_control_hashes", None)
         if ch is not None and reply:
             ch.append(_h(reply))
+        if reply_to.endswith("@chatroom") and self._is_user_group(reply_to):
+            # 用户群里发的遥控命令：结果（反馈列表、issue 预览、换码……）只私聊主人，不摊在群友面前
+            masters = getattr(self, "masters", None) or []
+            owner = msg.sender if msg is not None and msg.sender in masters else self.owner_chat()
+            reply = f"（你在「{self.name_of(reply_to)}」发的 {text.split()[0] if text.split() else '命令'}，结果私聊给你）\n{reply}"
+            reply_to = owner
         job = self.send(SendJob(chat=reply_to, text=reply, source="control"))
         if job.error:
             log.error("遥控回报发送失败（%s）：%s", reply_to, job.error)
+
+    def _is_user_group(self, chat: str) -> bool:
+        """反馈群或产品助手群（有群友在的公开群）。"""
+        try:
+            return bool(self.is_feedback_group(chat) or self.is_assistant_group(chat))
+        except Exception:
+            return False
 
     @staticmethod
     def _is_blind_media(batch: list[Message]) -> bool:
@@ -668,6 +718,38 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 self.latency.add(tr.result())
                 log.info("回复耗时 %s %s", self.name_of(chat), tr.summary())
             self._publish_batch(chat, batch, tr)
+            self._retry_missed(chat, batch, tr)
+
+    def _retry_missed(self, chat: str, batch: list[Message], tr: "timing.Trace") -> None:
+        """群里 @ 浮汐的消息因为出错没回上（内核出错、发送失败、限速）：2 分钟后再处理一次，只补一次；
+        记进 missed 给每周自检。复盘时有 @ 等了 2 小时、一整天没人回的。"""
+        if getattr(tr, "replies", None) or not chat.endswith("@chatroom"):
+            return
+        reason = getattr(tr, "reason", "") or ""
+        if not reason.startswith(MISSED_RETRY_REASONS):
+            return
+        last = batch[-1]
+        try:
+            if not self._addressed_whole(chat, last) and not (self.self_wxid in messages.at_users(last.source)):
+                return
+        except Exception:
+            return
+        tried = getattr(self, "_missed_tried", None)
+        if tried is None:
+            tried = self._missed_tried = collections.deque(maxlen=200)
+        missed = getattr(self, "missed", None)
+        if missed is None:
+            missed = self.missed = collections.deque(maxlen=200)
+        missed.append({"ts": time.time(), "chat": chat, "msg": last.msg_id, "reason": reason[:80]})
+        if last.msg_id in tried:
+            log.warning("%s 的 @ 补回也没成（%s），不再试", self.name_of(chat), reason)
+            return
+        tried.append(last.msg_id)
+        log.warning("%s 有人 @ 浮汐没回上（%s），%d 秒后补一次", self.name_of(chat), reason, MISSED_RETRY_SEC)
+        # 按重启补回的方式再走一遍（消息编号带 :catchup，内核不会当成重复消息丢掉）
+        t = threading.Timer(MISSED_RETRY_SEC, lambda: self.pool.submit(self._dispatch, chat, batch, None, None, True))
+        t.daemon = True
+        t.start()
 
     def _publish_batch(self, chat: str, batch: list[Message], tr: "timing.Trace | None", reason: str = "") -> None:
         try:

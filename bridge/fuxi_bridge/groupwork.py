@@ -60,6 +60,12 @@ class GroupWorkMixin:
                 self.feedback.add(m.msg_id, float(m.create_time), m.chat, m.sender, name, text, role)
             except OSError as e:
                 log.warning("反馈收集写入失败：%s", e)
+            oa = getattr(self, "owner_answers", None)
+            if oa is not None and role != "bot":
+                try:
+                    oa.observe(m, text, role)
+                except Exception:
+                    log.exception("记主人的解答出错")
             prof = getattr(self, "profiles", None)
             if prof is not None and not role and m.sender and m.type in ("text", "quote"):
                 try:
@@ -349,6 +355,12 @@ class GroupWorkMixin:
                 fg.tick(now)
             except Exception:
                 log.exception("问答沉淀定时任务出错")
+        sc = getattr(self, "selfcheck", None)
+        if sc is not None:
+            try:
+                sc.tick(now)
+            except Exception:
+                log.exception("每周自检出错")
         pm = getattr(self, "prmerge", None)
         if pm is not None:
             try:
@@ -405,7 +417,7 @@ class GroupWorkMixin:
                 log.warning("群反馈整理失败：%s", e)
         if digest_due:
             since = float(fb.meta.get("digest_at") or 0) or now - 86400
-            text = fb.digest(since=max(since, now - 3 * 86400))
+            text = fb.digest(since=max(since, now - 3 * 86400), open_only=bool(self.cfg.get("digest_open_only")))
             to = self.owner_chat() if hasattr(self, "owner_chat") else (self.masters[0] if self.masters else "filehelper")
             fb.mark("digest", now)
             job = self.send(SendJob(chat=to, text=text, source="control"))

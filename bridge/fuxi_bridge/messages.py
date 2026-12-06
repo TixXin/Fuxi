@@ -286,6 +286,17 @@ class MessageReader:
         finally:
             con.close()
 
+    def room_size(self, room: str) -> int | None:
+        """群成员数（联系人库里的群成员列表）；库里没有这个群返回 None。"""
+        con = self.cache.connect("contact/contact.db")
+        try:
+            r = con.execute("SELECT ext_buffer FROM chat_room WHERE username=?", (room,)).fetchone()
+        finally:
+            con.close()
+        if not r:
+            return None
+        return len({m.get(1) for m in _room_members(r["ext_buffer"]) if m.get(1)})
+
     # ---- 联系人 / 群 ----
     def contacts(self) -> list[dict]:
         con = self.cache.connect("contact/contact.db")

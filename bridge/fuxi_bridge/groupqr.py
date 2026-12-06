@@ -9,6 +9,10 @@
   → 建分支、开 PR、用 token 主人的管理员身份直接合并（不等 CI；浮屿 ci.yml 对只改这几个文件的改动不跑）。
 
 只点 OCR 认出来、文字完全等于「群二维码」的那一行（同一个面板里还有「退出群聊」「清空聊天记录」）。
+
+群满了换群：微信群超 200 人后不能再扫码进群。每 6 小时从联系人库数一次换码群人数，满 180 人私聊主人准备下一个群，
+满 190 人时设了「下一个换码群」就换过去（设置改过去，原来是反馈群 / 产品助手群 / 白名单的新群也加上，马上换一次码，
+同一个 PR 里把 community.json 那条的中文群名改成新群），没设就每天催一次。浮屿那边还是同一条 wechat-users，应用不用改。
 整个界面操作都拿着 Sender 的锁，不会和发消息抢界面；有人在网页版微信里操作时不动手。
 """
 
@@ -42,6 +46,9 @@ COMMUNITY_JSON = COMMUNITY_DIR + "/community.json"
 README_QR = "docs/assets/readme/wechat-group.png"
 URL_PREFIX = "https://weixin.qq.com/g/"
 RETRY_EVERY = 1800
+FULL_WARN = 180       # 到这个人数提醒主人准备下一个群
+FULL_SWITCH = 190     # 到这个人数换到下一个群（微信群超 200 人不能扫码进群，留点余量给还拿着旧码的人）
+SIZE_EVERY = 6 * 3600
 CHECK_EVERY = 6 * 3600
 QR_SIZE = 480
 FONT = "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"
@@ -179,6 +186,30 @@ def patch_community(text: str, group_id: str, expires: str, today: str) -> str:
     g = next(x for x in data["groups"] if x.get("id") == group_id)
     if g.get("expiresAt") != expires or data.get("updatedAt") != today:
         raise QrError("改完的 community.json 对不上")
+    return text
+
+
+def patch_name(text: str, group_id: str, zh: str) -> str:
+    """换到新群时把这个群的中文名改成 zh，保留排版：name 是对象只改 zh-CN，是字符串整个换。"""
+    m = re.search(r'"id"\s*:\s*"%s"' % re.escape(group_id), text)
+    if not m:
+        raise QrError(f"community.json 里没有群 {group_id}")
+    start = m.end()
+    nxt = re.search(r'"id"\s*:', text[start:])
+    end = start + nxt.start() if nxt else len(text)
+    esc = json.dumps(zh, ensure_ascii=False)[1:-1]
+    seg = text[start:end]
+    out, n = re.subn(r'("name"\s*:\s*\{[^{}]*?"zh-CN"\s*:\s*")(?:[^"\\]|\\.)*(")',
+                     lambda x: x.group(1) + esc + x.group(2), seg, count=1)
+    if n != 1:
+        out, n = re.subn(r'("name"\s*:\s*")(?:[^"\\]|\\.)*(")', lambda x: x.group(1) + esc + x.group(2), seg, count=1)
+    if n != 1:
+        raise QrError(f"群 {group_id} 没有 name")
+    text = text[:start] + out + text[end:]
+    g = next(x for x in json.loads(text)["groups"] if x.get("id") == group_id)
+    got = g["name"].get("zh-CN") if isinstance(g["name"], dict) else g["name"]
+    if got != zh:
+        raise QrError("改完的群名对不上")
     return text
 
 
@@ -360,7 +391,7 @@ class GroupQr:
         st = self.state
         if now - float(st.get("tried_at") or 0) < RETRY_EVERY:
             return False
-        if self.scheduled(now):
+        if self.scheduled(now) or st.get("rename_to"):
             return True
         if st.get("expires") and now - float(st.get("checked_at") or 0) < CHECK_EVERY:
             return now >= day_start(st["expires"])
@@ -368,7 +399,13 @@ class GroupQr:
 
     def tick(self, now: float | None = None) -> None:
         now = now or time.time()
-        if not self.group() or not self.gh.ready or self.b.halted or not self.due(now):
+        if not self.group() or self.b.halted:
+            return
+        try:
+            self.watch_size(now)
+        except Exception:
+            log.exception("数换码群人数出错")
+        if not self.gh.ready or not self.due(now):
             return
         idle = self.b.sender.human_idle()
         if idle is not None and idle < 120:
@@ -396,8 +433,10 @@ class GroupQr:
             )
 
     def refresh(self, now: float, force: bool = False) -> str:
-        """检查一次，需要就换。返回一句话结果。"""
+        """检查一次，需要就换。返回一句话结果。刚换了群（rename_to）时不比有效期、顺带改群名。"""
         st = self.state
+        rename = st.get("rename_to") or ""
+        force = force or bool(rename)
         st["tried_at"] = now
         text, g, old_url = self.published()
         st["checked_at"], st["expires"] = now, g.get("expiresAt") or ""
@@ -417,24 +456,149 @@ class GroupQr:
             return f"浮汐拿到的码{shot['expires_text'] or '没读到有效期'}，不比仓库里的（有效到 {st['expires']}）新，不用换"
         exp = shot["expires"] or today + dt.timedelta(days=6)
         png = qr_png(shot["img"], shot["url"])
-        files = {COMMUNITY_JSON: patch_community(text, g["id"], exp.isoformat(), today.isoformat()).encode("utf-8"),
+        community = patch_community(text, g["id"], exp.isoformat(), today.isoformat())
+        if rename:
+            community = patch_name(community, g["id"], rename)
+            g = {**g, "name": rename}
+        files = {COMMUNITY_JSON: community.encode("utf-8"),
                  f"{COMMUNITY_DIR}/{g['qr']}": png, README_QR: self._readme(png, g, exp)}
         title = f"docs(community): refresh the WeChat group QR code through {exp.isoformat()}"
         body = (f"浮汐自动换的浮屿用户群微信二维码：微信里新码显示「{shot['expires_text'] or '7 天内有效'}」，"
                 f"expiresAt 填 {exp.isoformat()}。\n\n不跑 CI：只改二维码图片和 community.json，由仓库管理员 token 直接合并。")
+        if rename:
+            title = f"docs(community): move the WeChat group QR code to a new group through {exp.isoformat()}"
+            body = f"原来的群快满 200 人（满了不能扫码进群），换成新群「{rename}」的码，群名一起改。\n\n" + body
         res = self.gh.publish(files, f"community/wechat-qr-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}", title, body)
         had_err = bool(st.get("error_day"))
         st.update(url=shot["url"], expires=exp.isoformat(), last_error="", error_day="", done_day=today.isoformat(),
                   last_pr=f"#{res['number']} {res['url']}")
+        if res["merged"]:
+            st.pop("rename_to", None)
         self._save()
         if not res["merged"]:
             raise QrError(f"PR #{res['number']} 开好了但没合并：{res['error']}（{res['url']}）")
-        msg = f"浮屿用户群二维码换好了，有效到 {exp.isoformat()}，已合入 PR #{res['number']}：{res['url']}"
+        msg = (f"浮屿里的群码换成新群「{rename}」的了" if rename else "浮屿用户群二维码换好了") + \
+            f"，有效到 {exp.isoformat()}，已合入 PR #{res['number']}：{res['url']}"
         log.info(msg)
         if not nightly or had_err:
             fn = (getattr(self.b, "notify_owner", None) or self.b.tell_owner) if nightly else self.b.tell_owner
             fn(("【换码已恢复】" if had_err else "【换码】") + msg)
         return msg
+
+    # ---- 群满了换群 ----
+    def _tell(self, msg: str) -> None:
+        (getattr(self.b, "notify_owner", None) or self.b.tell_owner)(msg)
+
+    def _set(self, key: str, value) -> None:
+        fn = getattr(self.b, "set_setting", None)
+        fn(key, value) if callable(fn) else self.b.cfg.set(key, value)
+
+    def watch_size(self, now: float, force: bool = False) -> str:
+        """每 6 小时数一次换码群人数：满 180 提醒准备下一个群，满 190 设了下一个换码群就换过去，没设每天催一次。"""
+        st = self.state
+        if not force and now - float(st.get("size_at") or 0) < SIZE_EVERY:
+            return ""
+        st["size_at"] = now
+        g = self.group()
+        try:
+            n = self.b.reader.room_size(self.b.resolve_chat(g))
+        except Exception as e:   # 群名对不上、联系人库读不了
+            self._save()
+            log.info("数换码群人数失败：%s", e)
+            return f"数不出「{g}」的人数：{e}"
+        if n is None:
+            self._save()
+            return f"联系人库里没有「{g}」的成员列表"
+        st["size"] = n
+        nxt = (self.b.cfg.get("wechat_qr_next") or "").strip()
+        if n >= FULL_SWITCH and nxt:
+            self._save()
+            msg = "【群满了，换群】" + self.switch(nxt, now, why=f"「{g}」已 {n} 人")
+            self._tell(msg)
+            return msg
+        level = "full" if n >= FULL_SWITCH else "warn" if n >= FULL_WARN else ""
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        told = st.get("size_told") or ""
+        msg = ""
+        if level == "warn" and told not in ("warn", "full"):
+            msg = (f"【群快满了】「{g}」现在 {n} 人，满 {FULL_SWITCH} 人自动换到「{nxt}」，不用管。" if nxt else
+                   f"【群快满了】「{g}」现在 {n} 人，到 200 人后新人就扫不了码进群。先建好下一个群（群名别带空格，比如「{g}2」）、"
+                   f"把浮汐拉进去，再 /换码 下一群 新群名：满 {FULL_SWITCH} 人时自动换过去。")
+        elif level == "full" and (told != "full" or st.get("size_told_day") != day):
+            msg = (f"【群满了】「{g}」已 {n} 人，还没设下一个换码群，浮屿里的码很快就扫不进了。建好新群、拉浮汐进去后："
+                   f"/换码 换群 新群名（立即换）或 /换码 下一群 新群名。")
+        if msg:
+            st["size_told"], st["size_told_day"] = level, day
+            self._tell(msg)
+        elif not level:
+            st["size_told"] = ""
+        self._save()
+        return f"「{g}」现在 {n} 人（满 {FULL_WARN} 提醒、满 {FULL_SWITCH} 换群）"
+
+    def _adopt(self, old: str, old_chat: str, name: str, chat: str) -> list[str]:
+        """旧群是反馈群 / 产品助手群 / 白名单的，新群也加上。"""
+        added = []
+        for key, label in (("feedback_groups", "反馈群"), ("assistant_groups", "产品助手群")):
+            cur = list(self.b.cfg.get(key) or [])
+            if ((old and old in cur) or (old_chat and old_chat in cur)) and name not in cur and chat not in cur:
+                self._set(key, cur + [name])
+                added.append(label)
+        al = getattr(self.b, "allowlist", None)
+        if al is not None and old_chat and old_chat in al.items and chat not in al.items:
+            names = {i: self.b.name_of(i) for i in al.items if i != "*"} | {chat: name}
+            al.set(list(al.items) + [chat], names)
+            added.append("白名单")
+        return added
+
+    def switch(self, name: str, now: float | None = None, why: str = "") -> str:
+        """换码群换成 name：一分钟内换一次码，同一个 PR 把浮屿里的群名改掉。旧群照常收反馈。"""
+        now = now or time.time()
+        name = name.strip()
+        old = self.group()
+        if not name:
+            return "用法：/换码 换群 新群名"
+        if name == old:
+            return f"换码群已经是「{name}」。"
+        try:
+            chat = self.b.resolve_chat(name)
+        except (ValueError, AttributeError) as e:
+            return f"换不了：{e}（浮汐要已经在新群里，群名写全）"
+        if not chat.endswith("@chatroom"):
+            return f"「{name}」不是群聊。"
+        try:
+            old_chat = self.b.resolve_chat(old) if old else ""
+        except (ValueError, AttributeError):
+            old_chat = ""
+        added = self._adopt(old, old_chat, name, chat)
+        self._set("wechat_qr_group", name)
+        if (self.b.cfg.get("wechat_qr_next") or "").strip() == name:
+            self._set("wechat_qr_next", "")
+        st = self.state
+        st.setdefault("history", []).append({"name": old, "size": st.get("size"), "until": now})
+        st.update(rename_to=name, tried_at=0.0, size_at=now, size=None, size_told="")
+        self._save()
+        return ((f"{why}，" if why else "") + f"换码群换成「{name}」"
+                + (f"，新群也加进了{'、'.join(added)}" if added else "")
+                + ("；一分钟内换一次码，浮屿里的群名一起改，换好私聊你。" if self.gh.ready
+                   else "；没配 FUXI_GITHUB_QR_TOKEN，浮屿里的码和群名要手动换。")
+                + f"旧群「{old}」照常收反馈。")
+
+    def set_next(self, name: str) -> str:
+        name = name.strip()
+        if name in ("", "清空", "无", "off", "none"):
+            self._set("wechat_qr_next", "")
+            return "下一个换码群已清空：群满了只提醒你。"
+        if name == self.group():
+            return f"「{name}」就是现在的换码群。"
+        try:
+            chat = self.b.resolve_chat(name)
+        except (ValueError, AttributeError) as e:
+            return f"设不了：{e}（先把浮汐拉进新群，群名写全）"
+        if not chat.endswith("@chatroom"):
+            return f"「{name}」不是群聊。"
+        self._set("wechat_qr_next", name)
+        n = self.state.get("size")
+        return f"好，「{self.group()}」满 {FULL_SWITCH} 人{f'（现在 {n} 人）' if n else ''}时自动换到「{name}」。"
 
     @staticmethod
     def _readme(png: bytes, g: dict, exp: dt.date) -> bytes:
@@ -631,11 +795,30 @@ class GroupQr:
             lines.append(f"上次换码：{st['last_pr']}")
         if st.get("last_error"):
             lines.append(f"上次出错：{st['last_error']}")
-        lines.append("/换码 预演：只截图解码发给你；/换码 立即：现在就换（不比有效期）")
+        if st.get("size") is not None:
+            lines.append(f"群人数：{st['size']}（满 {FULL_WARN} 提醒、满 {FULL_SWITCH} 换群；微信超 200 人不能扫码进群）")
+        nxt = (self.b.cfg.get("wechat_qr_next") or "").strip()
+        lines.append(f"下一个换码群：{nxt or '没设'}")
+        if st.get("rename_to"):
+            lines.append(f"正在换到「{st['rename_to']}」：下一次换码顺带改浮屿里的群名")
+        hist = st.get("history") or []
+        if hist:
+            lines.append("换过的群：" + "、".join(
+                f"{h['name']}（{h.get('size') or '?'} 人，{time.strftime('%m-%d', time.localtime(float(h['until'])))} 换走）"
+                for h in hist[-3:]))
+        lines.append("/换码 预演：只截图解码发给你；/换码 立即：现在就换（不比有效期）\n"
+                     "/换码 换群 群名：现在换到新群；/换码 下一群 群名：满了自动换；/换码 人数：现在数一次")
         return "\n".join(lines)
 
     def command(self, arg: str) -> str:
+        head, _, rest = arg.strip().partition(" ")
+        if head in ("换群", "switch"):
+            return self.switch(rest)
+        if head in ("下一群", "下一个", "next"):
+            return self.set_next(rest)
         cmd = arg.strip().lower()
+        if cmd in ("人数", "size"):
+            return self.watch_size(time.time(), force=True) if self.group() else "没设置换码群。"
         if cmd in ("预演", "dry", "try"):
             return self._spawn(self._dry_run, "预演")
         if cmd in ("立即", "now", "force"):

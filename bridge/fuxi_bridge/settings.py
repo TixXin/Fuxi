@@ -55,6 +55,9 @@ ITEMS: list[Item] = [
          kernel=("group", "freeChatChance"), min=0, max=30, scale=100),
     Item("free_chat_cooldown", "插话冷却", "int", 0, "她在群里说完话后多少秒内不主动插话（被 @ 照样回）",
          kernel=("group", "cooldownSec"), min=0, max=7200),
+    Item("slow_ack_s", "慢回复先应一声", "int", 25,
+         "群里有人 @ 浮汐问问题、过了这么多秒（从他发消息算）还没出回复时，先 @ 他回一句「收到，在查」；主人 @ 的不应；0 = 不应",
+         min=0, max=600),
     Item("group_max_chars", "群聊单条字数", "int", 240, "群里单条回复的最大字数（防止技术解释被半句截断）",
          kernel=("chat", "groupMaxChars"), min=60, max=600),
     Item("stickers", "表情包", "bool", False, "回复后按情绪发表情包（图库用 /存表情 填）",
@@ -162,6 +165,9 @@ ITEMS: list[Item] = [
     Item("wechat_qr_group", "换码群", "text", "",
          "每周自动换浮屿仓库里这个微信群的二维码（群名，浮汐要在群里，最好是管理员）：旧码到期后打开群二维码截图，"
          "开 PR 直接合并（不跑 CI）；要 .env 的 FUXI_GITHUB_QR_TOKEN；空 = 不换"),
+    Item("wechat_qr_next", "下一个换码群", "text", "",
+         "换码群满 190 人时（微信超 200 人不能扫码进群）自动换成这个群：浮屿里的群码和群名跟着换，原来是反馈群 / 产品助手群 / "
+         "白名单的新群也一样；浮汐要已经在新群里。空 = 满了只提醒主人"),
     Item("wechat_qr_time", "换码时间", "text", "00:00",
          "每天几点换一次群二维码（微信每次打开都给一张 7 天有效的新码，天天换仓库里的码就一直不过期），如 00:00；"
          "空 = 只在码到最后有效那天才换"),

@@ -241,8 +241,8 @@ class Outreach:
                 self.state["idle_day"][chat] = today   # 先记上：失败也不在今天反复重试
                 self._save()
             text = self.idle_text(now)
-            from .app import SendJob
-            job = self.b.send(SendJob(chat=chat, text=text, source="api"))
+            from .sending import PRIO_CHATTER, SendJob
+            job = self.b.send(SendJob(chat=chat, text=text, source="api", priority=PRIO_CHATTER))
             if job.ok:
                 self.bot_posted(chat, now)
                 log.info("%s 冷场 %.1f 小时，说了一句", self.b.name_of(chat), (now - float(last)) / 3600)

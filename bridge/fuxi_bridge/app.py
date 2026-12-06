@@ -20,7 +20,6 @@ import concurrent.futures as cf
 import json
 import logging
 import os
-import queue
 import re
 import threading
 import time
@@ -28,7 +27,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
-from . import jobs, profiles, research, testers
+from . import jobs, profiles, research, sending, testers
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -86,7 +85,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                                    on_change=self._sync_kernel_allow)
         self.allowlist.name_of = self.name_of
 
-        self.sendq: "queue.Queue[SendJob]" = queue.Queue()
+        self.sendq = sending.SendQueue(self.send_prio)
         self.sent_hashes: collections.deque[str] = collections.deque(maxlen=500)
         self._control_hashes: collections.deque[str] = collections.deque(maxlen=200)
         self.media_sent: dict[str, float] = {}   # 会话 → bot 最近一次发图/表情包的时刻（认出自己的回声）
@@ -717,7 +716,13 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 payload["_boot_catchup"] = True
             if followup_img:
                 payload["_followup_img"] = True
-            self._assist(chat, payload)
+            ack = self._start_slow_ack(chat, batch, payload, boot_catchup)
+            try:
+                self._assist(chat, payload)
+            except BaseException:
+                if ack is not None:
+                    ack.cancel()
+                raise
             was_followup = bool(payload.pop("_followup_turn", False))
             payload.pop("_chat_seq", None)
             payload.pop("_msg_ts", None)
@@ -732,6 +737,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 log.error("内核 webhook 失败：%s", e)
                 tr.reason = f"内核出错：{e}"
                 return
+            finally:
+                if ack is not None:
+                    ack.cancel()
             sticker = resp.get("sticker") or None   # 内核已为这次回复预留的表情包任务
             resp = self._guard_promise(chat, payload, resp, turn_at)
             delivered = False

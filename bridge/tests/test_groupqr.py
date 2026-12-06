@@ -316,5 +316,114 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(http.calls, [])
 
 
+
+class FakeReader:
+    def __init__(self, sizes):
+        self.sizes = sizes
+
+    def room_size(self, chat):
+        return self.sizes.get(chat)
+
+
+class FakeAllow:
+    def __init__(self, items):
+        self.items = list(items)
+
+    def set(self, items, names):
+        self.items = list(items)
+
+
+def make_full(http, sizes):
+    qr, b = make(http)
+    rooms = {"浮屿用户交流群": "1@chatroom", "浮屿用户交流群2": "2@chatroom", "煜": "wxid_me"}
+
+    def resolve(name):
+        if name not in rooms:
+            raise ValueError(f"「{name}」匹配到 0 个会话，请改用 chat_id")
+        return rooms[name]
+    b.resolve_chat = resolve
+    b.name_of = lambda c: {v: k for k, v in rooms.items()}.get(c, c)
+    b.reader = FakeReader(sizes)
+    b.allowlist = FakeAllow(["filehelper", "1@chatroom"])
+    b.cfg.set("feedback_groups", ["浮屿用户交流群"])
+    return qr, b
+
+
+class FullGroupTest(unittest.TestCase):
+    def test_patch_name(self):
+        out = groupqr.patch_name(COMMUNITY, "wechat-users", "浮屿用户交流群2")
+        data = json.loads(out)
+        self.assertEqual(data["groups"][0]["name"], {"zh-CN": "浮屿用户交流群2", "en": "Fuyu users"})
+        self.assertEqual(data["groups"][1]["name"]["zh-CN"], "Fuyu-浮屿交流群")
+        flat = COMMUNITY.replace('{ "zh-CN": "浮屿用户交流群", "en": "Fuyu users" }', '"浮屿用户交流群"')
+        self.assertEqual(json.loads(groupqr.patch_name(flat, "wechat-users", '新"群'))["groups"][0]["name"], '新"群')
+        with self.assertRaises(groupqr.QrError):
+            groupqr.patch_name(COMMUNITY, "nope", "x")
+
+    def test_warn_once_then_nag_daily_when_full(self):
+        sizes = {"1@chatroom": 150}
+        qr, b = make_full(FakeGitHub(), sizes)
+        self.assertIn("150 人", qr.watch_size(T_BEFORE))
+        self.assertEqual(b.told, [])
+        self.assertEqual(qr.watch_size(T_BEFORE + 60), "", "6 小时内不重复数")
+        sizes["1@chatroom"] = 182
+        qr.watch_size(T_BEFORE + groupqr.SIZE_EVERY)
+        self.assertEqual(len(b.told), 1)
+        self.assertIn("/换码 下一群", b.told[0])
+        qr.watch_size(T_BEFORE + 2 * groupqr.SIZE_EVERY)
+        self.assertEqual(len(b.told), 1, "快满只提醒一次")
+        sizes["1@chatroom"] = 193
+        qr.watch_size(T_BEFORE + 3 * groupqr.SIZE_EVERY)
+        self.assertEqual(len(b.told), 2)
+        self.assertIn("【群满了】", b.told[1])
+        qr.watch_size(T_BEFORE + 4 * groupqr.SIZE_EVERY - 1)   # 同一天
+        self.assertEqual(len(b.told), 2)
+        qr.watch_size(T_BEFORE + 86400 + 3 * groupqr.SIZE_EVERY)
+        self.assertEqual(len(b.told), 3, "满了没设下一个群，每天催一次")
+        self.assertEqual(b.cfg.get("wechat_qr_group"), "浮屿用户交流群")
+
+    def test_full_group_switches_to_next_and_renames_in_pr(self):
+        http = FakeGitHub()
+        sizes = {"1@chatroom": 191, "2@chatroom": 3}
+        qr, b = make_full(http, sizes)
+        self.assertIn("不是群聊", qr.set_next("煜"))
+        self.assertIn("0 个会话", qr.set_next("没这个群"))
+        self.assertIn("自动换到「浮屿用户交流群2」", qr.set_next("浮屿用户交流群2"))
+        qr.capture = lambda: {"url": URL2, "img": screen_with_qr(URL2), "expires": dt.date(2026, 12, 4),
+                              "expires_text": "12月5日前有效"}
+        qr.tick(T_BEFORE)   # 数人数 → 换群 → 同一轮马上换码（不等原来的码到期）
+        self.assertEqual(b.cfg.get("wechat_qr_group"), "浮屿用户交流群2")
+        self.assertEqual(b.cfg.get("wechat_qr_next"), "")
+        self.assertEqual(b.cfg.get("feedback_groups"), ["浮屿用户交流群", "浮屿用户交流群2"])
+        self.assertIn("2@chatroom", b.allowlist.items)
+        self.assertIn("【群满了，换群】", b.told[0])
+        self.assertIn("反馈群、白名单", b.told[0])
+        self.assertIn("新群「浮屿用户交流群2」", b.told[1])
+        tree = [c for c in http.calls if c[1] == "/git/trees"][0][2]
+        paths = {t["path"]: http.blobs[t["sha"]] for t in tree["tree"]}
+        data = json.loads(paths[groupqr.COMMUNITY_JSON])
+        self.assertEqual(data["groups"][0]["name"]["zh-CN"], "浮屿用户交流群2")
+        self.assertEqual(data["groups"][0]["expiresAt"], "2026-12-04")
+        pr = [c for c in http.calls if c[1] == "/pulls"][0][2]
+        self.assertIn("new group", pr["title"])
+        self.assertNotIn("rename_to", qr.state)
+        self.assertIn("换过的群：浮屿用户交流群（191 人", qr.status())
+
+    def test_manual_switch_and_size_command(self):
+        qr, b = make_full(FakeGitHub(), {"1@chatroom": 40, "2@chatroom": 1})
+        self.assertIn("40 人", qr.command("人数"))
+        self.assertIn("已经是", qr.command("换群 浮屿用户交流群"))
+        out = qr.command("换群 浮屿用户交流群2")
+        self.assertIn("换码群换成「浮屿用户交流群2」", out)
+        self.assertIn("旧群「浮屿用户交流群」照常收反馈", out)
+        self.assertEqual(qr.state["rename_to"], "浮屿用户交流群2")
+        self.assertIn("下一个换码群：没设", qr.status())
+
+    def test_size_unreadable_is_quiet(self):
+        qr, b = make(FakeGitHub())
+        self.assertIn("数不出", qr.watch_size(T_BEFORE))
+        self.assertEqual(b.told, [])
+
+
 if __name__ == "__main__":
     unittest.main()

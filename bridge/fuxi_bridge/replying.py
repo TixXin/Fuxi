@@ -7,6 +7,7 @@ import logging
 import os
 import random
 import re
+import threading
 import time
 
 from . import promise, selfstate, timing
@@ -31,6 +32,10 @@ FUYU_VISION_PROMPT = (
 
 
 BLANK_RE = re.compile(r"过模糊|空白|纯白|全黑|无法辨认")
+ACK_TEXTS = ("收到，我查一下～", "收到，在查，稍等哈", "看到了，翻下资料马上回你")
+# 像在问问题 / 报问题：问号、疑问词、报错词，或者够长的一段话（「@浮汐 谢谢」这种不应）
+_ASKING = re.compile(r"[?？]|怎么|为什么|为啥|咋|如何|能不能|可不可以|是不是|有没有|吗|哪|多少|啥|什么|"
+                     r"报错|不行|不能|失败|没反应|闪退|卡|bug", re.I)
 THUMB_ONLY = "只收到缩略图，原图还没下载下来，看不清细节；别猜图里有什么，请对方说下截图里是什么或再发一次原图"
 
 
@@ -161,6 +166,44 @@ class ReplyMixin:
             new = promise.rewrite(bubbles)
         log.warning("改掉空头承诺 %s：%s → %s", self.name_of(chat), text[:80], " / ".join(new)[:80])
         return {**resp, "bubbles": new, "reply": "\n".join(new)}
+
+    def _start_slow_ack(self, chat: str, batch: list[Message], payload: dict,
+                        boot_catchup: bool = False) -> "threading.Timer | None":
+        """群里有人 @ 浮汐问问题：从他发消息算起 slow_ack_s 秒还没出回复，就先 @ 他应一句「收到，在查」。
+        返回计时器，内核回来后调用方 cancel()；主人、补处理的旧消息、不像在问的不应。"""
+        try:
+            wait = self.cfg.get("slow_ack_s")
+        except AttributeError:
+            return None
+        if not isinstance(wait, int) or isinstance(wait, bool) or wait <= 0 or boot_catchup or payload.get("chat_type") != "group" or not payload.get("at_me"):
+            return None
+        if (payload.get("sender_id") or "") in (getattr(self, "masters", None) or []):
+            return None
+        text = str(payload.get("text") or "")
+        if not (_ASKING.search(text) or len(text) >= 20):
+            return None
+        last = batch[-1]
+        delay = max(1.0, wait - (time.time() - float(last.create_time)))
+
+        def fire() -> None:
+            if self.paused or self.halted or not self.rate_ok(chat):
+                return
+            try:
+                name = self.reader.member_name(chat, last.sender) or payload.get("senderName") or ""
+            except Exception:
+                name = payload.get("senderName") or ""
+            self.sent_times.append((time.time(), chat))
+            job = self.send(SendJob(chat=chat, text=random.choice(ACK_TEXTS), at=name, source="bot"))
+            if job.ok:
+                self.slow_acks = int(getattr(self, "slow_acks", 0) or 0) + 1
+                log.info("%s 的 %s 等了 %d 秒还没回复，先应了一声", self.name_of(chat), name, wait)
+            else:
+                log.warning("先应一声没发出去 %s：%s", self.name_of(chat), job.error)
+
+        t = threading.Timer(delay, fire)
+        t.daemon = True
+        t.start()
+        return t
 
     def _deliver(self, chat: str, batch: list[Message], resp: dict, tr: "timing.Trace", k0: float) -> bool:
         """发出内核的文字回复；全部气泡都发成功才返回 True（随后才发表情包）。"""

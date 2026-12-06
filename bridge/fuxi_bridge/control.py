@@ -34,6 +34,7 @@
   /fuyu /浮屿              浮屿版本与动态；/fuyu 1244 查进度；/fuyu search 问题；/fuyu sync
   /cron /定时              等发的定时消息；/cron cancel 编号 取消
   /qr /换码                群二维码自动换的状态；/换码 预演 截图解码发给你；/换码 立即 现在检查并换
+                           /换码 人数 数群人数；/换码 下一群 群名 满 190 人自动换群；/换码 换群 群名 现在换
   /agent                   查看远程电脑节点（mac/win）与活跃会话；/agent stop 打断当前轮；/agent exit 结束并关窗
   /任务 /tasks             最近的后台任务（调研等）；/任务 编号 看详情；/任务 停 编号 取消
   /调研 /research 主题      建联网调研任务（主题后可加「| 范围或侧重点」），Mac 跑完把报告私发你
@@ -144,6 +145,13 @@ class Control:
         lat = b.latency.brief()
         if lat:
             lines.append(f"回复耗时：{lat}")
+        qb = getattr(b, "queue_brief", None)
+        qline = qb() if callable(qb) else ""
+        if isinstance(qline, str) and qline:
+            lines.append(qline)
+        acks = getattr(b, "slow_acks", 0)
+        if isinstance(acks, int) and acks:
+            lines.append(f"慢回复先应一声：启动以来 {acks} 次（超过 {b.cfg.get('slow_ack_s')} 秒还没出回复）")
         if b.care_on:
             lines.append(f"主动搭话：{b.care.brief()}")
         if b.vision_mode != "off":

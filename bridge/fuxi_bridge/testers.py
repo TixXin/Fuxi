@@ -382,13 +382,13 @@ class Testers:
         return f"{tid} 的点名结束了（回报 {len(c.get('results') or [])} 条）"
 
     def recruit(self) -> str:
-        from .sending import SendJob
+        from .sending import PRIO_CHATTER, SendJob
         chats = self.group_chats()
         if not chats:
             return "还不知道反馈群的会话（群里有人说话后才记得住）"
         sent = []
         for chat in chats:
-            job = self.b.send(SendJob(chat=chat, text=RECRUIT, source="api"))
+            job = self.b.send(SendJob(chat=chat, text=RECRUIT, source="api", priority=PRIO_CHATTER))
             if job.ok:
                 sent.append(self.b.name_of(chat))
                 try:

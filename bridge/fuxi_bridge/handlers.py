@@ -125,7 +125,8 @@ def overview(b: "Bridge") -> dict:
         "latency": {"n": lat.get("n", 0), "first": lat.get("first"), "settle": lat.get("settle"),
                     "kernel": lat.get("kernel"), "send": round(sum(lat.get(k, 0) or 0 for k in
                                                                    ("queue", "open", "paste", "verify")), 2)
-                    if lat.get("n") else None},
+                    if lat.get("n") else None,
+                    "queue": _queue_stats(b)},
         "todo": todo,
     }
 
@@ -384,6 +385,12 @@ def announce_act(b: "Bridge", code: str, action: str, confirm: bool = False) -> 
     if it["status"] == "failed":
         raise HandlerError(f"发送失败：{it.get('error') or '未知原因'}", 502)
     return b.announcer.public(it)
+
+
+def _queue_stats(b: "Bridge") -> dict:
+    fn = getattr(b, "queue_stats", None)
+    st = fn() if callable(fn) else {}
+    return st if isinstance(st, dict) else {}
 
 
 def _feedback_row(fb, it: dict, quote_limit: int = 5) -> dict:

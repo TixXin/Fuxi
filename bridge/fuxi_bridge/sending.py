@@ -1,12 +1,17 @@
 """发送：单线程串行的发送队列、发送前等人停手、发送后到库里核对（核对失败熔断），以及限速和打字节奏。
 
 Bridge 通过 SendingMixin 拿到这些方法；SendJob 是各处往发送队列里放的任务。
+队列按优先级出队：主人（文件传输助手、私聊主人）> 回复（自动回复、提醒）> 通知（修复通知、小结、公告）> 闲聊
+（冷场发言、招募）；同级先进先出。一次回复的多个气泡是一个发完再排下一个，不会被插队拆散顺序。
 """
 
 from __future__ import annotations
 
+import collections
 import hashlib
+import itertools
 import logging
+import queue
 import random
 import threading
 import time
@@ -16,6 +21,9 @@ from typing import Callable
 from .sender import SendError
 
 log = logging.getLogger("fuxi")
+
+PRIO_OWNER, PRIO_REPLY, PRIO_NOTICE, PRIO_CHATTER = 0, 1, 2, 3
+PRIO_ZH = {PRIO_OWNER: "主人", PRIO_REPLY: "回复", PRIO_NOTICE: "通知", PRIO_CHATTER: "闲聊"}
 
 
 def _h(text: str) -> str:
@@ -50,9 +58,74 @@ class SendJob:
     t_sent: float = 0.0
     t_done: float = 0.0
     open_s: float = 0.0
+    priority: int | None = None   # 明确指定的优先级（PRIO_*）；None = 按会话和来源定
+    level: int = PRIO_NOTICE      # 入队时定下的优先级
+
+
+class SendQueue:
+    """按优先级出队的发送队列，接口同 queue.Queue（put / get / get_nowait / empty / qsize），放进去拿出来都是 SendJob。"""
+
+    def __init__(self, prio: Callable[["SendJob"], int] = lambda job: PRIO_NOTICE):
+        self._q: queue.PriorityQueue = queue.PriorityQueue()
+        self._seq = itertools.count()
+        self.prio = prio
+
+    def put(self, job: "SendJob") -> None:
+        try:
+            job.level = int(self.prio(job))
+        except Exception:
+            log.exception("算发送优先级出错，按通知级")
+            job.level = PRIO_NOTICE
+        self._q.put((job.level, next(self._seq), job))
+
+    def get(self, block: bool = True, timeout: float | None = None) -> "SendJob":
+        return self._q.get(block, timeout)[2]
+
+    def get_nowait(self) -> "SendJob":
+        return self.get(False)
+
+    def empty(self) -> bool:
+        return self._q.empty()
+
+    def qsize(self) -> int:
+        return self._q.qsize()
 
 
 class SendingMixin:
+    def send_prio(self, job: SendJob) -> int:
+        if job.priority is not None:
+            return job.priority
+        if job.chat == "filehelper" or job.chat in (getattr(self, "masters", None) or []):
+            return PRIO_OWNER
+        if job.source in ("bot", "owner-agent", "reminder"):
+            return PRIO_REPLY
+        return PRIO_NOTICE
+
+    def _note_wait(self, job: SendJob) -> None:
+        waits = getattr(self, "queue_waits", None)
+        if waits is None:
+            waits = self.queue_waits = collections.deque(maxlen=400)
+        waits.append((job.level, max(0.0, time.monotonic() - job.t_queued), time.time()))
+
+    def queue_stats(self, since: float = 86400) -> dict:
+        """近 since 秒各优先级的排队用时：{级别中文: {n, p50, max}}，再加 pending（现在队里几条）。"""
+        cut = time.time() - since
+        out: dict = {}
+        for lvl, name in PRIO_ZH.items():
+            xs = sorted(w for lv, w, t in list(getattr(self, "queue_waits", None) or []) if lv == lvl and t >= cut)
+            if xs:
+                out[name] = {"n": len(xs), "p50": round(xs[len(xs) // 2], 1), "max": round(xs[-1], 1)}
+        q = getattr(self, "sendq", None)
+        out["pending"] = q.qsize() if q is not None and hasattr(q, "qsize") else 0
+        return out
+
+    def queue_brief(self) -> str:
+        st = self.queue_stats()
+        parts = [f"{k} {v['p50']}/{v['max']}s（{v['n']}）" for k, v in st.items() if isinstance(v, dict)]
+        if not parts:
+            return ""
+        return "发送排队（中位/最慢，近 24 小时）：" + " · ".join(parts) + (f"；现在队里 {st['pending']} 条" if st["pending"] else "")
+
     # ---------- 节奏 ----------
     def in_quiet_hours(self, now: float | None = None) -> bool:
         if not self.quiet or "-" not in self.quiet:
@@ -92,6 +165,7 @@ class SendingMixin:
     def _send_worker(self) -> None:
         while True:
             job = self.sendq.get()
+            self._note_wait(job)
             # 遥控回报（只发文件传输助手）在熔断时也放行，否则主人看不到 /状态
             if self.halted and not (job.source == "control" and job.chat == "filehelper"):
                 job.error = f"发送已熔断：{self.halted}"

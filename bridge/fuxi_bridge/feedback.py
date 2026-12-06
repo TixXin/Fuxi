@@ -133,7 +133,7 @@ def _own_words(text: str) -> str:
     for line in (text or "").splitlines():
         if line.startswith("（引用 ") or line.startswith("（注意：") or line.startswith("（提示："):
             continue
-        for mark in ("（图片内容：", "（语音内容：", "（视频内容："):
+        for mark in ("（图片内容：", "（语音内容：", "（视频内容：", "（文件内容："):
             if mark in line:
                 line = line.split(mark, 1)[0]
         out.append(re.sub(r"\[[^\]\n]{1,10}\]", "", line).strip())
@@ -352,9 +352,22 @@ class Feedback:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def annotate(self, mid: str, text: str) -> None:
-        """看图 / 语音识别完成后，用带识别结果的文字替换原来的占位。"""
+        """看图 / 语音识别 / 读文件 / 看录屏完成后，用带识别结果的文字替换原来的占位。
+        这条消息已经整理进某个条目的话，把条目里对应的原话也换成新的（读文件、看录屏常比整理晚）。"""
         with self._lock, open(self._path("inbox.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps({"mid": mid, "update": text[:1500]}, ensure_ascii=False) + "\n")
+        with self._lock:
+            it = next((x for x in self.items if any(r.get("mid") == mid for r in x.get("refs") or [])), None)
+            if not it:
+                return
+            rec = next(iter(self.records([mid])), None)
+            if not rec:
+                return
+            head = f"{_hm(rec['ts'])} {rec.get('name') or ''}："
+            new = head + rec["text"][:200]
+            quotes = [q for q in it.get("quotes") or [] if not (q.startswith(head) and new.startswith(q[:len(head) + 6]))]
+            it["quotes"] = (quotes + [new])[-8:]
+            self._save()
 
     def annotate_media(self, mid: str, media: str) -> None:
         """图片解密落盘后，把文件名补挂到原消息记录上。"""

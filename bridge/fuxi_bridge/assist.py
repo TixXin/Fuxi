@@ -874,7 +874,7 @@ class AssistMixin:
         if prof is not None and sender and prof.should_ask(sender) and not profiles.parse_env(q).get("platform"):
             prof.mark_asked(sender, payload.get("senderName") or "")
             ask = ("这位群友还没说过用的是 Windows 还是 Mac：接话时顺口问这一句就行（只问平台这一个，"
-                   "别连着问版本号或复现步骤）")
+                   "别连着问版本号或复现步骤；可以顺带说一句「设置 → 关于 → 诊断信息」里点复制贴过来最省事）")
         else:
             ask = "不要追问系统版本、浮屿版本号或复现步骤"
             if env:

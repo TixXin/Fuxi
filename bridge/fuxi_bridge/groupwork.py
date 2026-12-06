@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import threading
 import time
 
-from . import feedback, fuyu
+from . import feedback, fuyu, mediaread
 from .messages import Message
 from .sending import SendJob, _h
 
@@ -66,6 +67,8 @@ class GroupWorkMixin:
                     tst.observe(m, name, text)
                 except Exception:
                     log.exception("测试员处理出错")
+            if m.type == "file" and not m.is_self and hasattr(self, "images") and self.cfg.get("feedback_read_media"):
+                threading.Thread(target=self._read_feedback_file, args=(m,), name="fb-file", daemon=True).start()
             if m.type in ("image", "video") and m.media and not m.is_self and hasattr(self, "images"):
                 threading.Thread(target=self._capture_feedback_media, args=(m,), name="fb-media", daemon=True).start()
 
@@ -79,6 +82,8 @@ class GroupWorkMixin:
                     src = self.images.video_file(m.media)
                     if src:
                         fname = fb.save_media_file(m.media, src)
+                        if wait:   # 刚收到的（不是启动补扫）
+                            self._describe_video_later(fname, m.msg_id, m.text)
                     else:
                         fname = fb.save_media(m.media, self.images.video_cover(m.media), suffix=feedback.COVER_SUFFIX)
                         fb.pend_media(fname, m.msg_id, m.chat, m.media, "video")
@@ -97,6 +102,72 @@ class GroupWorkMixin:
                 else:
                     log.debug("反馈%s %s 缓存失败：%s", "视频" if m.type == "video" else "图片", str(m.media)[:8], e)
         return ""
+
+    # ---------- 读懂反馈文件和录屏 ----------
+    def _read_feedback_file(self, m: Message, waits: tuple[float, ...] = (5, 30, 120)) -> str:
+        """群友发的日志 / 文本 / zip：等微信下好，读出报错行交模型总结，补写到收件箱那条消息上。返回总结。"""
+        title = mediaread.file_title(m.text)
+        if not title:
+            return ""
+        account = os.path.dirname(os.path.dirname(self.images.attach))
+        path = None
+        for w in waits:
+            time.sleep(w)
+            path = mediaread.find_file(account, title, float(m.create_time))
+            if path:
+                break
+        if not path:
+            log.info("反馈文件 %s 没下载到（可能太大），不读", title)
+            return ""
+        ex = mediaread.excerpt(mediaread.read_text(path))
+        if not ex:
+            log.info("反馈文件 %s 不是能读的文本，跳过", title)
+            return ""
+        try:
+            summary = self.kernel.complete(mediaread.FILE_PROMPT.format(name=title), ex, 500)
+        except Exception as e:
+            log.warning("反馈文件 %s 总结失败：%s", title, e)
+            return ""
+        summary = mediaread.clip_text(summary)
+        if summary:
+            self.feedback.annotate(m.msg_id, f"{m.text}（文件内容：{summary}）")
+            log.info("反馈文件 %s 读完：%d 字摘录 → %d 字总结", title, len(ex), len(summary))
+        return summary
+
+    def _describe_video_later(self, fname: str, mid: str = "", text: str = "") -> None:
+        cfg = getattr(self, "cfg", None)
+        if cfg is None or not cfg.get("feedback_read_media") or not hasattr(self, "kernel"):
+            return
+        threading.Thread(target=self._describe_feedback_video, args=(fname, mid, text),
+                         name="fb-video", daemon=True).start()
+
+    def _describe_feedback_video(self, fname: str, mid: str = "", text: str = "") -> str:
+        """录屏抽 4 帧拼图交看图模型，结果补写到收件箱那条消息上。mid 没给就按附件名反查。返回描述。"""
+        fb = self.feedback
+        path = fb.media_path(fname)
+        if not path or feedback.media_kind(fname) != "video":
+            return ""
+        if not mid:
+            rec = next((r for r in fb._inbox(time.time() - 7 * 86400) if r.get("media") == fname), None)
+            if not rec:
+                return ""
+            mid, text = rec["mid"], rec.get("text") or ""
+        elif not text:
+            rec = next(iter(fb.records([mid])), None)
+            text = (rec or {}).get("text") or ""
+        if "（视频内容：" in text:
+            return ""
+        try:
+            jpg = mediaread.montage(path)
+            desc = self.kernel.vision(base64.b64encode(jpg).decode(), prompt=mediaread.VIDEO_PROMPT)
+        except Exception as e:
+            log.warning("反馈录屏 %s 看不了：%s", fname, e)
+            return ""
+        desc = mediaread.clip_text(desc)
+        if desc:
+            fb.annotate(mid, f"{text or '[视频]'}（视频内容：{desc}）")
+            log.info("反馈录屏 %s 看完：%d 字", fname, len(desc))
+        return desc
 
     def fetch_feedback_video(self, chat: str, name: str, manual: bool = False):
         """排一个界面任务：在微信里点开这个视频（让微信下载 mp4），下好就把封面换成视频。
@@ -124,8 +195,10 @@ class GroupWorkMixin:
                                              debug_dir=os.path.join(fb.root, "gui-debug"))
             src = self.images.video_file(name) if res == "ok" else None
             if src:
-                fb.media_upgraded(cover, fb.save_media_file(name, src))
+                mp4 = fb.save_media_file(name, src)
+                fb.media_upgraded(cover, mp4)
                 log.info("反馈视频 %s 已点开下载并存好", name[:8])
+                self._describe_video_later(mp4)
             else:
                 log.info("反馈视频 %s 点开下载没成：%s", name[:8], res)
             return res
@@ -179,6 +252,8 @@ class GroupWorkMixin:
             if new:
                 fb.media_upgraded(fname, new)
                 log.info("反馈附件 %s 已换成%s", fname, "视频文件" if p["kind"] == "video" else "原图")
+                if p["kind"] == "video":
+                    self._describe_video_later(new, p.get("mid") or "")
             else:
                 fb.media_retry(fname, now)
 

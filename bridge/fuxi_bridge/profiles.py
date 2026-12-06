@@ -72,6 +72,32 @@ def parse_env(text: str) -> dict:
     return out
 
 
+_DIAG_VER = re.compile(r"(?:应用版本|App version)\s*[:：]\s*Fuyu\s+v?([\w.-]+)", re.I)
+_DIAG_OS = re.compile(r"(?:操作系统|Operating system)\s*[:：]\s*(Windows build (\d+)[\d.]*|macOS (\d+)[\d.]*)", re.I)
+_DIAG_CH = re.compile(r"(?:更新通道|Update channel)\s*[:：]\s*(\S+)", re.I)
+
+
+def parse_diag(text: str) -> dict:
+    """浮屿 设置 → 关于 →「诊断信息」复制出来的那段（中英文都认）；不是诊断信息返回空 dict。
+    至少要有应用版本和操作系统两行，免得把聊天里随口说的「应用版本」当成诊断信息。"""
+    s = text or ""
+    ver, osm = _DIAG_VER.search(s), _DIAG_OS.search(s)
+    if not ver or not osm:
+        return {}
+    out: dict = {"version": ver.group(1).lower()}
+    if osm.group(2):
+        build = int(osm.group(2))
+        out.update(platform="Windows", os="Windows 11" if build >= 22000 else "Windows 10", build=build)
+    else:
+        out.update(platform="macOS", os=f"macOS {osm.group(3)}")
+    ch = _DIAG_CH.search(s)
+    if ch:
+        out["channel"] = "beta" if re.search(r"测试|beta", ch.group(1), re.I) else "stable"
+    elif "-beta" in out["version"]:
+        out["channel"] = "beta"
+    return out
+
+
 def env_text(p: dict | None) -> str:
     """「Windows 11 · 浮屿 0.3.15 · 测试版 · 多显示器」；什么都不知道返回空串。"""
     if not p:
@@ -145,7 +171,10 @@ class Profiles:
         return changed
 
     def learn(self, wxid: str, name: str, text: str, ts: float | None = None) -> list[str]:
-        """群友自己说的话（只看本人打的字）里认出的环境写进档案。"""
+        """群友自己说的话（只看本人打的字）里认出的环境写进档案；贴的是浮屿诊断信息就按诊断码记（更可信）。"""
+        diag = parse_diag(text)
+        if diag:
+            return self.update(wxid, name, diag, "diag", ts)
         return self.update(wxid, name, parse_env(text), "chat", ts)
 
     def platform(self, wxid: str) -> str:

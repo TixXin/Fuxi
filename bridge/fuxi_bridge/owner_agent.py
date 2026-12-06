@@ -133,6 +133,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 - announce_status: {"query":""} — 查浮屿发版公告（发版时自动发到群里的分享图和更新说明）的记录：发没发出去、失败原因、是否在排队；query 写版本号（如 0.3.15-beta.4）或留空看最近几条
 - announce_resend: {"query":""} — 重发发送失败或过期的发版公告；query 写版本号或 key，留空 = 最近一条没发出去的
 - autopilot_status: {} — 查反馈自动驾驶的进度（在修什么、出了哪些 PR、今天合并 / 发版情况）和 Mac/Win 远程 agent 会话状态
+- autopilot_why: {"ref":"FB-51 或 GH-1474 或编号","query":""} — 主人问「为什么没修 / 为什么不做 / 为什么这么分诊 / 卡在哪」某条反馈或 issue 时用：列出分诊结论、闸门理由、决策代理和合并的决定、CI 情况；只提主题词时 ref 留空填 query
 - autopilot_beta: {} — 让自动驾驶立即发一班浮屿 beta（先给主人确认）
 - research: {"topic":"调研主题（一句话说清要查什么）","scope":"范围、侧重点、要的产出（如「出分析报告和方案」），可空"} — 建联网调研任务：电脑上的 Claude 全网搜资料，整理成带来源的中文报告，跑完私发主人。主人说「调研 / 查查资料 / 出个分析报告」且主题要上网查（不是查浮屿仓库源码）时用；主题含糊时结合最近消息把主题写具体
 
@@ -873,6 +874,19 @@ class OwnerAgent:
             if remote is not None:
                 parts.append("远程 agent：" + remote.brief())
             return "\n".join(parts)
+
+        if tool == "autopilot_why":
+            ap = getattr(b, "autopilot", None)
+            if ap is None:
+                return "自动驾驶模块没初始化。"
+            ref = str(args.get("ref") or "").strip()
+            if not ref:
+                q = str(args.get("query") or "").strip()
+                it = self._resolve_fb_item(chat, 0, query=q)
+                if not it:
+                    return self._not_found_fb(q)
+                ref = f"FB-{it['id']}"
+            return ap.explain(ref)
 
         if tool == "autopilot_beta":
             ap = getattr(b, "autopilot", None)

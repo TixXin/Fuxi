@@ -25,6 +25,7 @@
                            确认回 /fix 编号 y（如 /fix 1 mac fg → /fix 1 y 在 Mac 弹 Ghostty 前台修）
   /issue /开issue 编号      只开 issue 不派代理（支持 noimg 与补充说明，确认回 /issue 编号 y）
   /autopilot /自动驾驶      反馈自动驾驶状态；/autopilot 暂停|恢复|模式 off/triage/pr
+  /为什么 /why 编号        自动驾驶为什么这样处理这条（分诊、闸门、决策代理、合并、CI），如 /为什么 FB-51
   /做 编号 [补充说明]        批准自动驾驶修这条（分诊结论是「先问你」时用）；/别做 编号 不自动处理
   /别合 编号                自动驾驶的 PR 别自动合并，等你回「合并」
   /撤回beta [好版本号]      把测试版通道清单切回上一健康版本并暂停自动发版；/恢复beta 恢复自动发版
@@ -403,6 +404,9 @@ class Control:
         src = "、".join(f"{k}←{v}" for k, v in (p.get("src") or {}).items())
         return f"{p.get('name') or wxid}：{env}{asked}" + (f"\n来源：{src}" if src else "")
 
+    def autopilot_why(self, arg: str) -> str:
+        return self.b.autopilot.explain(arg.strip())
+
     def testers(self, arg: str) -> str:
         b = self.b
         cmd, _, rest = arg.strip().partition(" ")
@@ -605,7 +609,25 @@ class Control:
             return f"已取消任务 #{it['id']}「{it['title']}」。" + ("电脑下次心跳时停手。" if it["started_at"] else "")
         if parts and parts[0].lstrip("#").isdigit():
             return t.detail(parts[0])
-        return t.listing()
+        lines = [t.listing()]
+        remote = getattr(self.b, "remote", None)
+        if remote is not None:
+            try:
+                lines.append("电脑会话：" + remote.brief())
+            except Exception:
+                pass
+        ap = getattr(self.b, "autopilot", None)
+        if ap is not None:
+            try:
+                lines.append(ap.work_brief())
+            except Exception:
+                pass
+        tst = getattr(self.b, "testers", None)
+        if tst is not None:
+            sent = [k for k, c in tst.calls.items() if c.get("state") == "sent"]
+            if sent:
+                lines.append("实测点名：" + "、".join(sent) + "（/实测 编号 结果）")
+        return "\n".join(lines)
 
     def research(self, arg: str) -> str:
         r = getattr(self.b, "research", None)
@@ -677,6 +699,7 @@ COMMANDS = {
     "/修": "fix", "/fix": "fix",
     "/开issue": "open_issue", "/issue": "open_issue",
     "/自动驾驶": "autopilot", "/autopilot": "autopilot",
+    "/为什么": "autopilot_why", "/why": "autopilot_why",
     "/做": "autopilot_go", "/别做": "autopilot_no", "/别合": "autopilot_hold",
     "/撤回beta": "autopilot_yank", "/yankbeta": "autopilot_yank",
     "/恢复beta": "autopilot_resume_beta", "/resumebeta": "autopilot_resume_beta",

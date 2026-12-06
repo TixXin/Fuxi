@@ -48,6 +48,8 @@ CRASH_SIGNAL_RE = re.compile(
 )
 VERDICTS = {"go": "开工", "skip": "跳过", "hold": "要你定", "merge": "合并", "rerun": "重跑", "fix": "修",
             "give_up": "放弃"}
+STAGE_WORDS = {"triaged": "分诊完了", "approved": "批准了，等开工", "running": "在修", "pr": "出了 PR，等合并",
+               "merged": "已合并，等发版", "released": "已随 beta 发出", "closed": "PR 被关了", "stuck": "没修成", "coalesced": "并到别的条目一起修"}
 DECISIONS = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要群友补信息", "reply": "回复就行",
              "ignore": "不用处理"}
 LEVELS = {"low": "低", "medium": "中", "high": "高"}
@@ -468,7 +470,7 @@ class Autopilot:
                             and int(self.ap(it).get("ci_reruns") or 0) > 0 and not int(self.ap(it).get("ci_fixes") or 0))
         ci_code_fix = sum(1 for it in pr_items if int(self.ap(it).get("ci_fixes") or 0) > 0)
         decided = [it for it in items if float(self.ap(it).get("triaged_at") or 0) > now - 7 * 86400]
-        overrides = sum(1 for it in decided if self.ap(it).get("rejected") or self.ap(it).get("merge_hold"))
+        overrides = sum(1 for it in decided if float(self.ap(it).get("owner_override") or 0) > now - 7 * 86400)
         conf = {}
         try:
             conf = self.b.feedback.confirm_stats(days=30, now=now)
@@ -1597,6 +1599,71 @@ class Autopilot:
                     return item_code(c)
         return ""
 
+    def work_brief(self, now: float | None = None) -> str:
+        """/任务 用：自动驾驶这会儿在做和排着的（一行）。"""
+        now = now or time.time()
+        items = self._all_items()
+        by: dict[str, list[str]] = {}
+        for it in items:
+            st = self.ap(it).get("stage") or ""
+            if st in ("running", "approved", "pr"):
+                by.setdefault(st, []).append(item_code(it))
+        parts = [f"{STAGE_WORDS[k]} {'、'.join(v[:6])}" for k, v in by.items() if v]
+        return "自动驾驶：" + ("；".join(parts) if parts else "没有在跑的") + "（/为什么 编号 看来龙去脉）"
+
+    def explain(self, ref: str) -> str:
+        """「为什么没修 / 为什么这么分诊」：把条目在自动驾驶里每一步的结论和理由按顺序摆出来（只用记录，不推测）。"""
+        it, label = self._resolve_target(ref)
+        if not label:
+            return "用法：/为什么 51（或 FB-51、GH-1234）"
+        if not it:
+            return f"没有 {label}"
+        ap = self.ap(it)
+        code = item_code(it)
+        t = ap.get("triage") or {}
+        when = lambda k: time.strftime("%m-%d %H:%M", time.localtime(float(ap[k])))  # noqa: E731
+        lines = [f"{code}「{_clip(it.get('title'), 60)}」：" + STAGE_WORDS.get(ap.get("stage") or "", "还没进自动驾驶")]
+        if not ap.get("triaged_at"):
+            why = []
+            if self.mode() == "off":
+                why.append("自动驾驶关着")
+            if it.get("status") in ("fixed", "answered", "ignored"):
+                why.append(f"条目状态是 {it.get('status')}，不需要修")
+            last = float(it.get("last_seen") or it.get("updated_at") or 0)
+            if last and last < time.time() - TRIAGE_DAYS * 86400:
+                why.append(f"最近 {TRIAGE_DAYS} 天没动静，不分诊旧反馈")
+            lines.append("还没分诊" + ("：" + "；".join(why) if why else "，排在队列里等下一轮"))
+            return "\n".join(lines)
+        meta = "、".join(f"{zh}{LEVELS.get(t.get(k), SIZES.get(t.get(k), t.get(k)))}" for k, zh in
+                         (("risk", "风险"), ("effort", "工作量"), ("severity", "严重度")) if t.get(k))
+        lines.append(f"分诊（{when('triaged_at')}，{ap.get('model') or '模型'}）：{KINDS.get(t.get('kind'), t.get('kind') or '')}"
+                     + (f"，{meta}" if meta else "") + (f"，可验证性 {t['verifiable']}" if t.get("verifiable") else "")
+                     + f"；建议「{DECISIONS.get(t.get('decision'), t.get('decision') or '?')}」")
+        if t.get("root_cause") or t.get("reason"):
+            lines.append("  判断：" + _clip(t.get("root_cause") or t.get("reason"), 240))
+        gate = ap.get("gate") or ""
+        why = ap.get("gate_why") or []
+        why = "；".join(str(x) for x in why) if isinstance(why, list) else str(why)
+        lines.append(f"闸门：{DECISIONS.get(gate, gate or '?')}" + (f"（{_clip(why, 200)}）" if why else ""))
+        if ap.get("decided"):
+            lines.append(f"决策代理：{ {'go': '开工', 'skip': '不做', 'hold': '等你拍板'}.get(ap['decided'], ap['decided'])}"
+                         + (f"——{_clip(ap.get('decided_reason'), 200)}" if ap.get("decided_reason") else ""))
+        if ap.get("owner_override"):
+            kind = {"no": "/别做", "hold": "/别合", "go": "/做"}.get(ap.get("owner_override_kind"), "手动改了决定")
+            lines.append(f"你：{when('owner_override')} {kind}")
+        if ap.get("pr"):
+            ci = int(ap.get("ci_rounds") or 0)
+            lines.append(f"PR #{ap['pr']}：CI 自动处理 {ci} 轮（重跑 {int(ap.get('ci_reruns') or 0)}、改代码 {int(ap.get('ci_fixes') or 0)}）"
+                         + (f"；最近一次：{_clip(ap.get('ci_last'), 120)}" if ap.get("ci_last") else ""))
+        if ap.get("decided_merge"):
+            lines.append(f"合并决定：{ap['decided_merge']}" + (f"——{_clip(ap.get('decided_reason'), 160)}"
+                                                               if ap.get("decided_merge") != ap.get("decided") else ""))
+        if ap.get("merge_hold"):
+            lines.append("合并：拦着，等你回「合并」")
+        if ap.get("stuck") or ap.get("error"):
+            lines.append("卡住：" + _clip(ap.get("stuck") or ap.get("error"), 200))
+        return "\n".join(lines)
+
     def hold_merge(self, arg: str) -> str:
         parts = arg.strip().split()
         it, label = self._resolve_target(parts[0]) if parts else (None, "")
@@ -1608,7 +1675,8 @@ class Autopilot:
         ap = self.ap(it)
         if ap.get("stage") != "pr":
             return f"{code} 现在没有等合并的 PR。"
-        self._set(it, merge_hold=True, merge_go=False, **({"disable_auto_merge": True} if ap.get("auto_merge") else {}))
+        self._set(it, merge_hold=True, merge_go=False, owner_override=time.time(), owner_override_kind="hold",
+                  **({"disable_auto_merge": True} if ap.get("auto_merge") else {}))
         if ap.get("auto_merge"):
             return f"好，已拦下 {code} 的 PR #{ap.get('pr')}，Mac 守护进程下一轮自动关掉 GitHub 自动合并。"
         return f"好，{code} 的 PR #{ap.get('pr')} 不自动合并，等你回「合并」。"
@@ -1826,7 +1894,8 @@ class Autopilot:
         code = item_code(it)
         ap = self.ap(it)
         if not go:
-            self._set(it, go=False, rejected=True, merge_hold=True, merge_go=False)
+            self._set(it, go=False, rejected=True, merge_hold=True, merge_go=False,
+                      owner_override=time.time(), owner_override_kind="no")
             return f"{code} 不自动处理了。" + ("（正在跑的这一轮会做完）" if ap.get("stage") == "running" else "")
         if it.get("status") == "ignored":
             return f"{code} 已忽略，先 fuxi-fb unignore {it['id']}。"
@@ -1838,6 +1907,8 @@ class Autopilot:
             return f"{code} 的 PR #{ap.get('pr')} 已经合并了。"
         if self.mode() == "off":
             return "自动驾驶关着，先 /autopilot 恢复。"
+        if ap.get("decided") in ("skip", "hold") or (ap.get("gate") and ap.get("gate") != "auto_fix"):
+            self._set(it, owner_override=time.time(), owner_override_kind="go")
         raw_note = parts[1].strip() if len(parts) > 1 else ""
         keep_note = _clip(raw_note, 300) if raw_note else (ap.get("note") or "")
         self._set(

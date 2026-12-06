@@ -1028,3 +1028,34 @@ class V3AndV4FactoryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExplainTest(unittest.TestCase):
+    def test_explain_walks_triage_decision_owner_and_ci(self):
+        b = FakeBridge([item()])
+        self.assertIn("还没分诊", b.autopilot.explain("FB-51"))
+        b.autopilot.record(51, {"event": "triage", "triage": TRIAGE, "gate": "propose",
+                                "gate_why": ["动了菜单配色", "要你定"], "decided": {"verdict": "hold", "reason": "产品口味问题"}},
+                           now=NOW)
+        out = b.autopilot.explain("51")
+        self.assertIn("建议「先问你」", out)
+        self.assertIn("菜单配色要你定", out)
+        self.assertIn("闸门：先问你（动了菜单配色；要你定）", out)
+        self.assertIn("决策代理：等你拍板——产品口味问题", out)
+        b.cfg.set("autopilot_mode", "pr")
+        b.autopilot.approve("51")
+        self.assertIn("/做", b.autopilot.explain("FB-51"))
+        self.assertEqual(b.autopilot.health_metrics(NOW + 60)["owner_override_7d"], 1)
+        b.autopilot.record(51, {"event": "pr", "pr": 1454}, now=NOW + 100)
+        self.assertIn("PR #1454：CI 自动处理 0 轮", b.autopilot.explain("FB-51"))
+        self.assertIn("出了 PR", b.autopilot.work_brief(NOW + 120))
+        self.assertIn("没有 FB-999", b.autopilot.explain("FB-999"))
+
+    def test_agent_skip_is_not_an_owner_override(self):
+        b = FakeBridge([item()])
+        b.autopilot.record(51, {"event": "triage", "triage": TRIAGE, "gate": "propose",
+                                "decided": {"verdict": "skip", "reason": "不值得做"}}, now=NOW)
+        self.assertEqual(b.autopilot.health_metrics(NOW + 60)["owner_override_7d"], 0)
+        b.autopilot.approve("51", go=False)
+        self.assertEqual(b.autopilot.health_metrics(NOW + 60)["owner_override_7d"], 1)
+

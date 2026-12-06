@@ -28,7 +28,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
-from . import jobs, profiles, research
+from . import jobs, profiles, research, testers
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -131,6 +131,12 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                                           fuyu=self.fuyu)
         self.profiles = profiles.Profiles(os.path.join(state, "feedback", "profiles.json"))
         self.feedback.profiles = self.profiles
+        try:
+            seeded = self.feedback.seed_profiles()
+            if seeded:
+                log.info("反馈人档案：从历史反馈回填了 %d 人", seeded)
+        except Exception:
+            log.exception("反馈人档案回填出错")
         self.outreach = outreach.Outreach(self, os.path.join(state, "outreach"))
         self.community = community.CommunityWatcher(self, os.path.join(state, "community"))
         self.groupqr = groupqr.GroupQr(self, os.path.join(state, "groupqr"))
@@ -138,6 +144,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         # 后台任务（调研等）：self.jobs 已被异步发送占用，这里叫 tasks
         self.tasks = jobs.JobStore(os.path.join(state, "jobs"))
         self.research = research.Research(self, self.tasks)
+        self.testers = testers.Testers(self, os.path.join(state, "testers"))
         self.autopilot = autopilot.Autopilot(self, os.path.join(state, "autopilot.json"))
         self.fixflow = issues.FixFlow(self.feedback, issues.Issues(lambda: self.cfg.get("knowledge_repo") or self.fuyu.repo))
         self.handoffs: collections.deque[tuple[float, str]] = collections.deque(maxlen=50)

@@ -73,6 +73,18 @@ class ItemEnvTest(unittest.TestCase):
         self.assertEqual(f.profiles.get("wxid_c")["src"]["platform"], "item")
 
 
+class SeedTest(unittest.TestCase):
+    def test_seed_from_inbox_and_items_once(self):
+        f = fb.Feedback(tempfile.mkdtemp())
+        f.profiles = pf.Profiles(os.path.join(f.root, "profiles.json"))
+        f.add(f"{CHAT}:m9:1", time.time() - 60, CHAT, "wxid_a", "一两风", "我是 win11")
+        item(f, sender="wxid_m", platform="macOS")
+        self.assertEqual(f.seed_profiles(), 2)
+        self.assertEqual(f.profiles.platform("wxid_a"), "Windows")
+        self.assertEqual(f.profiles.platform("wxid_m"), "macOS")
+        self.assertEqual(f.seed_profiles(), 0)   # 已经有档案就不再回填
+
+
 class LoopTest(unittest.TestCase):
     def test_ok_kind(self):
         for text in ("好了", "更新后好了，谢谢", "可以了！", "确认修复", "没问题了"):

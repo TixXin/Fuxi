@@ -36,6 +36,7 @@ WELCOME_WAIT = 60
 WELCOME_MAX_AGE = 18 * 3600
 WELCOME_RETRIES = 3          # 没发出去（标题核对不过、熔断等）就过一会儿再试：10 分钟、30 分钟、90 分钟后
 SUMMARY_GAP = 3600
+TESTERS_ENOUGH = 8           # 测试员少于这么多人时，冷场发言轮换里加一种「邀请报名测试员」
 
 WELCOME = ("欢迎{who}！我是浮汐，浮屿的群助手，24 小时在线～用浮屿遇到问题、有想法或建议，直接在群里说就行，"
            "@我也可以，我都会整理给作者。")
@@ -272,6 +273,14 @@ class Outreach:
         # 没有反馈时不提数字（「没人提反馈」读起来像在抱怨），只邀请大家聊聊用得怎么样
         out["invite"] = (f"最近 7 天群里整理了 {len(week)} 条反馈，其中 {len(fixed)} 条已经修好发版。谢谢大家，欢迎继续提。"
                          if fixed else "邀请大家聊聊最近用浮屿的感受：哪里好用、哪里别扭、还想要什么功能。")
+        prof = getattr(self.b, "profiles", None)
+        try:
+            few = prof is not None and len(prof.testers()) < TESTERS_ENOUGH
+        except Exception:
+            few = False
+        if few:
+            out["testers"] = ("邀请群友报名当浮屿测试员：在群里说一句「报名测试员」就行；测试员在 设置 → 关于 → 版本 切到"
+                              "「测试版」通道，能比正式版早几天用上新功能和修复，偶尔帮忙在自己电脑上试一个具体场景。")
         return out
 
     def _tip_chunks(self) -> list:
@@ -286,7 +295,7 @@ class Outreach:
     def idle_text(self, now: float | None = None) -> str:
         now = now or time.time()
         mats = self._materials(now)
-        kinds = [k for k in ("fixes", "tip", "invite") if k in mats]
+        kinds = [k for k in ("fixes", "tip", "invite", "testers") if k in mats]
         kind = kinds[int(now // 86400) % len(kinds)]
         try:
             text = self.b.kernel.complete(IDLE_SYSTEM, f"素材：\n{mats[kind]}", 400)

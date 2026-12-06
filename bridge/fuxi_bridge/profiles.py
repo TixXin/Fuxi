@@ -167,6 +167,44 @@ class Profiles:
                 p["name"] = name
             self._save()
 
+    # ---- 测试员 ----
+    def set_tester(self, wxid: str, name: str = "", on: bool = True, by: str = "self", chat: str = "",
+                   ts: float | None = None) -> bool:
+        """报名 / 退出测试员；返回状态有没有变。chat：在哪个群报的名（点名实测发到那个群）。"""
+        if not wxid:
+            return False
+        with self._lock:
+            p = self.data.setdefault(wxid, {})
+            if name:
+                p["name"] = name
+            if chat:
+                p["chat"] = chat
+            was = bool(p.get("tester"))
+            if on:
+                p["tester"] = p.get("tester") or (ts or time.time())
+                p["tester_by"] = p.get("tester_by") or by
+            else:
+                p.pop("tester", None)
+                p.pop("tester_by", None)
+            self._save()
+            return was != on
+
+    def testers(self, platform: str = "") -> list[tuple[str, dict]]:
+        """测试员（可按平台筛）：测试版通道的排前面，其次最近没被点过名的。"""
+        with self._lock:
+            rows = [(w, dict(p)) for w, p in self.data.items() if p.get("tester")]
+        if platform:
+            rows = [(w, p) for w, p in rows if p.get("platform") == platform]
+        rows.sort(key=lambda r: (r[1].get("channel") != "beta", float(r[1].get("called_at") or 0)))
+        return rows
+
+    def mark_called(self, wxids: list[str], ts: float | None = None) -> None:
+        with self._lock:
+            for w in wxids:
+                if w in self.data:
+                    self.data[w]["called_at"] = ts or time.time()
+            self._save()
+
     def stats(self) -> dict:
         with self._lock:
             ps = list(self.data.values())
@@ -175,14 +213,15 @@ class Profiles:
                 "windows": sum(1 for p in known if p["platform"] == "Windows"),
                 "macos": sum(1 for p in known if p["platform"] == "macOS"),
                 "version": sum(1 for p in ps if p.get("version")),
-                "beta": sum(1 for p in ps if p.get("channel") == "beta")}
+                "beta": sum(1 for p in ps if p.get("channel") == "beta"),
+                "testers": sum(1 for p in ps if p.get("tester"))}
 
     def brief(self) -> str:
         s = self.stats()
         if not s["total"]:
             return "还没有反馈人档案"
         return (f"档案 {s['total']} 人：知道平台 {s['platform']}（Windows {s['windows']}、macOS {s['macos']}），"
-                f"知道版本 {s['version']}，测试版 {s['beta']}")
+                f"知道版本 {s['version']}，测试版 {s['beta']}，测试员 {s['testers']}")
 
     def find(self, query: str) -> list[tuple[str, dict]]:
         q = (query or "").strip()

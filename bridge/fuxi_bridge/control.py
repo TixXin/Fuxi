@@ -18,6 +18,8 @@
   /kb /资料                资料库状态；/kb sync 同步；/kb search 问题；/kb faq；/kb add 问题 | 回答；/kb del 编号
   /fb /反馈                最近 7 天群反馈；/fb 1（或 FB-1）看详情；/fb sync 整理；/fb digest 摘要；/fb summary 小结
   /ignore /忽略 编号        忽略该反馈（支持 1 或 FB-1）
+  /测试员 /testers          测试员名单；/测试员 招募 在反馈群发招募说明；/测试员 加|删 名字
+  /实测 /fieldtest [编号]   需要真机实测的浮屿任务；/实测 A11 预览点名，/实测 A11 y 发出；/实测 A11 结果|写回|关
   /档案 /profile [名字] [环境] 反馈人档案（平台、系统、浮屿版本、通道、显示器）；带环境是手动补，如 /档案 小明 win11 0.3.15
   /fix /修 编号 [参数]      预览开 issue 并派修；参数支持 cloud|mac|win、fg|bg、noimg 及补充说明；
                            确认回 /fix 编号 y（如 /fix 1 mac fg → /fix 1 y 在 Mac 弹 Ghostty 前台修）
@@ -401,6 +403,47 @@ class Control:
         src = "、".join(f"{k}←{v}" for k, v in (p.get("src") or {}).items())
         return f"{p.get('name') or wxid}：{env}{asked}" + (f"\n来源：{src}" if src else "")
 
+    def testers(self, arg: str) -> str:
+        b = self.b
+        cmd, _, rest = arg.strip().partition(" ")
+        if cmd in ("招募", "recruit"):
+            return b.testers.recruit()
+        if cmd in ("加", "add", "删", "del", "remove"):
+            hits = b.profiles.find(rest.strip())
+            if len(hits) != 1:
+                return (f"档案里没有「{rest.strip()}」" if not hits
+                        else "对上多个人，换个更完整的名字：" + "、".join(p.get("name") or w for w, p in hits[:8]))
+            wxid, p = hits[0]
+            on = cmd in ("加", "add")
+            b.profiles.set_tester(wxid, p.get("name") or "", on=on, by="owner")
+            return f"{p.get('name') or wxid} 已{'加入' if on else '移出'}测试员"
+        return b.testers.roster()
+
+    def fieldtest(self, arg: str) -> str:
+        b = self.b
+        parts = arg.split()
+        if not parts:
+            return b.testers.listing()
+        tid, act = parts[0].upper(), (parts[1].lower() if len(parts) > 1 else "")
+        if tid in ("同步", "SYNC"):
+            try:
+                return b.testers.sync(force=True)
+            except Exception as e:
+                return f"同步失败：{e}"
+        if act in ("y", "ok", "确认", "发"):
+            return b.testers.send(tid)
+        if act in ("结果", "results"):
+            return b.testers.results(tid)
+        if act in ("写回", "writeback"):
+            return b.testers.write_back(tid)
+        if act in ("关", "close", "结束"):
+            return b.testers.close(tid)
+        try:
+            b.testers.sync()
+        except Exception:
+            pass
+        return b.testers.preview(tid)
+
     def outreach(self, arg: str) -> str:
         b = self.b
         cmd_raw, _, rest = arg.strip().partition(" ")
@@ -629,6 +672,8 @@ COMMANDS = {
     "/反馈": "feedback", "/fb": "feedback", "/feedback": "feedback",
     "/忽略": "ignore", "/ignore": "ignore",
     "/档案": "profiles", "/profile": "profiles",
+    "/测试员": "testers", "/testers": "testers",
+    "/实测": "fieldtest", "/fieldtest": "fieldtest",
     "/修": "fix", "/fix": "fix",
     "/开issue": "open_issue", "/issue": "open_issue",
     "/自动驾驶": "autopilot", "/autopilot": "autopilot",

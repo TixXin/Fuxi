@@ -593,6 +593,21 @@ class Feedback:
         if env:
             cur["env"] = env
 
+    def seed_profiles(self) -> int:
+        """档案是空的时候（刚上线）：从近 7 天收件箱里群友自己说的话、和只有一个反馈人的条目平台回填。返回补了几人。"""
+        prof = self.profiles
+        if prof is None or prof.data:
+            return 0
+        for r in self._inbox(time.time() - 7 * 86400):
+            if not r.get("role") and r.get("sender"):
+                prof.learn(r["sender"], r.get("name") or "", _own_words(r.get("text") or ""), r.get("ts"))
+        for it in self.items:
+            reps = [r for r in it.get("reporters") or [] if r.get("wxid")]
+            if len(reps) == 1 and it.get("platform") in ("Windows", "macOS") and not prof.platform(reps[0]["wxid"]):
+                prof.update(reps[0]["wxid"], reps[0].get("name") or "", {"platform": it["platform"]}, "item",
+                            it.get("last_seen"))
+        return len(prof.data)
+
     def env_lines(self, it: dict) -> list[str]:
         """条目里各反馈人的环境（不带人名，开 issue 用）：去重后的「Windows 11 · 浮屿 0.3.15」。"""
         return list(dict.fromkeys(v for v in (it.get("env") or {}).values() if v))

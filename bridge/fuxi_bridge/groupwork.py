@@ -60,6 +60,12 @@ class GroupWorkMixin:
                         log.info("反馈人档案：%s 补上 %s", name, "、".join(got))
                 except Exception:
                     log.exception("反馈人档案更新出错")
+            tst = getattr(self, "testers", None)
+            if tst is not None and not role and not m.is_self:
+                try:
+                    tst.observe(m, name, text)
+                except Exception:
+                    log.exception("测试员处理出错")
             if m.type in ("image", "video") and m.media and not m.is_self and hasattr(self, "images"):
                 threading.Thread(target=self._capture_feedback_media, args=(m,), name="fb-media", daemon=True).start()
 

@@ -329,6 +329,12 @@ class GroupWorkMixin:
                 qr.tick(now)
             except Exception:
                 log.exception("换群码定时任务出错")
+        fg = getattr(self, "faqgrow", None)
+        if fg is not None:
+            try:
+                fg.tick(now)
+            except Exception:
+                log.exception("问答沉淀定时任务出错")
         pm = getattr(self, "prmerge", None)
         if pm is not None:
             try:

@@ -306,8 +306,8 @@ class GitHub:
         blob = self.call("GET", f"/git/blobs/{data['sha']}")
         return base64.b64decode(blob["content"])
 
-    def publish(self, files: dict[str, bytes], branch: str, title: str, body: str) -> dict:
-        """在 main 上加一个提交到新分支，开 PR 并合并。返回 {number, url, merged, error}。"""
+    def publish(self, files: dict[str, bytes], branch: str, title: str, body: str, merge: bool = True) -> dict:
+        """在 main 上加一个提交到新分支，开 PR 并合并（merge=False 只开 PR）。返回 {number, url, merged, error}。"""
         head = self.call("GET", "/git/ref/heads/main")["object"]["sha"]
         base_tree = self.call("GET", f"/git/commits/{head}")["tree"]["sha"]
         tree = []
@@ -319,6 +319,8 @@ class GitHub:
         self.call("POST", "/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit})
         pr = self.call("POST", "/pulls", {"title": title, "head": branch, "base": "main", "body": body})
         out = {"number": pr["number"], "url": pr.get("html_url", ""), "merged": False, "error": ""}
+        if not merge:
+            return out
         try:
             self.call("PUT", f"/pulls/{pr['number']}/merge", {
                 "merge_method": "squash", "sha": commit,

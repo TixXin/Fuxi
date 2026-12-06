@@ -27,7 +27,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
-from . import jobs, profiles, research, sending, testers
+from . import faqgrow, jobs, profiles, research, sending, testers
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -139,6 +139,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.outreach = outreach.Outreach(self, os.path.join(state, "outreach"))
         self.community = community.CommunityWatcher(self, os.path.join(state, "community"))
         self.groupqr = groupqr.GroupQr(self, os.path.join(state, "groupqr"))
+        self.faqgrow = faqgrow.FaqGrow(self, os.path.join(state, "faqgrow"))
         self.remote = remote_agent.RemoteAgent(self, os.path.join(state, "remote"))
         # 后台任务（调研等）：self.jobs 已被异步发送占用，这里叫 tasks
         self.tasks = jobs.JobStore(os.path.join(state, "jobs"))

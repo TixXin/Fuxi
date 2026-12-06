@@ -16,6 +16,7 @@
   /announce /待发          列出等确认和排队等微信上线的发版公告；/pub [编号] 发出，/cancel [编号] 放弃
   /resend /补发 [版本或key] 重发发送失败或过期的发版公告（如 /补发 0.3.15-beta.4）；不带参数列出没发出去的
   /kb /资料                资料库状态；/kb sync 同步；/kb search 问题；/kb faq；/kb add 问题 | 回答；/kb del 编号
+                           /kb 沉淀 把这周群问答整理成浮屿 FAQ 的 PR（预演 / 状态）
   /fb /反馈                最近 7 天群反馈；/fb 1（或 FB-1）看详情；/fb sync 整理；/fb digest 摘要；/fb summary 小结
   /ignore /忽略 编号        忽略该反馈（支持 1 或 FB-1）
   /测试员 /testers          测试员名单；/测试员 招募 在反馈群发招募说明；/测试员 加|删 名字
@@ -333,6 +334,9 @@ class Control:
             if not hits:
                 return "没找到够相关的资料（群里会按「不确定、转主人」处理）。"
             return "会附上这几段：\n" + "\n".join(f"- {h.title}：{h.text[:60]}…" for h in hits)
+        if cmd in ("沉淀", "grow"):
+            fg = getattr(b, "faqgrow", None)
+            return fg.command(rest) if fg is not None else "问答沉淀未启用。"
         if cmd in ("问答", "faq"):
             items = b.knowledge.faq_list()
             if not items:

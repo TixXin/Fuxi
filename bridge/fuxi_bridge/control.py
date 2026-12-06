@@ -36,6 +36,9 @@
   /cron /定时              等发的定时消息；/cron cancel 编号 取消
   /mod /群管               最近疑似广告、刷屏的记录（只提醒你，不踢人）
   /自检                     浮汐上周的自评：群里说话量、@ 有没有回、被纠正几次（每周一 10:00 自动发）
+  /小贴士 [发]               预演下一条「你可能不知道」小贴士；带「发」立刻发到反馈群（每周按设置的时间自动发）
+  /同类                     立刻出一份只读同类群的需求和抱怨周报（每周按设置的时间自动发）
+  /问卷 问题 | 选项…         在反馈群发小调查（先预览，/问卷 发 才发）；/问卷 看进度、结果、结束
   /qr /换码                群二维码自动换的状态；/换码 预演 截图解码发给你；/换码 立即 现在检查并换
                            /换码 人数 数群人数；/换码 下一群 群名 满 190 人自动换群；/换码 换群 群名 现在换
   /agent                   查看远程电脑节点（mac/win）与活跃会话；/agent stop 打断当前轮；/agent exit 结束并关窗
@@ -592,6 +595,18 @@ class Control:
         except AnnounceError as e:
             return str(e)
 
+    def tips(self, arg: str) -> str:
+        t = getattr(self.b, "tips", None)
+        return t.command(arg) if t is not None else "小贴士没启用。"
+
+    def watch_report(self, arg: str) -> str:
+        w = getattr(self.b, "watch", None)
+        return w.run() if w is not None else "同类周报没启用。"
+
+    def survey(self, arg: str) -> str:
+        sv = getattr(self.b, "survey", None)
+        return sv.command(arg) if sv is not None else "小调查没启用。"
+
     def selfcheck(self, arg: str) -> str:
         sc = getattr(self.b, "selfcheck", None)
         return sc.report() if sc is not None else "自检没启用。"
@@ -731,6 +746,9 @@ COMMANDS = {
     "/换码": "group_qr", "/qr": "group_qr",
     "/群管": "moderation", "/mod": "moderation",
     "/自检": "selfcheck", "/selfcheck": "selfcheck",
+    "/小贴士": "tips", "/tip": "tips",
+    "/同类": "watch_report", "/watch": "watch_report",
+    "/问卷": "survey", "/调查": "survey", "/survey": "survey",
     "/agent": "remote_agent",
     "/任务": "tasks", "/tasks": "tasks",
     "/调研": "research", "/research": "research",

@@ -27,7 +27,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
-from . import faqgrow, jobs, moderation, owneranswers, profiles, research, selfcheck, sending, testers
+from . import faqgrow, jobs, moderation, owneranswers, profiles, research, selfcheck, sending, survey, testers, tips, watch
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
@@ -147,6 +147,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.moderation = moderation.Moderation(self, os.path.join(state, "moderation.json"))
         self.owner_answers = owneranswers.OwnerAnswers(self)
         self.selfcheck = selfcheck.SelfCheck(self, os.path.join(state, "selfcheck.json"))
+        self.tips = tips.WeeklyTip(self, os.path.join(state, "tips.json"))
+        self.watch = watch.WatchReport(self, os.path.join(state, "watch.json"))
+        self.survey = survey.Survey(self, os.path.join(state, "survey.json"))
         self.remote = remote_agent.RemoteAgent(self, os.path.join(state, "remote"))
         # 后台任务（调研等）：self.jobs 已被异步发送占用，这里叫 tasks
         self.tasks = jobs.JobStore(os.path.join(state, "jobs"))
@@ -344,6 +347,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             except Exception:
                 log.exception("读取 %s 失败", chat)
                 continue
+            w = getattr(self, "watch", None)
+            if w is not None and w.is_watched(chat):
+                continue   # 只读的同类群：不回话、不收反馈、不跑命令，周报时再去库里读
             names = self.self_names(chat)
             cmds = [m for m in new if control.is_command(m, self.self_wxid, self.masters, names)]
             if new and self.is_feedback_group(chat):

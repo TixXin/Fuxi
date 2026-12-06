@@ -361,6 +361,13 @@ class GroupWorkMixin:
                 sc.tick(now)
             except Exception:
                 log.exception("每周自检出错")
+        for attr, what in (("tips", "每周小贴士"), ("watch", "同类周报"), ("survey", "小调查")):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    job.tick(now)
+                except Exception:
+                    log.exception("%s定时任务出错", what)
         pm = getattr(self, "prmerge", None)
         if pm is not None:
             try:

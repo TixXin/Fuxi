@@ -1,5 +1,6 @@
 """微信 ↔ 电脑端远程 Agent 实时多轮遥控测试：会话启动、长轮询、多轮续接、排队、打断、关窗退出、图片透传与 OwnerAgent 集成。"""
 
+import base64
 import os
 import tempfile
 import threading
@@ -218,6 +219,87 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(len(group_msgs), 1)
         self.assertIn("源码核实结论", group_msgs[0])
         self.assertNotIn("退出 agent", group_msgs[0])  # 群发不带主人控制尾注
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+LONG = "结论：卡片图走通了。\n\n## 现在的情况\n" + "\n".join(f"- 第 {i} 条" for i in range(12)) + "\n\n↩"
+
+
+def record_with_images(b, fail_image: bool = False):
+    def fake_send(job: SendJob):
+        job.ok = not (fail_image and job.image)
+        job.error = "" if job.ok else "paste failed"
+        b._sent.append((job.chat, job.text if job.text is not None else f"<image:{os.path.basename(job.image or '')}>"))
+        return job
+    b.send = fake_send
+
+
+def start_and_poll(b, **kw):
+    b.remote.heartbeat("mac", "MacBookPro")
+    b.remote.start_session("mac", "TixXin/Fuyu", "看下 PR", **kw)
+    return b.remote.poll("mac", wait=0.1)[0]["seq"]
+
+
+class RemoteCardTest(unittest.TestCase):
+    def test_summary_skips_markdown_and_marker(self):
+        self.assertEqual(ra.card_summary("## 标题\n**结论**：可以合。后面还有。\n↩"), "标题")
+        self.assertEqual(ra.card_summary("\n- `a.py` 改好了。再说别的"), "a.py 改好了。")
+        self.assertEqual(ra.card_summary("↩"), "")
+        self.assertIsNone(ra.decode_card("not base64!!"))
+        self.assertIsNone(ra.decode_card(base64.b64encode(b"GIF89a").decode()))
+        self.assertEqual(ra.decode_card(base64.b64encode(PNG).decode()), PNG)
+
+    def test_owner_gets_card_image_then_summary_with_footer(self):
+        b = make_bridge()
+        seq = start_and_poll(b)
+        record_with_images(b)
+        b._sent.clear()
+        res = b.remote.deliver_reply("R1", seq, True, LONG, duration_s=30, cost_usd=0.1,
+                                     card_png_b64=base64.b64encode(PNG).decode())
+        self.assertTrue(res.get("card"))
+        sent = wait_sent(b, 2)
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(sent[0][1].startswith("<image:R1-"))
+        self.assertIn("结论：卡片图走通了。", sent[1][1])
+        self.assertIn("MAC #R1 · 30s", sent[1][1])
+        self.assertNotIn("第 11 条", sent[1][1])
+        cards = os.listdir(os.path.join(b.remote.root, "cards"))
+        self.assertEqual(len(cards), 1)
+
+    def test_card_send_failure_falls_back_to_full_text(self):
+        b = make_bridge()
+        seq = start_and_poll(b)
+        record_with_images(b, fail_image=True)
+        b._sent.clear()
+        b.remote.deliver_reply("R1", seq, True, LONG, card_png_b64=base64.b64encode(PNG).decode())
+        sent = wait_sent(b, 3)
+        texts = [t for _, t in sent if not t.startswith("<image:")]
+        self.assertTrue(any("第 11 条" in t for t in texts))
+
+    def test_bad_card_or_error_reply_keeps_plain_text(self):
+        b = make_bridge()
+        seq = start_and_poll(b)
+        record_with_images(b)
+        b._sent.clear()
+        res = b.remote.deliver_reply("R1", seq, True, LONG, card_png_b64="@@@")
+        self.assertNotIn("card", res)
+        sent = wait_sent(b, 1)
+        self.assertFalse(any(t.startswith("<image:") for _, t in sent))
+        self.assertIn("第 11 条", sent[0][1])
+
+    def test_group_delivery_sends_card_and_summary_without_footer(self):
+        b = make_bridge()
+        seq = start_and_poll(b, reply_chat="g@chatroom")
+        record_with_images(b)
+        b._sent.clear()
+        res = b.remote.deliver_reply("R1", seq, True, LONG, card_png_b64=base64.b64encode(PNG).decode())
+        self.assertTrue(res.get("delivered_group"))
+        sent = wait_sent(b, 3)
+        group = [t for chat, t in sent if chat == "g@chatroom"]
+        self.assertTrue(group[0].startswith("<image:"))
+        self.assertEqual(group[1], "结论：卡片图走通了。")
+        owner = [t for chat, t in sent if chat == "wxid_owner"]
+        self.assertIn("（图片）", owner[0])
 
 
 if __name__ == "__main__":

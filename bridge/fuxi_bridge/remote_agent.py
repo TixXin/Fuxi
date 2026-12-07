@@ -3,6 +3,8 @@
   - 主人通过私聊或群里 @浮汐 发起任务（如「把最新的 PR 看下，把看法私发我」），结果统一私发给主人；
   - 会话活跃期间，主人在私聊里的后续回复自动透传给同一 claude session（--resume）继续执行；
   - 支持运行中排队、随时打断（停一下 / /stop）、手机发图透传、2 小时空闲自动退出、退出时精准关闭 Ghostty 窗。
+  - 长回复（≥600 字或 ≥8 个列表/标题行）由 Mac 端渲染成分享图风格的卡片（card_png_b64），这里发图 + 一句结论；
+    图发不出去或没带图时照旧分段发文字。
 """
 
 from __future__ import annotations
@@ -27,6 +29,11 @@ IDLE_TIMEOUT = 2 * 3600        # 2 小时无互动自动关闭，防忘关影响
 TURN_WARN_SEC = 15 * 60        # 单轮跑超 15 分钟提醒一次
 NODE_ONLINE_SEC = 45           # 45 秒内有长轮询/心跳视为在线
 CHUNK_LIMIT = 1200             # 微信单条舒适分段上限
+CARD_MAX_BYTES = 12 * 1024 * 1024   # Mac 端渲染的长回复卡片图上限
+CARD_KEEP = 30                 # 本地只留最近这么多张卡片图
+SUMMARY_LIMIT = 120
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MARKER_LINE_RE = re.compile(r"^\s*[↩⋯✓]\s*$")
 
 EXIT_RE = re.compile(
     r"^(?:退出\s*agent|关闭\s*agent|结束\s*agent|退出远程|关闭终端|关掉终端|结束会话|退出会话|/exit|/agent\s+(?:exit|close|quit))[。！!~～]*$",
@@ -65,6 +72,35 @@ def split_chunks(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
     if len(chunks) > 4:
         chunks = chunks[:3] + [chunks[3][:limit - 40].rstrip() + "\n…（输出过长已截断，完整内容见电脑端会话日志）"]
     return chunks
+
+
+def card_summary(text: str, limit: int = SUMMARY_LIMIT) -> str:
+    """长回复转成图片后，配一句文字：取第一句像结论的话，去掉 Markdown 记号。"""
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or MARKER_LINE_RE.match(line) or line.startswith(("```", "|")) or re.match(r"^:?-{3,}", line):
+            continue
+        line = re.sub(r"^(?:#{1,6}\s+|[-*•]\s+|\d+[.、)]\s*)", "", line)
+        line = line.replace("**", "").replace("`", "").strip()
+        if not line:
+            continue
+        m = re.search(r"[。！？!?]", line)
+        if m and m.end() < len(line):
+            line = line[:m.end()]
+        return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
+    return ""
+
+
+def decode_card(card_png_b64: str) -> bytes | None:
+    if not card_png_b64:
+        return None
+    try:
+        data = base64.b64decode(card_png_b64, validate=True)
+    except (ValueError, TypeError):
+        return None
+    if not data.startswith(PNG_MAGIC) or len(data) > CARD_MAX_BYTES:
+        return None
+    return data
 
 
 class RemoteAgent:
@@ -118,11 +154,32 @@ class RemoteAgent:
         mins = max(1, int((now - float(info["last_seen"])) // 60))
         return f"\n⚠️ {target} 当前离线/休眠（上次在线约 {mins} 分钟前），任务已暂存，醒来会自动继续，或回「退出 agent」取消。"
 
-    def _send_chat(self, to: str, texts: list[str]) -> None:
+    def _save_card(self, sid: str, seq: int, data: bytes) -> str:
+        d = os.path.join(self.root, "cards")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        path = os.path.join(d, f"{re.sub(r'[^A-Za-z0-9_-]', '_', sid)}-{int(seq)}-{int(time.time())}.png")
+        with open(path, "wb") as f:
+            f.write(data)
+        try:
+            old = sorted((os.path.join(d, n) for n in os.listdir(d) if n.endswith(".png")), key=os.path.getmtime)
+            for p in old[:-CARD_KEEP]:
+                os.remove(p)
+        except OSError:
+            pass
+        return path
+
+    def _send_chat(self, to: str, texts: list[str], image: str = "", fallback: list[str] | None = None) -> None:
+        """依次发出；带 image 时先发图，图发不出去就把 fallback（完整文字分段）补发在前面。"""
         ch = getattr(self.b, "_control_hashes", None)
 
         def go():
-            for t in texts:
+            queue_texts = list(texts)
+            if image:
+                job = self.b.send(SendJob(chat=to, image=image, source="control"))
+                if not job.ok:
+                    log.warning("远程 Agent 卡片图发送失败（%s）：%s，改发文字", to, job.error)
+                    queue_texts = [t for t in (fallback or []) if t] + queue_texts
+            for t in queue_texts:
                 if not t:
                     continue
                 if ch is not None:
@@ -132,9 +189,9 @@ class RemoteAgent:
                     log.warning("远程 Agent 回复发送失败（%s）：%s", to, job.error)
         threading.Thread(target=go, name="remote-send", daemon=True).start()
 
-    def _send_owner(self, texts: list[str]) -> None:
+    def _send_owner(self, texts: list[str], image: str = "", fallback: list[str] | None = None) -> None:
         to = self.b.owner_chat() if hasattr(self.b, "owner_chat") else "filehelper"
-        self._send_chat(to, texts)
+        self._send_chat(to, texts, image, fallback)
 
     # ---- 主人侧：启动 / 续接 / 打断 / 退出 ----
     def start_session(self, target: str, repo: str, prompt: str, readonly: bool = False,
@@ -292,7 +349,7 @@ class RemoteAgent:
 
     def deliver_reply(self, sid: str, seq: int, ok: bool, text: str, claude_session_id: str = "",
                       duration_s: float = 0.0, cost_usd: float = 0.0, error: str = "",
-                      log_path: str = "") -> dict:
+                      log_path: str = "", card_png_b64: str = "") -> dict:
         now = time.time()
         next_cmd = None
         target = "mac"
@@ -339,6 +396,17 @@ class RemoteAgent:
         if not ok and log_path:
             body += f"\n本地日志：{log_path}"
         chunks = split_chunks(body)
+        card = decode_card(card_png_b64) if ok and chunks else None
+        if card is not None:
+            image = self._save_card(sid, seq, card)
+            summary = card_summary(body)
+            if reply_chat:
+                self._send_chat(reply_chat, [summary] if summary else [], image, fallback=chunks)
+                self._send_owner([f"已把 {target.upper()} #{sid} 的核实结果（图片）发到「{self.b.name_of(reply_chat)}」。{footer.strip()}"])
+                return {"ok": True, "queued_next": bool(next_cmd), "delivered_group": True, "card": True}
+            self._send_owner([f"{summary}{footer}" if summary else footer.strip()], image,
+                             fallback=chunks[:-1] + [chunks[-1] + footer])
+            return {"ok": True, "queued_next": bool(next_cmd), "card": True}
         if reply_chat and ok and chunks:
             # 发给群的结论不带主人控制尾注
             self._send_chat(reply_chat, chunks)

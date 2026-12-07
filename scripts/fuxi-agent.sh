@@ -188,11 +188,231 @@ def api_req(method: str, path: str, body: dict | None = None, timeout: float = 3
 def post_reply(payload: dict) -> None:
     for attempt in range(4):
         try:
-            api_req("POST", "/remote/reply", payload, timeout=15.0)
+            api_req("POST", "/remote/reply", payload, timeout=60.0 if payload.get("card_png_b64") else 15.0)
             return
         except Exception as e:
             log(f"回传结果失败（第 {attempt + 1} 次）：{e}")
             time.sleep(2 * (attempt + 1))
+
+
+# ---- 长回复转成卡片图（仿浮屿版本更新分享图）：本机无头 Chrome 截图，失败就照旧发文字 ----
+CARD_MIN_CHARS = 600
+CARD_MIN_LINES = 8
+CARD_WIDTH = 1080
+CHROME_PATHS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+)
+CARD_LINE_RE = re.compile(r"^\s*(?:[-*•]\s|\d+[.、)]\s?|#{1,6}\s)")
+MARKER_TAIL_RE = re.compile(r"\n\s*[↩⋯✓]\s*$")
+
+
+def strip_marker(text: str) -> str:
+    return MARKER_TAIL_RE.sub("", (text or "").rstrip()).rstrip()
+
+
+def card_worthy(text: str) -> bool:
+    s = strip_marker(text)
+    if not s:
+        return False
+    lines = sum(1 for ln in s.splitlines() if CARD_LINE_RE.match(ln))
+    return len(s) >= CARD_MIN_CHARS or lines >= CARD_MIN_LINES
+
+
+def _esc(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _inline(s: str) -> str:
+    parts = re.split(r"(`[^`]+`)", s)
+    out = []
+    for p in parts:
+        if len(p) >= 2 and p.startswith("`") and p.endswith("`"):
+            out.append(f"<code>{_esc(p[1:-1])}</code>")
+        else:
+            t = _esc(p)
+            t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+            t = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", t)
+            out.append(t)
+    return "".join(out)
+
+
+def card_sections(text: str) -> list[dict]:
+    """把 Markdown 粗分成若干块：标题开一块，列表、段落、代码、表格行收进当前块。"""
+    sections: list[dict] = [{"title": "", "body": []}]
+    in_code = False
+    code: list[str] = []
+    for raw in strip_marker(text).splitlines():
+        line = raw.rstrip()
+        if line.strip().startswith("```"):
+            if in_code:
+                sections[-1]["body"].append(("pre", "\n".join(code)))
+                code = []
+            in_code = not in_code
+            continue
+        if in_code:
+            code.append(line)
+            continue
+        if not line.strip():
+            continue
+        m = re.match(r"^\s*#{1,6}\s+(.*)$", line)
+        if m:
+            sections.append({"title": re.sub(r"\*\*(.+?)\*\*", r"\1", m.group(1)).strip(), "body": []})
+            continue
+        if re.match(r"^\s*\|?\s*:?-{3,}", line):
+            continue
+        if line.lstrip().startswith("|"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            sections[-1]["body"].append(("row", " · ".join(c for c in cells if c)))
+            continue
+        m = re.match(r"^\s*\*\*([^*]+)\*\*[:：]?\s*$", line)
+        if m:
+            sections[-1]["body"].append(("h4", m.group(1).strip()))
+            continue
+        m = re.match(r"^(\s*)(?:[-*•]\s+|(\d+)[.、)]\s*)(.*)$", line)
+        if m:
+            depth = 1 if len(m.group(1).replace("\t", "  ")) >= 2 else 0
+            sections[-1]["body"].append(("li" + str(depth), (f"{m.group(2)}. " if m.group(2) else "") + m.group(3)))
+            continue
+        sections[-1]["body"].append(("p", line.strip()))
+    if in_code and code:
+        sections[-1]["body"].append(("pre", "\n".join(code)))
+    return [s for s in sections if s["body"] or s["title"]]
+
+
+CARD_CSS = """
+* { box-sizing: border-box; margin: 0; }
+html, body { background: #03101F; }
+body { width: 1080px; font-family: -apple-system, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif; -webkit-font-smoothing: antialiased; }
+.card { width: 1080px; position: relative; overflow: hidden; background: #03101F; color: #E8F4FF; padding: 64px 56px 56px; }
+.card::before { content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(900px 700px at 0% 100%, rgba(0,194,255,.30), transparent 70%),
+              radial-gradient(800px 700px at 100% 55%, rgba(45,91,255,.26), transparent 70%),
+              radial-gradient(700px 600px at 90% 0%, rgba(122,61,255,.34), transparent 70%),
+              radial-gradient(500px 400px at 0% 0%, rgba(0,255,200,.10), transparent 70%); }
+.card > * { position: relative; }
+.island { margin: 0 auto; width: fit-content; max-width: 100%; display: flex; align-items: center; gap: 26px; background: #000; border-radius: 999px; padding: 22px 56px 22px 40px;
+  box-shadow: 0 0 0 1px rgba(255,255,255,.14), 0 20px 60px rgba(0,120,255,.35), 0 0 120px rgba(108,196,255,.18); }
+.island .t { font-size: 24px; color: #8FB4D9; }
+.island .v { font-size: 52px; font-weight: 700; line-height: 1.1; white-space: nowrap; color: #fff; }
+.island .dot { width: 20px; height: 20px; border-radius: 50%; background: #39E08F; box-shadow: 0 0 14px #39E08F; margin-left: 18px; flex: none; }
+.sub { text-align: center; margin-top: 22px; font-size: 24px; color: #8FB4D9; }
+.tiles { margin-top: 44px; display: flex; flex-direction: column; gap: 22px; }
+.tile { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.12); border-radius: 32px; padding: 30px 32px 26px; box-shadow: inset 0 1px 0 rgba(255,255,255,.08); }
+.tile h3 { font-size: 22px; font-weight: 700; color: #6FD0FF; letter-spacing: .08em; margin-bottom: 16px; }
+.tile p, .tile li, .tile .row { font-size: 27px; line-height: 1.5; color: #E8F4FF; overflow-wrap: anywhere; }
+.tile p + p, .tile p + ul, .tile ul + p, .tile pre + p, .tile p + pre { margin-top: 12px; }
+.tile ul { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.tile li { padding-left: 26px; position: relative; }
+.tile li::before { content: ""; position: absolute; left: 0; top: 16px; width: 10px; height: 10px; border-radius: 50%; background: #6CC4FF; box-shadow: 0 0 12px #6CC4FF; }
+.tile li.d1 { margin-left: 30px; font-size: 24px; color: #BFD8EE; }
+.tile li.d1::before { width: 8px; height: 8px; top: 15px; background: #7FF0C0; box-shadow: 0 0 10px #7FF0C0; }
+.tile .row { font-size: 23px; color: #BFD8EE; padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,.08); }
+.tile h4 { font-size: 26px; font-weight: 700; color: #FFFFFF; margin: 18px 0 10px; }
+.tile h4:first-child, .tile h3 + h4 { margin-top: 0; }
+.tile b { color: #FFFFFF; font-weight: 700; }
+.tile code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: .85em; background: rgba(108,196,255,.14); color: #BFE6FF; border-radius: 8px; padding: 1px 8px; }
+.tile pre { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 21px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; background: rgba(0,0,0,.35); border-radius: 18px; padding: 18px 22px; color: #BFE6FF; }
+.foot { margin-top: 26px; padding: 26px 8px 0; border-top: 1px solid rgba(255,255,255,.12); display: flex; justify-content: space-between; gap: 24px; font-size: 22px; color: #8FB4D9; }
+.foot b { color: #E8F4FF; font-weight: 600; }
+"""
+
+
+def card_html(text: str, head: str, sub: str, foot_left: str, foot_right: str) -> str:
+    tiles = []
+    for s in card_sections(text):
+        inner: list[str] = []
+        items: list[str] = []
+        for kind, val in s["body"]:
+            if kind.startswith("li"):
+                items.append(f'<li class="d{kind[2:]}">{_inline(val)}</li>')
+                continue
+            if items:
+                inner.append("<ul>" + "".join(items) + "</ul>")
+                items = []
+            if kind == "pre":
+                inner.append(f"<pre>{_esc(val)}</pre>")
+            elif kind == "h4":
+                inner.append(f'<h4>{_inline(val)}</h4>')
+            elif kind == "row":
+                inner.append(f'<div class="row">{_inline(val)}</div>')
+            else:
+                inner.append(f"<p>{_inline(val)}</p>")
+        if items:
+            inner.append("<ul>" + "".join(items) + "</ul>")
+        title = f"<h3>{_esc(s['title'])}</h3>" if s["title"] else ""
+        tiles.append(f'<div class="tile">{title}{"".join(inner)}</div>')
+    return (
+        '<!doctype html><html><head><meta charset="utf-8"><style>' + CARD_CSS + "</style></head><body>"
+        '<div class="card" id="card">'
+        f'<div class="island"><div><div class="t">浮汐 · 远程会话</div><div class="v">{_esc(head)}</div></div><span class="dot"></span></div>'
+        f'<div class="sub">{_esc(sub)}</div>'
+        f'<div class="tiles">{"".join(tiles)}</div>'
+        f'<div class="foot"><span>{_esc(foot_left)}</span><span><b>{_esc(foot_right)}</b></span></div>'
+        "</div><script>document.body.dataset.height=String(Math.ceil("
+        'document.getElementById("card").getBoundingClientRect().height));</script></body></html>'
+    )
+
+
+def find_chrome() -> str:
+    env = os.environ.get("CHROME_PATH", "")
+    if env and os.path.exists(env):
+        return env
+    return next((p for p in CHROME_PATHS if os.path.exists(p)), "")
+
+
+def render_card(html: str) -> bytes | None:
+    """无头 Chrome 先量高度再截图；任何一步失败都返回 None（调用方退回纯文字）。"""
+    browser = find_chrome()
+    if not browser:
+        return None
+    import tempfile
+    work = tempfile.mkdtemp(prefix="fuxi-card-")
+    try:
+        page = os.path.join(work, "card.html")
+        png = os.path.join(work, "card.png")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write(html)
+        url = "file://" + urllib.parse.quote(page)
+        common = [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
+                  "--no-default-browser-check", f"--user-data-dir={os.path.join(work, 'profile')}",
+                  "--virtual-time-budget=2000"]
+        dom = subprocess.run(common + [f"--window-size={CARD_WIDTH},2000", "--dump-dom", url],
+                             capture_output=True, text=True, timeout=60).stdout
+        m = re.search(r'data-height="(\d+)"', dom or "")
+        if not m:
+            return None
+        height = int(m.group(1))
+        scale = 2 if height <= 5000 else 1
+        if height * scale > 16000:
+            return None
+        subprocess.run(common + [f"--window-size={CARD_WIDTH},{height}", f"--force-device-scale-factor={scale}",
+                                 f"--screenshot={png}", url], capture_output=True, timeout=60)
+        if not os.path.exists(png) or os.path.getsize(png) == 0:
+            return None
+        with open(png, "rb") as f:
+            return f.read()
+    except Exception as e:
+        log(f"卡片图生成失败，退回文字：{e}")
+        return None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def build_card(text: str, sid: str, repo: str, duration_s: float, cost_usd: float) -> str:
+    if not card_worthy(text):
+        return ""
+    bits = [time.strftime("%Y-%m-%d %H:%M")]
+    if duration_s > 0:
+        bits.append(f"{int(round(duration_s))}s")
+    if cost_usd > 0:
+        bits.append(f"${cost_usd:.3f}")
+    html = card_html(text, f"{TARGET.upper()} #{sid}", " · ".join(bits), repo, HOSTNAME.split(".")[0])
+    png = render_card(html)
+    return base64.b64encode(png).decode("ascii") if png else ""
 
 
 def append_session_log(sid: str, text: str) -> str:
@@ -549,6 +769,7 @@ class AgentRuntime:
             "cost_usd": round(cost_usd, 4),
             "error": err,
             "log_path": log_path,
+            "card_png_b64": build_card(final_text, sid, repo, duration_s, cost_usd) if ok else "",
         })
 
     def poll_loop(self) -> None:

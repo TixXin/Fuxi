@@ -89,7 +89,7 @@ class ApiTest(unittest.TestCase):
         ap.hold_merge.return_value = "好，已拦下"
         code, body = self.req("POST", "/autopilot/owner", {"action": "go", "ref": "72", "note": "只做平台这一步"})
         self.assertEqual((code, body["reply"]), (200, "好，FB-72 排上了"))
-        ap.approve.assert_called_with("72 只做平台这一步", go=True)
+        ap.approve.assert_called_with("72", go=True, note="只做平台这一步")
         self.req("POST", "/autopilot/owner", {"action": "no", "ref": "FB-71", "note": "忽略"})
         ap.approve.assert_called_with("FB-71", go=False)
         self.req("POST", "/autopilot/owner", {"action": "hold", "ref": "58"})

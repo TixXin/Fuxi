@@ -28,6 +28,7 @@ class FakeBridge:
         self.feedback.items = items
         self.sent = []
         self.sent_jobs = []
+        self.stashed = []
         self._feedback_groups = set(feedback_groups or ())
         if self._feedback_groups:
             self.cfg.set("feedback_groups", sorted(self._feedback_groups))
@@ -45,8 +46,9 @@ class FakeBridge:
     def is_feedback_group(self, chat):
         return chat in self._feedback_groups
 
-    def notify_owner(self, text, now=None):
+    def notify_owner(self, text, now=None, ref=None):
         self.sent.append(text)
+        self.stashed.append((text, ref))
         return True
 
     def owner_chat(self):
@@ -1201,4 +1203,282 @@ class ExplainTest(unittest.TestCase):
         self.assertEqual(b.autopilot.health_metrics(NOW + 60)["owner_override_7d"], 0)
         b.autopilot.approve("51", go=False)
         self.assertEqual(b.autopilot.health_metrics(NOW + 60)["owner_override_7d"], 1)
+
+
+class OwnerDecisionTest(unittest.TestCase):
+    """12-07「找主人拍板」这条流程上的毛病：攒卡重复问、一次批多条、批准来源丢了、批准没带路线、补发的回群通知。"""
+
+    def batch_bridge(self, ids, notify_hours=""):
+        b = FakeBridge([item(i) for i in ids])
+        b.cfg.set("autopilot_dm_mode", "batch")
+        b.cfg.set("autopilot_auto_go", 0)
+        b.cfg.set("owner_notify_hours", notify_hours)
+        return b
+
+    def triage(self, b, iid, now, **kw):
+        b.autopilot.record(iid, {"event": "triage", "triage": {**TRIAGE, **kw}, "gate": "propose"}, now=now)
+
+    def test_batch_leaves_out_items_already_decided_when_it_goes_out(self):
+        # 12-07 13:27、13:33 已经 /做 58、/做 60，13:56 的攒卡又把这两件列成待拍板
+        b = self.batch_bridge([58, 60, 61])
+        for k, iid in enumerate((58, 60, 61)):
+            self.triage(b, iid, NOW + k)
+        self.assertEqual(b.sent, [], "要拍板的先攒着")
+        b.autopilot.resend_pending(NOW + 300)
+        self.assertEqual(b.sent, [], "攒着的分诊卡不再单发一遍（12-07 FB-58 先单发、攒卡又列一遍）")
+        b.autopilot.approve("58 开工")
+        b.autopilot.approve("60", go=False)
+        self.assertIn("攒着 1 件待发", b.autopilot.status())
+        b.autopilot.resend_pending(NOW + ap_mod.BATCH_WAIT + 100)
+        self.assertEqual(len(b.sent), 1)
+        self.assertIn("攒了 1 件要你拍板", b.sent[0])
+        self.assertIn("FB-61", b.sent[0])
+        self.assertNotIn("FB-58", b.sent[0])
+        self.assertNotIn("FB-60", b.sent[0])
+
+    def test_built_batch_is_checked_again_right_before_it_is_sent(self):
+        b = self.batch_bridge([58, 61, 62])
+        for k, iid in enumerate((58, 61, 62)):
+            self.triage(b, iid, NOW + k)
+        b.send_ok = False
+        self.assertEqual(b.autopilot.flush_batch(NOW + 10, force=True), 3)
+        self.assertEqual(len(b.autopilot.meta["batch_outbox"]), 1, "没发出去，留着重试")
+        b.autopilot.approve("58")
+        b.send_ok = True
+        b.autopilot.resend_pending(NOW + 200)
+        self.assertEqual(len(b.sent), 1)
+        self.assertIn("攒了 2 件要你拍板", b.sent[0])
+        self.assertNotIn("FB-58", b.sent[0])
+        self.assertTrue(b.feedback.get(61)["autopilot"]["notified_at"])
+        # 合好的卡里全都定了：整张不发
+        b2 = self.batch_bridge([58, 61])
+        self.triage(b2, 58, NOW)
+        self.triage(b2, 61, NOW + 1)
+        b2.send_ok = False
+        b2.autopilot.flush_batch(NOW + 10, force=True)
+        b2.autopilot.approve("58 和 61")
+        b2.send_ok = True
+        b2.autopilot.resend_pending(NOW + 200)
+        self.assertEqual(b2.sent, [])
+        self.assertEqual(b2.autopilot.meta["batch_outbox"], [])
+        self.assertEqual(b2.autopilot.command("拍板"), "没有攒着要你拍板的。")
+
+    def test_pr_card_stays_until_owner_decides_and_old_queue_entries_compare_by_time(self):
+        b = self.batch_bridge([60])
+        b.autopilot.record(60, {"event": "pr", "pr": 1578, "auto_merge": False}, now=NOW)
+        q = b.autopilot.meta["decide_q"]
+        self.assertEqual((q[0]["stage"], q[0]["kind"]), ("pr", "decide"))
+        self.assertTrue(b.autopilot._still_open(q[0]), "没回「合并」前一直要问")
+        b.autopilot.hold_merge("60")
+        self.assertFalse(b.autopilot._still_open(q[0]), "回了 /别合 就不再问")
+        # 上线前攒下的（没有快照）：按时间比，之后 /做 过就不再问
+        old = {"code": "FB-61", "text": "🤖 FB-61 分诊：先问你\n…", "at": NOW}
+        b2 = self.batch_bridge([61])
+        self.triage(b2, 61, NOW)
+        self.assertTrue(b2.autopilot._still_open(old))
+        b2.autopilot.approve("61")
+        self.assertFalse(b2.autopilot._still_open(old))
+
+    def test_single_card_outbox_is_not_resent_after_a_decision(self):
+        b = FakeBridge([item()])
+        b.cfg.set("autopilot_auto_go", 0)
+        b.send_ok = False
+        self.triage(b, 51, NOW)
+        self.assertEqual(len(b.feedback.get(51)["autopilot"]["outbox"]), 1)
+        b.autopilot.approve("51", go=False)
+        b.send_ok = True
+        b.autopilot.queue(NOW + 120)
+        self.assertEqual(b.sent, [], "/别做 过的卡不再补发")
+        self.assertEqual(b.feedback.get(51)["autopilot"]["outbox"], [])
+
+    def test_night_stash_is_checked_again_when_it_goes_out_in_the_morning(self):
+        b = FakeBridge([item(51), item(52)])
+        b.cfg.set("owner_notify_hours", "09:00-10:00")
+        b.cfg.set("autopilot_auto_go", 0)
+        self.triage(b, 51, NOW)
+        text, ref = b.stashed[-1]
+        self.assertEqual(ref["code"], "FB-51")
+        self.assertEqual(b.autopilot.stashed_text(ref, text), text)
+        b.autopilot.approve("51")
+        self.assertEqual(b.autopilot.stashed_text(ref, text), "", "夜里批过了，早上不再发")
+        # 攒成一张的：只留还没定的
+        b2 = self.batch_bridge([51, 52], notify_hours="09:00-10:00")
+        self.triage(b2, 51, NOW)
+        self.triage(b2, 52, NOW + 1)
+        b2.autopilot.flush_batch(NOW + 10, force=True)
+        text, ref = b2.stashed[-1]
+        self.assertEqual(len(ref["batch"]), 2)
+        b2.autopilot.approve("51", go=False)
+        fresh = b2.autopilot.stashed_text(ref, text)
+        self.assertIn("攒了 1 件", fresh)
+        self.assertIn("FB-52", fresh)
+        self.assertNotIn("FB-51", fresh)
+
+    def test_owner_queue_flush_drops_stashed_cards_already_decided(self):
+        from unittest import mock
+
+        from fuxi_bridge.app import Bridge
+        b = object.__new__(Bridge)
+        b.cfg = settings.Settings(os.path.join(tempfile.mkdtemp(), "s.json"), {})
+        b.cfg.set("owner_notify_hours", "09:00-24:00")
+        b.autopilot = mock.Mock(stashed_text=lambda ref, text: "" if ref.get("code") == "FB-51" else text)
+        b.tell_owner = mock.Mock()
+        night = time.mktime((2026, 12, 7, 2, 0, 0, 0, 0, -1))
+        self.assertFalse(b.notify_owner("🤖 FB-51 分诊：先问你", now=night, ref={"code": "FB-51"}))
+        self.assertFalse(b.notify_owner("【浮屿群反馈】A：凌晨报错", now=night + 60))
+        self.assertEqual(b.flush_owner_notify(now=night + 7 * 3600), 1)
+        msg = b.tell_owner.call_args.args[0]
+        self.assertIn("凌晨报错", msg)
+        self.assertNotIn("FB-51", msg)
+
+    def test_card_for_item_approved_before_triage_does_not_ask_again(self):
+        # 12-07 15:00 主人先 /做 71，15:14 才分诊出来，卡片还写「回 /做 71 开工」，15:44 的攒卡又列了它
+        b = self.batch_bridge([71])
+        b.cfg.set("autopilot_dm_mode", "each")
+        b.autopilot.approve("71")
+        self.triage(b, 71, NOW, route="official-plugin")
+        ap = b.feedback.get(71)["autopilot"]
+        self.assertEqual(ap["stage"], "approved")
+        self.assertTrue(ap["go"])
+        self.assertIn("（你已经 /做 过）", b.sent[-1])
+        self.assertIn("已按你的 /做 排队开工", b.sent[-1])
+        self.assertNotIn("回 /做 71 开工", b.sent[-1])
+        self.assertIn(ap_mod.PLUGIN_NOTE, ap["note"], "批的时候还没分诊，分诊出来补上路线")
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 1)["work"]], [71])
+        b2 = self.batch_bridge([71])
+        b2.autopilot.approve("71")
+        self.triage(b2, 71, NOW)
+        self.assertEqual(b2.autopilot.meta.get("decide_q") or [], [], "批过的不进攒卡")
+
+    def test_approve_several_items_at_once(self):
+        # 12-07 15:00「/做 72 和 71」只批了 72，「和 71」成了 FB-72 的补充说明
+        b = FakeBridge([item(71), item(72)])
+        out = b.autopilot.approve("72 和 71")
+        self.assertIn("/做 2 条", out)
+        self.assertIn("FB-72 排上了", out)
+        self.assertIn("FB-71 排上了", out)
+        for iid in (71, 72):
+            ap = b.feedback.get(iid)["autopilot"]
+            self.assertTrue(ap["go"])
+            self.assertEqual(ap["note"], "")
+        for arg in ("71 72", "71、72", "FB-71 FB-72", "71 和 72。"):
+            b2 = FakeBridge([item(71), item(72)])
+            b2.autopilot.approve(arg)
+            self.assertTrue(all(b2.feedback.get(i)["autopilot"].get("go") for i in (71, 72)), arg)
+        b3 = FakeBridge([item(71), item(72)])
+        out = b3.autopilot.approve("71,72", go=False)
+        self.assertIn("FB-71 不自动处理了", out)
+        self.assertIn("FB-72 不自动处理了", out)
+        self.assertTrue(all(b3.feedback.get(i)["autopilot"]["rejected"] for i in (71, 72)))
+        # 编号之后剩下的才是补充说明，几条都用
+        b4 = FakeBridge([item(71), item(72)])
+        b4.autopilot.approve("72 和 71 只做平台这一步")
+        self.assertEqual({b4.feedback.get(i)["autopilot"]["note"] for i in (71, 72)}, {"只做平台这一步"})
+        # 说明里的数字不当编号；没有的编号逐条报
+        b5 = FakeBridge([item(51), item(3)])
+        b5.autopilot.approve("51 3 个按钮都改")
+        self.assertEqual(b5.feedback.get(51)["autopilot"]["note"], "3 个按钮都改")
+        self.assertFalse(b5.feedback.get(3).get("autopilot"))
+        out = b5.autopilot.approve("51 和 999")
+        self.assertIn("没有 FB-999", out)
+        self.assertIn("FB-51 排上了", out)
+        self.assertIn("用法", b5.autopilot.approve("开工"))
+
+    def test_approval_source_is_kept_after_start_and_rejection_still_counts(self):
+        b = FakeBridge([item(60), item(61), item(62), item(63)])
+        b.cfg.set("autopilot_mode", "pr")
+        self.triage(b, 60, NOW)
+        b.autopilot.approve("60")
+        b.autopilot.record(60, {"event": "start", "branch": "autopilot/fb-60"}, now=NOW + 10)
+        ap = b.feedback.get(60)["autopilot"]
+        self.assertFalse(ap["go"], "go 开工就清")
+        self.assertEqual(ap["approved_by"], "owner_command")
+        self.assertEqual(ap_mod.approval_source(ap), "owner_command")
+        b.autopilot.approve("60", go=False)
+        self.assertEqual(ap_mod.approval_source(b.feedback.get(60)["autopilot"]), "", "后来 /别做 的算没批")
+        # 决策 agent、静默自动开工、规则直接修
+        b.autopilot.record(61, {"event": "triage", "triage": TRIAGE, "gate": "propose",
+                                "decided": {"verdict": "go", "reason": "小改动"}}, now=NOW)
+        b.autopilot.record(61, {"event": "start"}, now=NOW + 10)
+        self.assertEqual(b.feedback.get(61)["autopilot"]["approved_by"], "decision_agent")
+        self.triage(b, 62, NOW)
+        b.autopilot.auto_go(NOW + 120)
+        b.autopilot.record(62, {"event": "start"}, now=NOW + 130)
+        self.assertEqual(b.feedback.get(62)["autopilot"]["approved_by"], "silence_auto_go")
+        b.autopilot.record(63, {"event": "triage", "triage": {**TRIAGE, "decision": "auto_fix"}, "gate": "auto_fix"}, now=NOW)
+        b.autopilot.record(63, {"event": "start"}, now=NOW + 10)
+        self.assertEqual(b.feedback.get(63)["autopilot"]["approved_by"], "auto_fix_rule")
+        # 老条目（12-07 FB-60 那样，批的时候还没记来源）：按 /做 留下的痕迹认
+        self.assertEqual(ap_mod.approval_source({"gate": "propose", "go": False, "owner_override_kind": "go"}),
+                         "owner_command")
+        self.assertEqual(ap_mod.approval_source({"gate": "propose", "go": False}), "")
+
+    def test_owner_go_without_note_carries_the_triage_route(self):
+        # 12-07 FB-60：分诊建议做成官方插件，「/做 60」没带说明（存下的是「开工」），实现却改了主程序
+        b = FakeBridge([item(60), item(61), item(62)])
+        self.triage(b, 60, NOW, route="official-plugin")
+        b.autopilot.approve("60 开工")
+        note = b.feedback.get(60)["autopilot"]["note"]
+        self.assertIn(ap_mod.GO_NOTE, note)
+        self.assertIn("做成浮屿 v3 官方插件，不改主程序", note)
+        self.triage(b, 61, NOW, route="core")
+        b.autopilot.approve("61")
+        self.assertIn(ap_mod.GO_NOTE, b.feedback.get(61)["autopilot"]["note"])
+        self.assertNotIn("官方插件", b.feedback.get(61)["autopilot"]["note"])
+        b.autopilot.approve("61 只改设置页文案")
+        self.assertEqual(b.feedback.get(61)["autopilot"]["note"], "只改设置页文案", "主人写了就用主人的")
+        # 规则直接修、没有取舍的：照旧不加说明
+        b.autopilot.record(62, {"event": "triage", "triage": {**TRIAGE, "decision": "auto_fix", "product_call": False},
+                                "gate": "auto_fix"}, now=NOW)
+        b.autopilot.approve("62")
+        self.assertEqual(b.feedback.get(62)["autopilot"]["note"], "")
+
+    def test_go_on_pr_whose_rebase_gave_up_retries_once(self):
+        # 12-07 FB-60 #1578 解完冲突复审判「越权」退回，卡在「需要人工处理」：/做 60 再解一次
+        b = FakeBridge([item(60)])
+        b.cfg.set("autopilot_mode", "beta")
+        self.triage(b, 60, NOW, route="official-plugin")
+        b.autopilot.record(60, {"event": "pr", "pr": 1578}, now=NOW + 10)
+        b.autopilot.record(60, {"event": "conflict_detected"}, now=NOW + 20)
+        b.autopilot.record(60, {"event": "rebase_start"}, now=NOW + 30)
+        b.autopilot.record(60, {"event": "rebase_gave_up", "reason": "复审判越权"}, now=NOW + 40)
+        self.assertEqual(b.autopilot.queue(NOW + 50)["work"], [])
+        out = b.autopilot.approve("60")
+        self.assertIn("再自动解一次冲突", out)
+        self.assertIn("/做 60 就按这个 PR 改主程序", out)
+        ap = b.feedback.get(60)["autopilot"]
+        self.assertTrue(ap["rebase_due"])
+        self.assertEqual(ap["approved_by"], "owner_command")
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 60)["work"]], [60])
+        self.assertIn("已经出了 draft PR", b.autopilot.approve("60"), "排着解冲突时不重复排")
+        b.autopilot.record(60, {"event": "rebase_start"}, now=NOW + 70)
+        b.autopilot.record(60, {"event": "rebase_gave_up", "reason": "又冲突了"}, now=NOW + 80)
+        b.autopilot.approve("60 就按这个 PR 改主程序")
+        self.assertEqual(b.feedback.get(60)["autopilot"]["note"], "就按这个 PR 改主程序")
+        # 想改成插件：先关 PR 再 /做 60，从 main 重写，不接着用工作区里那份改主程序的提交
+        b.autopilot.record(60, {"event": "closed"}, now=NOW + 90)
+        b.autopilot.approve("60")
+        ap = b.feedback.get(60)["autopilot"]
+        self.assertTrue(ap["fresh_start"])
+        self.assertIn(ap_mod.PLUGIN_NOTE, ap["note"], "之前那句说明是给旧 PR 的，没带新说明就按分诊路线")
+        b.autopilot.record(60, {"event": "start"}, now=NOW + 100)
+        self.assertIsNone(b.feedback.get(60)["autopilot"]["fresh_start"], "这一轮超时重试时可以接着用")
+
+    def test_late_beta_notice_says_it_was_the_earlier_release(self):
+        # 12-07 15:51 才补通知 01:00 发的 beta.7，群友以为又发了一版，已经是 beta.7 的找不到可升级的版本
+        import calendar
+        import datetime as dt
+        released = calendar.timegm((2026, 12, 6, 17, 0, 0))          # 北京时间 12-07 01:00
+        at = dt.datetime.fromtimestamp(released, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        b = FakeBridge([item(51)], feedback_groups={"g@chatroom"})
+        b.autopilot.record(51, {"event": "merged", "sha": "s1"}, now=released - 3600)
+        self.assertEqual(b.autopilot.on_prerelease("v0.3.16-beta.7", at, now=released + 14 * 3600 + 51 * 60), [51])
+        text = [j for j in b.sent_jobs if j.chat == "g@chatroom"][0].text
+        self.assertIn("之前发的测试版 v0.3.16-beta.7（12-07 01:00 发布）里已经修好了", text)
+        self.assertIn("已经是 v0.3.16-beta.7 的不用再更新", text)
+        self.assertNotIn("已发布", text)
+        b2 = FakeBridge([item(51)], feedback_groups={"g@chatroom"})
+        b2.autopilot.record(51, {"event": "merged", "sha": "s1"}, now=released - 3600)
+        b2.autopilot.on_prerelease("v0.3.16-beta.7", at, now=released + 600)
+        self.assertIn("浮屿测试版 v0.3.16-beta.7 已发布", [j for j in b2.sent_jobs if j.chat == "g@chatroom"][0].text)
 

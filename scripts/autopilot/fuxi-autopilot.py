@@ -1816,25 +1816,39 @@ def claude_json(prompt: str, body: str, schema_file: str, logf: str, timeout: in
     return v if isinstance(v, dict) else None
 
 
+APPROVAL_SOURCES = ("owner_command", "decision_agent", "silence_auto_go", "auto_fix_rule")
+
+
+def approval_of(ap: dict) -> tuple[bool, str]:
+    """主人 /做、静默自动开工、决策 agent 判 go、规则自动修，四种都算正式批准。认 bridge 批准时记下的 approved_by：
+    go 一开工就清了，解冲突、修 CI 时拿 go 判断就成了没批（12-07 FB-60 #1578 解完冲突复审拿到 go=false、
+    approval_source=pending，判成「越权开工」退回，其实主人 13:33、13:57 都 /做 60 了）。
+    老条目没记来源的按留下的痕迹推；主人后来 /别做 的算没批。和 bridge autopilot.approval_source 同一套规则。"""
+    if ap.get("rejected"):
+        return False, "rejected"
+    src = ap.get("approved_by") or ""
+    if src not in APPROVAL_SOURCES:
+        if ap.get("decided_go"):
+            src = "decision_agent"
+        elif ap.get("auto_go"):
+            src = "silence_auto_go"
+        elif ap.get("go") or ap.get("owner_override_kind") == "go":
+            src = "owner_command"
+        elif ap.get("gate") == "auto_fix":
+            src = "auto_fix_rule"
+        else:
+            src = "pending"
+    return src != "pending", src
+
+
 def review(it: dict, t: dict, tests: str, diff: str, logf: str, enrichment: str = "") -> dict:
     ap = it.get("autopilot") or {}
-    # 主人 /做、静默自动开工、决策 agent 判 go、规则自动修，四种都算正式批准
-    is_approved = bool(ap.get("go") or ap.get("auto_go") or ap.get("decided_go") or ap.get("gate") == "auto_fix")
-    if ap.get("decided_go"):
-        ap_src = "decision_agent"
-    elif ap.get("go"):
-        ap_src = "owner_command"
-    elif ap.get("auto_go"):
-        ap_src = "silence_auto_go"
-    elif ap.get("gate") == "auto_fix":
-        ap_src = "auto_fix_rule"
-    else:
-        ap_src = "pending"
+    is_approved, ap_src = approval_of(ap)
     approval = {
         "gate": ap.get("gate") or "",
         "go": is_approved,
         "approval_source": ap_src,
-        "decided_by_agent": bool(ap.get("decided_go")),
+        "decided_by_agent": ap_src == "decision_agent",
         "approved_scope_or_note": ap.get("note") or ("按分诊推荐方案执行" if is_approved else ""),
         "decided_reason": (ap.get("decided_reason") or "") if ap.get("stage") != "pr" else "",
     }
@@ -2292,6 +2306,22 @@ def pr_body(it: dict, t: dict, issue: int, tests_ok: bool, rv: dict, files: list
             f"审查意见：\n{probs}\n")
 
 
+def with_live_note(it: dict) -> dict:
+    """先批后分诊的（12-07 FB-71、FB-72 主人在分诊出来前就 /做 了）：bridge 收到分诊才按路线补上开工说明，
+    领活时拿到的是旧的，开工前按 bridge 现在的说明和批准来源更新一下；读不到就照旧。"""
+    n = it["id"]
+    path = f"/autopilot/github/{n}" if item_source(it) == "github" else f"/feedback/{n}"
+    try:
+        live = (api("GET", path).get("item") or {}).get("autopilot") or {}
+    except Exception:
+        return it
+    ap = dict(it.get("autopilot") or {})
+    for k in ("note", "approved_by", "approved_at"):
+        if live.get(k):
+            ap[k] = live[k]
+    return {**it, "autopilot": ap}
+
+
 def work(it: dict, q: dict, st: dict) -> None:
     code = item_code(it)
     slug = item_slug(it)
@@ -2310,6 +2340,7 @@ def _work(it: dict, q: dict, st: dict) -> None:
         t = triage(it, q, st) or {}
         if not t:
             return
+        it = with_live_note(it)
     log(f"{code} 开工 → {branch}")
     post_event(n, "start", source=src, branch=branch)
     try:
@@ -2326,7 +2357,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
         os.chmod(os.path.join(inbox, "triage.json"), 0o644)
         ensure_keychain(logf)
         log(f"issue #{issue}，准备工作区 {branch}")
-        wt = auto_checkout(slug, branch, logf, allow_resume=True)
+        # PR 被关了再 /做 是要重做：不复用工作区里上一版的提交（解冲突后留在那里的就是被关掉的那份实现）
+        wt = auto_checkout(slug, branch, logf, allow_resume=not (it.get("autopilot") or {}).get("fresh_start"))
         log("装依赖（pnpm install）")
         rc, out = as_auto(["pnpm", "install", "--frozen-lockfile", "--prefer-offline"], cwd=wt, timeout=1800, logf=logf,
                           on_line=live_line)

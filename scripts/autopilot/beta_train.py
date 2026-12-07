@@ -107,7 +107,9 @@ def plan(m, q: dict, force: bool = False) -> dict:
         raise Skip("没有新的自动驾驶修复", tell=False)
     if others and not force:
         listed = "\n".join(f"- {s}" for s in others[:5]) + (f"\n- …共 {len(others)} 个" if len(others) > 5 else "")
-        raise Skip(f"{tag} 以来 main 上有 {len(others)} 个不是自动驾驶的提交，要你自己发版时一起看：\n{listed}")
+        # 末尾给出现成的命令：/发beta 强制发车，连这些提交一起发（12-07 12:30 这条只说了不发，没说怎么发）
+        raise Skip(f"{tag} 以来 main 上有 {len(others)} 个不是自动驾驶的提交，要你自己发版时一起看：\n{listed}"
+                   "\n要现在发就回 /发beta")
     notes = []
     commit_note: dict[str, str] = {}
     for sha, subject in mine:

@@ -867,3 +867,71 @@ class ClippyPowerTest(unittest.TestCase):
         with mock.patch.object(DAEMON, "run", return_value=(0, out_b.format(12))):
             self.assertFalse(DAEMON.clippy_power_ok())
 
+
+class ApprovalTest(unittest.TestCase):
+    """12-07 FB-60 #1578：开工后 go 清掉了，解完冲突的复审拿到 go=false、approval_source=pending，判成越权退回。"""
+
+    def review_body(self, ap: dict) -> dict:
+        from unittest import mock
+        seen = []
+        ok = {"verdict": "approve", "summary": "ok", "problems": [], "suspicious": False}
+        with mock.patch.object(DAEMON, "claude_json", lambda _p, body, *_a, **_k: seen.append(body) or ok):
+            DAEMON.review({"title": "待办提醒", "detail": "", "autopilot": ap}, {"decision": "propose"},
+                          "check ok", "diff --git a/x b/x", os.devnull)
+        return json.loads(seen[0].split("\n", 1)[1].split("\n\n# 自测", 1)[0])["approval"]
+
+    def test_approval_survives_start_and_rejection_still_counts(self):
+        after_start = {"gate": "propose", "go": False, "stage": "pr", "approved_by": "owner_command", "note": "开工"}
+        a = self.review_body(after_start)
+        self.assertEqual((a["go"], a["approval_source"], a["decided_by_agent"]), (True, "owner_command", False))
+        # 12-07 当时的 FB-60：批的时候还没记来源，按 /做 留下的痕迹认
+        legacy = {"gate": "propose", "go": False, "stage": "pr", "owner_override_kind": "go"}
+        self.assertEqual(DAEMON.approval_of(legacy), (True, "owner_command"))
+        self.assertEqual(DAEMON.approval_of({"gate": "propose", "go": True, "auto_go": True}), (True, "silence_auto_go"))
+        self.assertEqual(DAEMON.approval_of({"gate": "propose", "decided_go": True}), (True, "decision_agent"))
+        self.assertEqual(DAEMON.approval_of({"gate": "auto_fix"}), (True, "auto_fix_rule"))
+        self.assertEqual(DAEMON.approval_of({"gate": "propose", "go": False}), (False, "pending"))
+        rejected = {**after_start, "rejected": True}
+        a = self.review_body(rejected)
+        self.assertEqual((a["go"], a["approval_source"]), (False, "rejected"), "主人后来 /别做 的算没批")
+        self.assertEqual(self.review_body({"gate": "propose", "approved_by": "decision_agent"})["decided_by_agent"], True)
+
+    def test_note_is_refreshed_after_triage_for_items_approved_first(self):
+        from unittest import mock
+        live = {"note": "主人回了 /做，没带说明：…；分诊路线是官方插件：做成浮屿 v3 官方插件，不改主程序",
+                "approved_by": "owner_command"}
+        it = {"id": 71, "source": "feedback", "autopilot": {"go": True, "note": ""}}
+        with mock.patch.object(DAEMON, "api", lambda m, p, *a, **k: {"item": {"autopilot": live}}):
+            got = DAEMON.with_live_note(it)
+        self.assertIn("不改主程序", got["autopilot"]["note"])
+        self.assertEqual(got["autopilot"]["approved_by"], "owner_command")
+        self.assertTrue(got["autopilot"]["go"])
+
+        def down(*_a, **_k):
+            raise OSError("tunnel down")
+        with mock.patch.object(DAEMON, "api", down):
+            self.assertIs(DAEMON.with_live_note(it), it)
+
+
+class BetaSkipTest(unittest.TestCase):
+    def test_skip_for_other_commits_tells_how_to_ship_now(self):
+        # 12-07 12:30「main 上有 5 个不是自动驾驶的提交，要你自己发版时一起看」，没说怎么现在就发
+        class FakeM:
+            REPO = "TixXin/Fuyu"
+
+            @staticmethod
+            def git(*args, **_k):
+                if args[0] == "for-each-ref":
+                    return 0, "v0.3.16-beta.7\n"
+                if args[0] == "log" and "--no-merges" in args:
+                    return 0, "aaa\x1ffix(todos): track notes conflicts\nbbb\x1ffix(ui): auto fix (#1600)\n"
+                if args[0] == "show":
+                    return 0, "src/todos.ts\n"
+                return 0, ""
+
+        with self.assertRaises(beta_train.Skip) as cm:
+            beta_train.plan(FakeM, {"merged": [{"sha": "bbb", "source": "feedback", "id": 58}]})
+        self.assertIn("1 个不是自动驾驶的提交", str(cm.exception))
+        self.assertTrue(str(cm.exception).endswith("要现在发就回 /发beta"))
+        self.assertTrue(cm.exception.tell)
+

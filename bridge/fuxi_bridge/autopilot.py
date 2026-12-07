@@ -111,6 +111,49 @@ BATCH_MAX = 6          # 攒卡：攒够这么多件就发
 BATCH_CARD_ITEMS = 10  # 一张卡最多列几件，多的下一张
 FEED_KEEP = 200        # 管理台「最近动态」留多少条
 DM_MODES = {"each": "每条都私聊", "batch": "攒成一张", "auto": "多了再攒"}
+TRIAGE_CARD_RE = re.compile(r"^🤖 (?:FB|GH)-\d+ 分诊：")
+BETA_LATE_SEC = 2 * 3600   # 回群说修好了时离发版超过这么久，就说「之前发的那版里已经修好了」
+
+# 批准开工的来源：桥接批准时记下，开工后也不清（go 一开工就清了，守护进程不能拿它判断批没批过）
+APPROVAL_SOURCES = ("owner_command", "decision_agent", "silence_auto_go", "auto_fix_rule")
+GO_NOTE = "按分诊推荐的方案做；要取舍的地方选最稳妥、改动最小的，并在提交说明里写清选了什么"
+PLUGIN_NOTE = "分诊路线是官方插件：做成浮屿 v3 官方插件，不改主程序"
+# 「/做 58 开工」里的「开工」不是补充说明，跟没写一样（12-07 FB-60 存下的说明就是「开工」）
+FILLER_NOTE_RE = re.compile(
+    r"^(?:开工|开干|开始|做|做吧|干吧|修吧|开工吧|开始吧|好|好的|可以|行|ok|"
+    r"按(?:你的?)?推荐(?:的方案|的)?(?:来|做|办)?|按你说的(?:来|做|办)|照推荐(?:的)?(?:来|做)?)[吧呗了啊。！!~～\s]*$",
+    re.I,
+)
+
+# 「/做 72 和 71」「/做 71 72」「/做 71、72」「/别做 71,72」：开头连着的编号都算
+_REF = r"(?:fb-?\d+|gh-?\d+|issue-?\d+|i\d+|#\d+|\d+)"
+_REF_END = r"(?=$|\s|[,，、/&+;；。.!！?？]|和|跟|与|及|还有|以及|and\b)"
+REF_HEAD_RE = re.compile(_REF + _REF_END, re.I)
+REF_STRONG_RE = re.compile(r"\s*(?:[、/&+]|和|跟|与|以及|及|还有|and\b)\s*(" + _REF + ")" + _REF_END, re.I)
+REF_WEAK_RE = re.compile(r"(?:\s+|\s*[,，;；]\s*)(" + _REF + ")" + _REF_END, re.I)
+REF_TAIL_RE = re.compile(r"(?:(?:\s+|\s*[,，、;；]\s*)" + _REF + r")*\s*", re.I)
+
+
+def approval_source(ap: dict) -> str:
+    """这条怎么批准开工的（APPROVAL_SOURCES 之一，没批是空串）。老条目没记 approved_by 的按留下的痕迹推；
+    /别做 了的算没批。守护进程 fuxi-autopilot.py 的 approval_of 和这里同一套规则。"""
+    if ap.get("rejected"):
+        return ""
+    src = ap.get("approved_by") or ""
+    if src in APPROVAL_SOURCES:
+        return src
+    if ap.get("decided_go"):
+        return "decision_agent"
+    if ap.get("auto_go"):
+        return "silence_auto_go"
+    if ap.get("go") or ap.get("owner_override_kind") == "go":
+        return "owner_command"
+    return "auto_fix_rule" if ap.get("gate") == "auto_fix" else ""
+
+
+def _bj(ts: float) -> str:
+    """北京时间 月-日 时:分（容器时区不一定是东八区）。"""
+    return time.strftime("%m-%d %H:%M", time.gmtime(float(ts) + 8 * 3600))
 
 
 NET_ERR = re.compile(r"unable to access|SSL_ERROR|SSL_connect|Could not resolve host|Connection (?:reset|refused|timed out)|"
@@ -1012,7 +1055,7 @@ class Autopilot:
             log.info("测试版 %s（不是自动 beta 发的）带上了 %s", tag, codes)
             self.notice(f"🤖 测试版 {tag} 不是自动驾驶发的，带上了 {codes}" + ("，已在群里通知原反馈人" if ids and notify else ""), now)
         if ids and notify:
-            self._notify_beta_groups(tag, ids, now)
+            self._notify_beta_groups(tag, ids, now, released_at=cut)
         return ids
 
     def on_stable_release(self, stable_tag: str, now: float | None = None) -> int:
@@ -1150,8 +1193,10 @@ class Autopilot:
             )
         return {"nightly_last": self.meta.get("nightly_last")}
 
-    def _notify_beta_groups(self, tag: str, fb_ids: list[int], now: float) -> None:
-        """自动 beta 发布并核对资产齐备后，按群 @ 原反馈人通知可切测试版体验。"""
+    def _notify_beta_groups(self, tag: str, fb_ids: list[int], now: float, released_at: float = 0.0) -> None:
+        """自动 beta 发布并核对资产齐备后，按群 @ 原反馈人通知可切测试版体验。
+        released_at 是这版真正发布的时间：补发的通知离发布超过 BETA_LATE_SEC，就说清是之前发的那版、已经更新的不用再更新
+        （12-07 15:51 才补通知 01:00 发的 beta.7，群友以为又发了一版，已经是 beta.7 的找不到可升级的版本、来问是不是发错了）。"""
         if not self.b.cfg.get("autopilot_beta_notify") or not self.b.cfg.get("feedback_groups"):
             return
         is_fb_group = getattr(self.b, "is_feedback_group", None)
@@ -1191,9 +1236,15 @@ class Autopilot:
             at = names[0] if names else ""
             others = " ".join("@" + n for n in names[1:8])
             lines = [f"{k}. {it['title']}" for k, it in enumerate(its, 1)]
-            text = (f"{others + ' ' if others else ''}浮屿测试版 {tag} 已发布，修好了之前反馈的：\n"
-                    + "\n".join(lines)
-                    + "\n在 设置 → 关于 → 版本 里切到「测试版」通道即可更新体验，好了还是还不行都回我一句～")
+            if released_at and now - released_at > BETA_LATE_SEC:
+                text = (f"{others + ' ' if others else ''}之前发的测试版 {tag}（{_bj(released_at)} 发布）里已经修好了之前反馈的：\n"
+                        + "\n".join(lines)
+                        + f"\n已经是 {tag} 的不用再更新；还没更新的在 设置 → 关于 → 版本 里切到「测试版」通道就行，"
+                          "好了还是还不行都回我一句～")
+            else:
+                text = (f"{others + ' ' if others else ''}浮屿测试版 {tag} 已发布，修好了之前反馈的：\n"
+                        + "\n".join(lines)
+                        + "\n在 设置 → 关于 → 版本 里切到「测试版」通道即可更新体验，好了还是还不行都回我一句～")
             job = self.b.send(SendJob(chat=chat, text=text, at=at, source="api"))
             if job.ok:
                 for it in its:
@@ -1289,8 +1340,16 @@ class Autopilot:
                     gh_triage_extra["author_capped"] = author_capped
                     if was_triaged:
                         gh_triage_extra["wakeup_count"] = int(prev_ap.get("wakeup_count") or 0) + 1
+                # 分诊出来之前主人已经 /做 了（12-07 FB-71、FB-72 都是先批后分诊）：还是批准状态，卡片不再问你；
+                # 没批过的新一轮分诊，上一轮的批准不算数
+                already_go = bool(prev_ap.get("go")) and not prev_ap.get("rejected")
                 ap = self._set(it, **base_extra, **gh_triage_extra, triage=t, gate=gate, gate_why=why,
-                               triaged_at=now, stage="triaged", model=_clip(body.get("model"), 60))
+                               triaged_at=now, stage="approved" if already_go else "triaged", model=_clip(body.get("model"), 60),
+                               **({} if already_go else {"approved_by": None, "approved_at": None}))
+                if already_go and approval_source(prev_ap) == "owner_command":   # 批的时候还没有分诊，现在补上路线
+                    note = self._go_note(ap, "", "主人回了 /做，没带说明")
+                    if note != (ap.get("note") or ""):
+                        ap = self._set(it, note=note)
                 d = body.get("decided") or {}
                 verdict = d.get("verdict") if d.get("verdict") in ("go", "skip", "hold") else ""
                 if peer_extra.get("coalesced_to"):
@@ -1304,7 +1363,9 @@ class Autopilot:
                                  "decided_choice": _clip(d.get("choice"), 300)}
                         if verdict == "go":
                             extra.update(go=True, stage="approved", decided_go=True,
-                                         note=ap.get("note") or extra["decided_choice"] or "按分诊推荐方案做")
+                                         approved_by="decision_agent", approved_at=now,
+                                         note=ap.get("note") or extra["decided_choice"]
+                                         or self._go_note(ap, "", "决策 agent 判了做", always=True))
                         elif verdict == "skip":
                             extra.update(rejected=True)
                     ap = self._set(it, **extra)
@@ -1327,13 +1388,20 @@ class Autopilot:
             elif ev == "reopened":
                 cmts = int(body.get("comments") or it.get("comments") or 0)
                 ap = self._set(it, **base_extra, stage="reopened", reopened_at=now, go=False, rejected=False,
+                               approved_by=None, approved_at=None,
                                wakeup_count=int(self.ap(it).get("wakeup_count") or 0) + 1,
                                beta_checked_comments=cmts, reopen_reason=_clip(body.get("reason"), 300))
                 self._notify(it, f"🤖 {code} 提单人反馈测试版仍未解决，已重新排入调查：{ap.get('reopen_reason') or it.get('title', '')}",
                              now, kind="info")
             elif ev == "start":
+                # go 只表示「排着等开工」，开工就清；批准来源 approved_by 留着，解冲突、修 CI 的复审靠它
+                # （12-07 FB-60 #1578 解完冲突复审拿到 go=false、approval_source=pending，判成「越权开工」退回）
+                cur = self.ap(it)
+                src = approval_source(cur)
+                keep = ({"approved_by": src, "approved_at": cur.get("approved_at") or now}
+                        if src and cur.get("approved_by") != src else {})
                 ap = self._set(it, **base_extra, stage="running", started_at=now,
-                               branch=_clip(body.get("branch"), 120), go=False)
+                               branch=_clip(body.get("branch"), 120), go=False, fresh_start=None, **keep)
                 if not is_gh:
                     self.b.feedback.claim(iid, by="autopilot", branch=ap["branch"], note="自动驾驶在修")
             elif ev == "issue":
@@ -1535,6 +1603,7 @@ class Autopilot:
         私聊多了（见 batching）时 info 不再私聊，decide 攒成一张卡（flush_batch）。"""
         now = now or time.time()
         self._feed(it, text, now, kind)
+        entry = self._entry(it, text, now, kind)
         if self.batching(now):
             if kind == "info":
                 self._set(it, notified_at=now)   # 和单条私聊送达时一样记下时间
@@ -1543,9 +1612,10 @@ class Autopilot:
                     self._save_meta()
                 return
             code = item_code(it)
+            self._set(it, batched_at=now)   # 攒着等合成一张，不是没送达：resend_pending 别再单发一遍
             with self._lock:
                 q = [x for x in self.meta.get("decide_q") or [] if not (x["code"] == code and x["text"] == text)]
-                q.append({"code": code, "text": text, "at": now})
+                q.append({"code": code, **entry})
                 self.meta["decide_q"] = q[-40:]
                 self._save_meta()
             self.flush_batch(now)
@@ -1553,23 +1623,78 @@ class Autopilot:
         self._log_dm(now)
         box = list(self.ap(it).get("outbox") or [])
         if text not in [m["text"] for m in box]:
-            box.append({"text": text, "at": now})
+            box.append(entry)
         self._set(it, outbox=box[-5:])
         self._deliver(it, now)
 
+    def _entry(self, it: dict, text: str, now: float, kind: str) -> dict:
+        """发件箱 / 攒卡里的一条私聊。要你拍板的记下当时的阶段和「决定」快照（_mark），真正发出前拿来比。"""
+        x: dict = {"text": text, "at": now}
+        if kind == "decide":
+            ap = self.ap(it)
+            x.update(kind="decide", stage=ap.get("stage") or "", mark=self._mark(ap))
+        return x
+
+    @staticmethod
+    def _mark(ap: dict) -> list:
+        """批准、主人改决定、重新分诊都会改这几个时间：快照对不上，就是这条私聊发出前已经有了新决定。"""
+        return [ap.get("approved_at"), ap.get("owner_override"), ap.get("triaged_at")]
+
+    def _still_open(self, x: dict) -> bool:
+        """一条要你拍板的私聊，在真正发出那一刻还用不用问你。条目已经有了决定就不问：批了（/做、静默自动开工、
+        决策 agent）、否了、开工了 / 出了 PR（阶段变了）、主人改过决定、又分诊出了新卡。
+        12-07 主人 13:27、13:33 已经 /做 58、/做 60，13:56 的攒卡又把这两件列成待拍板，主人只好再批一遍；
+        15:44 那张又列了 15:00 就批过的 FB-71。"""
+        it = self._resolve_target(x.get("code") or "")[0]
+        if it is None or it.get("status") == "ignored":
+            return False
+        ap = self.ap(it)
+        at = float(x.get("at") or 0)
+        mark = x.get("mark")
+        if isinstance(mark, list):
+            if mark != self._mark(ap):
+                return False
+        elif max(float(ap.get("approved_at") or 0), float(ap.get("owner_override") or 0)) >= at:
+            return False   # 上线前攒下的没有快照，按时间比
+        stage0 = x.get("stage")
+        if stage0 == "triaged" or (stage0 is None and TRIAGE_CARD_RE.match(x.get("text") or "")):
+            return (ap.get("stage") == "triaged" and not ap.get("go") and not ap.get("rejected")
+                    and not ap.get("coalesced_to") and ap.get("decided") not in ("go", "skip")
+                    and float(ap.get("triaged_at") or 0) <= at)
+        if stage0 is not None:
+            return (ap.get("stage") or "") == stage0
+        return ap.get("stage") not in ("merged", "released", "closed")
+
+    def stashed_text(self, ref: dict, text: str) -> str:
+        """时段外交给主人提醒暂存的要你拍板的私聊，到点汇总发出前（assist.flush_owner_notify）再核一遍：
+        已经有决定的不发（返回空串），攒卡只留还没定的那几件。"""
+        if isinstance(ref.get("batch"), list):
+            items = [x for x in ref["batch"] if self._still_open(x)]
+            if len(items) == len(ref["batch"]):
+                return text
+            return self._batch_text(items, int(ref.get("info") or 0)) if items else ""
+        return text if self._still_open(ref) else ""
+
     def _deliver(self, it: dict, now: float | None = None) -> None:
+        code = item_code(it)
+        box = list(self.ap(it).get("outbox") or [])
+        keep = [m for m in box if m.get("kind") != "decide" or self._still_open({**m, "code": code})]
+        if len(keep) != len(box):   # 补发前再核一遍：已经批了、否了的卡不再发
+            self._set(it, outbox=keep)
+
         def put(box: list, sent: float | None, queued: bool = False) -> None:
             if queued:   # 时段外只是进了主人提醒暂存，人还没看到：到点发出后才开始算「自动开工等待」
                 self._set(it, outbox=box, card_queued_at=sent)
             else:
                 self._set(it, outbox=box, **({"notified_at": sent} if sent else {}))
-        self._send_box(item_code(it), lambda: self.ap(it).get("outbox") or [], put, now)
+        self._send_box(code, lambda: self.ap(it).get("outbox") or [], put, now,
+                       ref_of=lambda m: {**m, "code": code} if m.get("kind") == "decide" else None)
 
     # ---- 私聊多了就攒卡 ----
     @staticmethod
     def _card_kind(ap: dict) -> str:
-        """分诊卡：要你定的（先问你、高风险）是 decide；直接修、决策代理已定、回复就行、要群友补信息是 info。"""
-        if ap.get("decided_go") or ap.get("rejected"):
+        """分诊卡：要你定的（先问你、高风险）是 decide；直接修、决策代理已定、你已经批过、回复就行、要群友补信息是 info。"""
+        if ap.get("decided_go") or ap.get("rejected") or ap.get("go"):
             return "info"
         risk = str((ap.get("triage") or {}).get("risk") or "")
         return "decide" if ap.get("gate") == "propose" or risk == "high" else "info"
@@ -1607,29 +1732,53 @@ class Autopilot:
         for i, x in enumerate(q, 1):
             body = x["text"].replace("🤖 ", "", 1).strip().splitlines()
             lines.append(f"{i}. " + "\n   ".join(body[:5])[:400])
-        lines.append("逐件回：/做 编号、/别做 编号、合并 #PR号；/为什么 编号 看细节，/autopilot 看全部。")
+        lines.append("逐件回：/做 编号、/别做 编号（几条一起：/做 58 60）、合并 #PR号；/为什么 编号 看细节，/autopilot 看全部。")
         return "\n\n".join(lines)
 
-    def flush_batch(self, now: float | None = None, force: bool = False) -> bool:
-        """攒着的 decide 够 BATCH_MAX 件、或最早那件等了 BATCH_WAIT，就合成一张卡发出（force 立刻发）。"""
+    def _batch_entry(self, items: list[dict], info: int, at: float) -> dict:
+        return {"text": self._batch_text(items, info), "at": at, "codes": sorted({x["code"] for x in items}),
+                "items": items, "info": info}
+
+    def flush_batch(self, now: float | None = None, force: bool = False) -> int:
+        """攒着的 decide 够 BATCH_MAX 件、或最早那件等了 BATCH_WAIT，就合成一张卡发出（force 立刻发）。
+        合卡前先去掉已经有决定的（_still_open）。返回这张卡列了几件，没发是 0。"""
         now = now or time.time()
         with self._lock:
-            q = list(self.meta.get("decide_q") or [])
+            raw = list(self.meta.get("decide_q") or [])
+            q = [x for x in raw if self._still_open(x)]
+            if len(q) != len(raw):
+                self.meta["decide_q"] = q
+                self._save_meta()
             if not q:
-                return False
+                return 0
             if not force and len(q) < BATCH_MAX and now - min(x["at"] for x in q) < BATCH_WAIT:
-                return False
+                return 0
             take, rest = q[:BATCH_CARD_ITEMS], q[BATCH_CARD_ITEMS:]
             info = int(self.meta.get("held_info") or 0)   # 攒卡期间没私聊的进展
             box = list(self.meta.get("batch_outbox") or [])
-            box.append({"text": self._batch_text(take, info), "at": now, "codes": sorted({x["code"] for x in take})})
+            box.append(self._batch_entry(take, info, now))
             self.meta.update(batch_outbox=box[-5:], decide_q=rest, batch_sent_at=now, held_info=0)
             self._save_meta()
         self._log_dm(now)
         self._deliver_batch(now)
-        return True
+        return len(take)
 
     def _deliver_batch(self, now: float | None = None) -> None:
+        with self._lock:   # 真正发出前再核一遍：合卡之后（发送失败等重试、时段外等到点）才批的也去掉
+            box = list(self.meta.get("batch_outbox") or [])
+            fresh = []
+            for m in box:
+                if not isinstance(m.get("items"), list):
+                    fresh.append(m)
+                    continue
+                items = [x for x in m["items"] if self._still_open(x)]
+                if items:
+                    fresh.append(m if len(items) == len(m["items"])
+                                 else self._batch_entry(items, int(m.get("info") or 0), m["at"]))
+            if fresh != box:
+                self.meta["batch_outbox"] = fresh
+                self._save_meta()
+
         def get() -> list:
             return list(self.meta.get("batch_outbox") or [])
 
@@ -1645,7 +1794,9 @@ class Autopilot:
                     it, _ = self._resolve_target(code)
                     if it is not None:
                         self._set(it, **({"card_queued_at": sent} if queued else {"notified_at": sent}))
-        self._send_box("decide-batch", get, put, now)
+        self._send_box("decide-batch", get, put, now,
+                       ref_of=lambda m: ({"batch": m["items"], "info": int(m.get("info") or 0)}
+                                         if isinstance(m.get("items"), list) else None))
 
     def notice(self, text: str, now: float | None = None) -> None:
         """不属于某条反馈的私聊（beta 车次），同样先进持久发件箱。"""
@@ -1665,7 +1816,7 @@ class Autopilot:
                 self._save_meta()
         self._send_box("beta", lambda: list(self.meta.get("outbox") or []), put, now)
 
-    def _send_box(self, key: str, get, put, now: float | None = None) -> None:
+    def _send_box(self, key: str, get, put, now: float | None = None, ref_of=None) -> None:
         from . import outreach
         from .sending import SendJob
 
@@ -1674,8 +1825,12 @@ class Autopilot:
             return
         window = (self.b.cfg.get("owner_notify_hours") or "").strip()
         if window and not outreach.in_window(window, now):
-            for m in get():
-                self.b.notify_owner(m["text"], now)   # 时段外交给主人提醒的持久暂存，到点汇总发
+            for m in get():   # 时段外交给主人提醒的持久暂存，到点汇总发
+                ref = ref_of(m) if ref_of else None
+                if ref:   # 要你拍板的带上出处，到点发出前再核一遍（stashed_text）
+                    self.b.notify_owner(m["text"], now, ref=ref)
+                else:
+                    self.b.notify_owner(m["text"], now)
             put([], now, queued=True)
             return
         self._sending.add(key)
@@ -1727,9 +1882,13 @@ class Autopilot:
         n = 0
         for it in self._all_items():
             ap = self.ap(it)
+            # 发件箱上线前分诊、没送达的补一张；攒卡里等着合成一张的、已经批了否了的不算
+            # （12-07 FB-58、FB-60 分诊完在这里先单发了一遍，13:56 的攒卡又列了一遍）
             if (ap.get("stage") == "triaged" and not ap.get("notified_at") and not ap.get("outbox")
-                    and not ap.get("card_queued_at") and (ap.get("triaged_at") or 0) > now - 86400):
-                self._set(it, outbox=[{"text": self.card(it, ap), "at": now}])   # 发件箱上线前分诊、没送达的
+                    and not ap.get("card_queued_at") and (ap.get("triaged_at") or 0) > now - 86400
+                    and float(ap.get("batched_at") or 0) < float(ap.get("triaged_at") or 0)
+                    and not ap.get("go") and not ap.get("rejected")):
+                self._set(it, outbox=[self._entry(it, self.card(it, ap), now, self._card_kind(ap))])
             box = self.ap(it).get("outbox") or []
             if box and now - min(m.get("at", 0) for m in box) > 60:
                 self._deliver(it, now)
@@ -1879,6 +2038,11 @@ class Autopilot:
         if ap.get("owner_override"):
             kind = {"no": "/别做", "hold": "/别合", "go": "/做"}.get(ap.get("owner_override_kind"), "手动改了决定")
             lines.append(f"你：{when('owner_override')} {kind}")
+        src = approval_source(ap)
+        if src and (ap.get("go") or ap.get("stage") not in ("triaged", "reopened", None)):
+            lines.append("开工批准：" + {"owner_command": "你 /做", "decision_agent": "决策 agent 判的",
+                                       "silence_auto_go": "卡片没回复按推荐方案自动开工",
+                                       "auto_fix_rule": "规则放行直接修"}[src])
         if ap.get("pr"):
             ci = int(ap.get("ci_rounds") or 0)
             lines.append(f"PR #{ap['pr']}：CI 自动处理 {ci} 轮（重跑 {int(ap.get('ci_reruns') or 0)}、改代码 {int(ap.get('ci_fixes') or 0)}）"
@@ -1951,8 +2115,8 @@ class Autopilot:
             if not seen or now - seen < wait:
                 continue
             ref = item_cmd_ref(it)
-            self._set(it, go=True, auto_go=True, stage="approved",
-                      note=ap.get("note") or "主人没回复，按分诊推荐的方案做；要取舍的地方选最稳妥、改动最小的，并在提交说明里写清选了什么")
+            self._set(it, go=True, auto_go=True, stage="approved", approved_by="silence_auto_go", approved_at=now,
+                      note=self._go_note(ap, "", "主人没回复", always=True))
             self._notify(it, f"🤖 {item_code(it)} 等了 {_dur(wait)}没回复，按推荐方案开工了：{it.get('title', '')}\n"
                              f"不想做回 /别做 {ref}（正在跑的这一轮会做完，不会自动合并）", now, kind="info")
             started.append(it["id"])
@@ -1970,9 +2134,11 @@ class Autopilot:
             head = f"🤖 {code} 分诊：已开工（决策 agent 判的）"
         elif ap.get("decided") == "skip":
             head = f"🤖 {code} 分诊：不做（决策 agent 判的）"
+        elif ap.get("go") and not ap.get("rejected"):     # 分诊出来之前你已经 /做 了（12-07 FB-71、FB-72）
+            head += "（你已经 /做 过）"
         wait = self.auto_go_wait()
         later = f"，{_dur(wait)}没回复就按推荐方案自动开工" if wait else ""
-        if gate == "auto_fix" and self.mode() not in FIXING:
+        if gate == "auto_fix" and self.mode() not in FIXING and not ap.get("go"):
             head += f"（当前模式只分诊，回 /做 {ref} 开工{later}）"
         bits = [KINDS.get(t.get("kind", ""), t.get("kind", "")), f"风险{LEVELS.get(t.get('risk', ''), '?')}",
                 f"改动{SIZES.get(t.get('effort', ''), '?')}", f"把握 {int(round(t.get('confidence', 0) * 100))}%"]
@@ -2009,6 +2175,8 @@ class Autopilot:
             lines.append(f"🔗 已自动并轨至同源任务 {ap['coalesced_to']} 统一修复与发版回帖，无需重复开工")
         elif d == "go":
             lines.append(f"已排队开工，出了 PR 告诉你；不想做回 /别做 {ref}")
+        elif ap.get("go") and not ap.get("rejected"):
+            lines.append(f"已按你的 /做 排队开工，出了 PR 告诉你；不想做回 /别做 {ref}")
         elif d == "skip":
             lines.append(f"不做了；要做回 /做 {ref}")
         elif d == "hold":
@@ -2059,8 +2227,8 @@ class Autopilot:
             self.b.cfg.set("autopilot_mode", prev)
             return f"自动驾驶已恢复：{MODES[prev]}"
         if low in ("拍板", "卡片", "batch", "decide"):
-            n = len(self.meta.get("decide_q") or [])
-            return f"攒着的 {n} 件现在合成一张发给你。" if n and self.flush_batch(force=True) else "没有攒着要你拍板的。"
+            n = self.flush_batch(force=True)
+            return f"攒着的 {n} 件现在合成一张发给你。" if n else "没有攒着要你拍板的。"
         parts = a.split(maxsplit=1)
         if parts[0] in ("模式", "mode") and len(parts) == 2:
             want = parts[1].strip()
@@ -2104,7 +2272,7 @@ class Autopilot:
         qb = self.quota_brief(now)
         if qb:
             lines.append(qb)
-        pend = len(self.meta.get("decide_q") or [])
+        pend = sum(1 for x in self.meta.get("decide_q") or [] if self._still_open(x))
         lines.append(f"私聊：{DM_MODES[self.dm_mode()]}（近 24 小时 {self.dm_24h(now)} 条"
                      + ("，现在攒成一张发" if self.batching(now) else "") + (f"，攒着 {pend} 件待发" if pend else "") + "）")
         if health["cooled_modules"]:
@@ -2125,37 +2293,109 @@ class Autopilot:
                          + (f"；上一班 {when} {zh} {last.get('tag') or ''}".rstrip() if last else ""))
         return "\n".join(lines)
 
-    def approve(self, arg: str, go: bool = True) -> str:
-        parts = arg.strip().split(maxsplit=1)
-        it, label = self._resolve_target(parts[0]) if parts else (None, "")
+    def _split_refs(self, arg: str) -> tuple[list[str], str]:
+        """「/做 72 和 71」「/做 71 72」「/做 71、72」「/别做 71,72」：开头连着的编号都算，剩下的才是补充说明。
+        12-07 15:00 主人回「/做 72 和 71」，「和 71」被当成 FB-72 的补充说明，FB-71 没批上，又回了一遍。"""
+        s = (arg or "").strip()
+        m = REF_HEAD_RE.match(s)
+        if not m:
+            return [], s
+        refs, pos = [m.group(0)], m.end()
+        while True:
+            m = REF_STRONG_RE.match(s, pos)
+            if not m:
+                m = REF_WEAK_RE.match(s, pos)
+                if m and not self._weak_ref_ok(m.group(1), s[m.end():]):
+                    m = None
+            if not m:
+                break
+            refs.append(m.group(1))
+            pos = m.end()
+        return refs, s[pos:].strip().lstrip(",，、;；:：。").strip()
+
+    def _weak_ref_ok(self, tok: str, tail: str) -> bool:
+        """只用空格、逗号隔开的纯数字算不算编号：后面只剩编号（或没了），或者是自动驾驶里有的条目，才算——
+        免得「/做 51 3 个按钮都改」把 3 当成 FB-3 批了。带前缀的（FB-3、GH-3、#3）都算。"""
+        if not tok.isdigit() or REF_TAIL_RE.fullmatch(tail):
+            return True
+        it = self._resolve_target(tok)[0]
+        return it is not None and bool(self.ap(it).get("triaged_at") or self.ap(it).get("stage"))
+
+    def _go_note(self, ap: dict, raw: str, who: str, always: bool = False) -> str:
+        """批准开工时交给写代码 agent 的说明。主人写了就用主人的；没写（或只写了「开工」「按推荐来」），
+        而分诊是「先问你」、涉及取舍或路线是官方插件时，跟静默自动开工一样写明按推荐方案、取最稳妥改动最小的，
+        路线是官方插件的写明做成官方插件、不改主程序。always：静默自动开工、决策 agent 没给方案时都要写。
+        12-07 FB-60：分诊建议做成浮屿 v3 官方插件、方案第一步是「与维护者确认产品落点」，主人回的「/做 60」没带说明，
+        实现却改了主程序，审查又拿这点退回。"""
+        if raw and not FILLER_NOTE_RE.match(raw):
+            return _clip(raw, 300)
+        old = str(ap.get("note") or "")
+        if old and not FILLER_NOTE_RE.match(old) and GO_NOTE not in old:
+            return old   # 之前 /做 带过的说明（stuck 后再 /做 不用重写）
+        t = ap.get("triage") or {}
+        plugin = t.get("route") == "official-plugin"
+        if not (always or plugin or t.get("product_call") or ap.get("decided") == "hold"
+                or "propose" in (ap.get("gate"), t.get("decision"))):
+            return ""
+        return f"{who}：{GO_NOTE}" + (f"；{PLUGIN_NOTE}" if plugin else "")
+
+    def approve(self, arg: str, go: bool = True, note: str | None = None) -> str:
+        """/做 /别做，可以一次带几条（/做 72 和 71）；note 不为 None 时 arg 只有编号（电脑上代主人执行时用）。"""
+        refs, rest = self._split_refs(arg)
         cmd = "/做" if go else "/别做"
-        if not label:
-            return f"用法：{cmd} 51（或 FB-51、#1234、GH-1234）" + ("，后面可以带补充说明" if go else "")
+        if not refs:
+            return (f"用法：{cmd} 51（或 FB-51、#1234、GH-1234；几条一起：{cmd} 71 72）"
+                    + ("，后面可以带补充说明" if go else ""))
+        raw_note = (rest if note is None else note).strip()
+        out = [self._approve_one(r, go, raw_note) for r in dict.fromkeys(refs)]
+        if len(out) == 1:
+            return out[0]
+        return f"{cmd} {len(out)} 条：\n" + "\n".join(f"{i}. {x}" for i, x in enumerate(out, 1))
+
+    def _approve_one(self, token: str, go: bool, raw_note: str) -> str:
+        it, label = self._resolve_target(token)
         if not it:
             return f"没有 {label}"
         code = item_code(it)
         ap = self.ap(it)
+        now = time.time()
         if not go:
             self._set(it, go=False, rejected=True, merge_hold=True, merge_go=False,
-                      owner_override=time.time(), owner_override_kind="no")
+                      owner_override=now, owner_override_kind="no")
             return f"{code} 不自动处理了。" + ("（正在跑的这一轮会做完）" if ap.get("stage") == "running" else "")
         if it.get("status") == "ignored":
             return f"{code} 已忽略，先 fuxi-fb unignore {it['id']}。"
         if ap.get("stage") == "running":
             return f"{code} 已经在修了。"
         if ap.get("stage") == "pr":
+            if ap.get("rebase_error") and not ap.get("rebasing") and not ap.get("rebase_due") and self.mode() != "off":
+                return self._retry_rebase(it, raw_note, now)
             return f"{code} 已经出了 draft PR #{ap.get('pr')}，要重做先在 GitHub 上关掉它。"
         if ap.get("stage") in ("merged", "released"):
             return f"{code} 的 PR #{ap.get('pr')} 已经合并了。"
         if self.mode() == "off":
             return "自动驾驶关着，先 /autopilot 恢复。"
         if ap.get("decided") in ("skip", "hold") or (ap.get("gate") and ap.get("gate") != "auto_fix"):
-            self._set(it, owner_override=time.time(), owner_override_kind="go")
-        raw_note = parts[1].strip() if len(parts) > 1 else ""
-        keep_note = _clip(raw_note, 300) if raw_note else (ap.get("note") or "")
+            self._set(it, owner_override=now, owner_override_kind="go")
+        redo = ap.get("stage") == "closed"   # PR 被关了再做：从 main 重写，旧说明和旧提交都不接着用
         self._set(
             it, go=True, rejected=False, author_capped=False, decided_go=False,
             started_at=None, stuck=None, auto_retries=0, retry_after=None,
-            note=keep_note, stage="approved",
+            note=self._go_note({**ap, "note": ""} if redo else ap, raw_note, "主人回了 /做，没带说明"), stage="approved",
+            approved_by="owner_command", approved_at=now, **({"fresh_start": True} if redo else {}),
         )
         return f"好，{code} 排上了，Mac 几分钟内开工，出了 draft PR 告诉你。"
+
+    def _retry_rebase(self, it: dict, raw_note: str, now: float) -> str:
+        """PR 自动解冲突没成、等人处理时，/做 N 再给一轮（主人带的说明记成获批范围）。
+        12-07 FB-60 #1578：解完冲突的复审拿到 go=false 判成越权退回，修好批准来源后靠这条重试。"""
+        ap = self.ap(it)
+        code, ref, pr = item_code(it), item_cmd_ref(it), ap.get("pr")
+        own = raw_note and not FILLER_NOTE_RE.match(raw_note)
+        self._set(it, rebase_due=True, rebase_error=None, rejected=False, approved_by="owner_command", approved_at=now,
+                  owner_override=now, owner_override_kind="go", **({"note": _clip(raw_note, 300)} if own else {}))
+        msg = f"好，{code} 的 PR #{pr} 再自动解一次冲突，Mac 几分钟内开始；解完 CI 重跑，结果告诉你。"
+        if not own and (ap.get("triage") or {}).get("route") == "official-plugin":
+            msg += (f"\n分诊建议做成官方插件，这个 PR 改的是主程序，复审可能还会拦：要按 PR 现在的做法，"
+                    f"回「/做 {ref} 就按这个 PR 改主程序」；想改成插件，先在 GitHub 关掉 PR #{pr}，再 /做 {ref}。")
+        return msg

@@ -433,7 +433,7 @@ def serve(bridge: "Bridge") -> None:
                 ref = str(body.get("ref") or "").strip()
                 note = str(body.get("note") or "").strip()
                 ap = bridge.autopilot
-                run = {"go": lambda: ap.approve(f"{ref} {note}".strip(), go=True),
+                run = {"go": lambda: ap.approve(ref, go=True, note=note),   # 说明单独传，开头的数字不会被当成编号
                        "no": lambda: ap.approve(ref, go=False),
                        "hold": lambda: ap.hold_merge(ref)}.get(act)
                 if run is None or not ref or len(ref.split()) != 1:

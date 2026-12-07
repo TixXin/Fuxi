@@ -1414,9 +1414,10 @@ class AssistMixin:
                 log.warning("保存主人暂存提醒失败：%s", e)
         self._owner_notify_mem = list(items)
 
-    def notify_owner(self, text: str, now: float | None = None) -> bool:
+    def notify_owner(self, text: str, now: float | None = None, ref: dict | None = None) -> bool:
         """被动提醒（群反馈、转人工、外部 PR、夜间换码等）：在 owner_notify_hours 内立刻私聊；
-        时段外（如凌晨 00:00-09:00）持久化暂存，到点由 flush_owner_notify 汇总发出。返回 True=已立即发。"""
+        时段外（如凌晨 00:00-09:00）持久化暂存，到点由 flush_owner_notify 汇总发出。返回 True=已立即发。
+        ref：自动驾驶要你拍板的卡片的出处，到点发出前交回 autopilot.stashed_text 再核一遍（已经批了否了的不再发）。"""
         from . import outreach
 
         now = now or time.time()
@@ -1430,11 +1431,22 @@ class AssistMixin:
         with self._owner_notify_lock():
             q = self._load_owner_queue()
             if not any(x.get("text") == text for x in q):
-                q.append({"ts": now, "text": text})
+                q.append({"ts": now, "text": text, **({"ref": ref} if ref else {})})
                 self._save_owner_queue(q)
             cnt = len(q)
         log.info("非主人通知时段（%s），暂存 1 条私聊提醒（当前待发 %d 条）", window, cnt)
         return False
+
+    def _restash(self, x: dict) -> dict:
+        """暂存的自动驾驶拍板卡到点发出前再核一遍：夜里已经批了、否了的去掉，攒卡只留还没定的。"""
+        ap = getattr(self, "autopilot", None)
+        if not x.get("ref") or ap is None or not hasattr(ap, "stashed_text"):
+            return x
+        try:
+            return {**x, "text": ap.stashed_text(x["ref"], x["text"])}
+        except Exception as e:
+            log.debug("核对暂存的自动驾驶卡片出错，照发：%s", e)
+            return x
 
     def _owner_dup(self, text: str, now: float) -> bool:
         """同一条提醒（去掉空白后一样）OWNER_DUP_SEC 内只发一次：复盘时「CI 没过」「已合并」各连发了两遍。"""
@@ -1465,6 +1477,7 @@ class AssistMixin:
                 return 0
             fresh = [x for x in q if now - float(x.get("ts") or 0) <= 3 * 86400 and x.get("text")]
             self._save_owner_queue([])
+        fresh = [x for x in map(self._restash, fresh) if x.get("text")]
         if not fresh:
             return 0
         if len(fresh) == 1:

@@ -156,6 +156,9 @@ ITEMS: list[Item] = [
          "出了 PR 照常审查、合并、发 beta 回群；关掉后「交给 orca」不再接，只走自动驾驶自己的 agy 路线"),
     Item("autopilot_github_issues", "自动处理仓库issue", "bool", True,
          "把浮屿 GitHub 仓库里别人直接提的新 issue（排除仓库主人自己提的、微信群开的、带 wontfix/invalid/autopilot-skip 标签的）也纳入自动驾驶队列"),
+    Item("autopilot_checks_remote", "自动驾驶检查走winrel", "bool", False,
+         "开 = Mac 守护进程跑浮屿的 pnpm check / test / 回归时改用 pnpm heavy 转到 winrel（隔离账号 fuxiauto-ci），"
+         "连不上就退回本机跑；关 = 都在 Mac 本机跑。要先按 docs/feedback-autopilot.md 配好 winrel 账号和钥匙"),
     Item("autopilot_beta_follow", "beta由别处发", "bool", False,
          "开 = 浮汐不再自己发浮屿 beta（定时、攒单、加急、/发beta 都不发），只盯 origin/main 上新发布的版本："
          "里面带上的自动驾驶修复照样回 issue 并关闭、回群 @ 反馈人。12-07 起 beta 只由 Orca 每小时那条发"),

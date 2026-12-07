@@ -685,6 +685,7 @@ class Autopilot:
                 "triage": triage[:5], "work": work[:6], "gh_followup": gh_followup[:5],
                 "beta_due": (manual_beta or self.beta_due(now)) and not follow,
                 "beta_follow": follow,
+                "checks_remote": bool(self.b.cfg.get("autopilot_checks_remote")),
                 "beta_seen_tag": (self.meta.get("beta_last") or {}).get("tag", "")
                 if (self.meta.get("beta_last") or {}).get("event") == "released" else "",
                 "beta_force": manual_beta,

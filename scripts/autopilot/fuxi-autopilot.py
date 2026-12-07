@@ -423,9 +423,24 @@ def wait_for_cpu(label: str) -> None:
     log(f"等了 {CHECK_WAIT_MAX // 60} 分钟 CPU 还是忙，{label}照跑（后台优先级）")
 
 
+REMOTE_CHECKS = False   # 设置「自动驾驶检查走 winrel」：浮屿的 pnpm 检查包一层 pnpm heavy，交给 winrel 跑
+
+
+def remote_args(args: list[str]) -> list[str] | None:
+    """检查走 winrel 时改写的命令；不走（开关关、不是 pnpm 命令、已经是 heavy）返回 None。
+    远程连不上时由 fuxiauto 的 ~/.config/fuyu-heavy/remote.json 里 "fallback": "local" 退回本机跑（照旧限核）。"""
+    if not REMOTE_CHECKS or not args or args[0] != "pnpm" or (len(args) > 1 and args[1] == "heavy"):
+        return None
+    return ["pnpm", "heavy", "--", *args]
+
+
 def check_auto(args: list[str], cwd: str | None = None, label: str = "", **kw) -> tuple[int, str]:
-    """跑重检查：同一时间只一条、CPU 忙先等、nice + 并发上限。"""
+    """跑重检查：同一时间只一条、CPU 忙先等、nice + 并发上限；开了「检查走 winrel」时浮屿的 pnpm 检查转到 winrel。"""
     global _CHECK_NOTED
+    remote = remote_args(args)
+    if remote is not None:
+        with CHECK_LOCK:
+            return as_auto(check_env() + remote, cwd=cwd, **kw)
     with CHECK_LOCK:
         wait_for_cpu(label or "本机检查")
         if not _CHECK_NOTED:
@@ -3013,10 +3028,11 @@ def orca_tick(q: dict, st: dict, async_lanes: bool = False) -> None:
 
 
 def tick(st: dict, async_lanes: bool = False) -> None:
-    global REPO
+    global REPO, REMOTE_CHECKS
     LANE_POOL.reap()
     q = api("GET", "/autopilot")
     REPO = q.get("repo") or REPO
+    REMOTE_CHECKS = bool(q.get("checks_remote"))
     if q.get("yank_due"):
         yank(q["yank_due"])
         return

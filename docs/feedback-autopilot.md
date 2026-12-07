@@ -216,6 +216,16 @@ X / Discord 上的反馈进 issue 由 agent 修，每个 tag 等 CI 全绿才发
      开工是决策 agent 放的，合并要更严：改动集中、默认行为不变、审查干净才 `merge`，否则 `hold` 等你看；
   3. CI 没过时：`rerun`（和改动无关：浏览器没起来、超时、runner 排不到）/ `fix`（agy 按失败日志在同一分支上改、本地测、审查后推）/ `give_up`。
   硬规则（禁区、审查可疑、CI 必须全过、发布说明不许带链接）还在代码里，决策 agent 越不过去。决策 agent 调用失败就退回原来的规则和 1 分钟等待。
+- **检查走 winrel**（设置 `autopilot_checks_remote`，默认关）：开了以后守护进程跑浮屿的 `pnpm check`、`test:changed`、回归
+  这些 pnpm 检查时包一层 `pnpm heavy --`，转到 Windows 构建机 winrel 上跑，不占 Mac 的 CPU，也不用等本机空闲；
+  winrel 连不上就退回本机跑（照旧限核）。为了不打破隔离，winrel 上用单独的普通账号 `fuxiauto-ci`（不是管理员，
+  只能写 `C:\fuyu-runner-auto`），Mac 上的隔离用户 fuxiauto 只有到这个账号的专用钥匙。配置一次：
+  1. Mac 上用自己的账号跑 `bash scripts/autopilot/setup-winrel-auto.sh`：给 fuxiauto 生成钥匙、写 SSH 别名 `winrel-auto`
+     （地址和主机指纹照抄你自己的 `winrel`）和 `~/.config/fuyu-heavy/remote.json`，最后打印公钥；
+  2. winrel 上用管理员 PowerShell 跑 `scripts/autopilot/setup-winrel-auto.ps1 -PublicKey "<上一步的公钥>"`：建账号、
+     放钥匙、建工作目录、把 pnpm 装到 node 旁边；
+  3. 按第 1 步最后的提示试连、给这个账号装 Rust，然后 `/设置 自动驾驶检查走winrel 开`。
+  撤掉：开关关掉；winrel 上 `Remove-LocalUser fuxiauto-ci` 并删掉那两个目录。
 - **beta 由别处发**（设置 `autopilot_beta_follow`，2026-12-07 起线上开着：总管定浮屿的 beta 只由 Orca 每小时那条发）：
   浮汐不再自己发车（定时、攒单、加急、`/发beta` 都不发），守护进程每 10 分钟看一次 origin/main 上最新的版本 tag，
   Release 正式发完后，把合并提交在这个 tag 里的自动驾驶修复当成已随 beta 发出：Issue 下回复并关闭、浮汐记 released、

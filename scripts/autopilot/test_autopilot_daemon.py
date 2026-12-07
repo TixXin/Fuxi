@@ -1437,5 +1437,25 @@ class BetaFollowTest(unittest.TestCase):
             self.assertFalse(any(c[:2] == ("gh", "issue") for c in calls))
 
 
+class RemoteChecksTest(unittest.TestCase):
+    """12-07 晚 Mac 负载 400：开了「自动驾驶检查走 winrel」时，浮屿的 pnpm 检查包成 pnpm heavy 转到 winrel 跑。"""
+
+    def test_wraps_pnpm_checks_only_when_on(self):
+        from unittest import mock
+        with mock.patch.object(DAEMON, "REMOTE_CHECKS", False):
+            self.assertIsNone(DAEMON.remote_args(["pnpm", "check"]))
+        with mock.patch.object(DAEMON, "REMOTE_CHECKS", True):
+            self.assertEqual(DAEMON.remote_args(["pnpm", "check"]), ["pnpm", "heavy", "--", "pnpm", "check"])
+            self.assertIsNone(DAEMON.remote_args(["pnpm", "heavy", "--", "pnpm", "check"]))
+            self.assertIsNone(DAEMON.remote_args(["node", "--test", "x.test.mjs"]))
+            calls, waited = [], []
+            with mock.patch.object(DAEMON, "as_auto", lambda a, **k: calls.append(a) or (0, "")), \
+                 mock.patch.object(DAEMON, "wait_for_cpu", lambda label: waited.append(label)), \
+                 mock.patch.object(DAEMON, "check_env", lambda: ["env", "X=1"]):
+                DAEMON.check_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd="/tmp")
+            self.assertEqual(calls, [["env", "X=1", "pnpm", "heavy", "--", "pnpm", "test:changed", "--since", "origin/main"]])
+            self.assertEqual(waited, [], "转到 winrel 跑不用等本机 CPU 空闲")
+
+
 if __name__ == "__main__":
     unittest.main()

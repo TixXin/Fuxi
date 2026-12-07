@@ -171,6 +171,66 @@ class OwnerAgentTest(unittest.TestCase):
         self.assertIsNone(ag.maybe_handle("g@chatroom", p("@浮汐 你分析下这个截图的问题原因")))
 
 
+class RemoteRepoTest(unittest.TestCase):
+    """12-07 #R5：主人在群里「@浮汐 - Fuxi 我觉得现在的设置菜单……」，句首的 Fuxi 是称呼，任务是浮屿的设置菜单，却开在了 TixXin/Fuxi。"""
+
+    def test_clean_text_drops_whole_group_card_mention(self):
+        for text in ("@浮汐 - Fuxi 我觉得现在的设置菜单 选项太多", "@浮汐 - Fuxi 我觉得现在的设置菜单 选项太多"):
+            for names in (["浮汐", "浮汐 - Fuxi"], ["浮汐 - Fuxi", "浮汐"], ["浮汐"]):
+                with self.subTest(text=text, names=names):
+                    self.assertEqual(oa.OwnerAgent._clean_text({"text": text, "self_names": names}),
+                                     "我觉得现在的设置菜单 选项太多")
+        # 换行保留：「好\n（引用……）」第一行还要单独认
+        self.assertEqual(oa.OwnerAgent._clean_text({"text": "@浮汐 好\n（引用 你 的消息：x）", "self_names": ["浮汐"]}),
+                         "好\n（引用 你 的消息：x）")
+
+    def test_dispatch_repo_ignores_vocative(self):
+        b, ag = make_bridge()
+        cases = {
+            "- Fuxi 我觉得现在的设置菜单 选项太多 另外把 frp 在 mac 上部署": "TixXin/Fuyu",
+            "Fuxi，设置菜单太乱了 让 mac 重新设计": "TixXin/Fuyu",
+            "浮汐 帮我让 mac 改下托盘菜单": "TixXin/Fuyu",
+            "让 mac 调研分析然后开发插件系统的首页小组件功能": "TixXin/Fuyu",
+            "让 mac 改下浮汐的群发逻辑": "TixXin/Fuxi",
+            "让 mac 审下插件市场新上架的 PR": "TixXin/fuyu-plugins",
+        }
+        for text, repo in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(ag._dispatch_repo(text), repo)
+
+    def test_write_intent_words(self):
+        for text in ("把托管机房服务器上搭建的 frp 在 mac 上部署", "调研分析然后开发首页小组件", "审完没问题就合并",
+                     "装上 frpc 配好开机自启", "改完提交推送"):
+            with self.subTest(text=text):
+                self.assertTrue(oa.wants_write(text))
+        for text in ("让 mac 看下 #1580 这个 PR", "看下 #1580 能不能合并", "查下这个报错是什么原因"):
+            with self.subTest(text=text):
+                self.assertFalse(oa.wants_write(text))
+
+    def test_router_prompt_rules_and_examples(self):
+        import json
+        sysp = oa.ROUTER_SYSTEM
+        self.assertIn("句首的「Fuxi」「浮汐」「- Fuxi」是主人在叫你", sysp)
+        self.assertIn("浮屿（Fuyu）的功能——设置、岛、待办、插件系统", sysp)
+        self.assertIn("remote_followup", oa.TOOLS)
+        self.assertEqual(oa.TOOL_TITLES["remote_followup"], "远程会话")
+
+        def example(marker):
+            line = next(ln for ln in sysp.splitlines() if marker in ln)
+            return json.loads(line.split("→ ", 1)[1])["calls"][0]
+
+        r5 = example("Fuxi 我觉得现在的设置菜单")
+        self.assertEqual(r5["tool"], "remote_start")
+        self.assertEqual(r5["args"]["repo"], "TixXin/Fuyu")
+        self.assertFalse(r5["args"]["readonly"])
+        r4 = example("claude fable5.2 xhigh")
+        self.assertEqual((r4["args"]["model"], r4["args"]["effort"]), ("claude-fable-5-2", "xhigh"))
+        r3 = example("开发插件系统的首页小组件功能")
+        self.assertEqual(r3["args"]["repo"], "TixXin/Fuyu")
+        self.assertFalse(r3["args"]["readonly"])
+        self.assertEqual(example("再加一套极简风的")["tool"], "remote_followup")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -192,10 +252,17 @@ class QuickReplyTest(unittest.TestCase):
         self.b.autopilot = ap
         self.b.remote = mock.Mock()
         self.b.remote.has_active.return_value = False
+        self.b.remote.active_info.return_value = {"id": "R2", "target": "mac", "repo": "TixXin/Fuyu"}
+        self.b.remote.named.return_value = False
+        self.b.remote.said.return_value = ""
         self.b.remote.handle_private_message.return_value = "已发给 MAC（#R2）继续执行…"
 
     def dm(self, text):
         return self.a.maybe_handle("wxid_owner", p(text, chat_type="private", at_me=False))
+
+    def session_spoke_last(self):
+        """浮汐发给主人的上一条是 #R2 的回复：主人接着说的话归会话。"""
+        self.b._last_out = {"wxid_owner": (time.time(), "remote:R2")}
 
     def test_go_binds_to_the_only_waiting_card(self):
         self.assertEqual(self.dm("做"), "做:#1516")
@@ -225,6 +292,7 @@ class QuickReplyTest(unittest.TestCase):
         r = self.b.remote
         r.has_active.return_value = True
         r.last_reply_at.return_value = time.time()          # 会话刚回过话，比卡片新
+        self.session_spoke_last()
         self.assertEqual(self.dm("按你推荐来"), "已发给 MAC（#R2）继续执行…")
         self.assertEqual(self.dm("再看下第二条"), "已发给 MAC（#R2）继续执行…")
         self.b.autopilot.approve.assert_not_called()
@@ -248,4 +316,28 @@ class QuickReplyTest(unittest.TestCase):
         r = self.b.remote
         r.has_active.return_value = True
         r.last_reply_at.return_value = time.time() - 10     # 会话在确认之后又问了一句
+        self.session_spoke_last()
         self.assertEqual(self.dm("好"), "已发给 MAC（#R2）继续执行…")
+
+    def test_remote_session_does_not_swallow_replies_to_other_messages(self):
+        # 12-07 15:01:58 浮汐私发了统管的审批意见（API /send），主人 15:02 回「做」，被转进了 #R5
+        r = self.b.remote
+        r.has_active.return_value = True
+        r.last_reply_at.return_value = time.time()
+        self.b._last_out = {"wxid_owner": (time.time(), "")}
+        self.b.kernel.complete.return_value = '{"mode":"chat"}'
+        self.assertIsNone(self.dm("好的 就这么办"))
+        r.handle_private_message.assert_not_called()
+        ctx = self.b.kernel.complete.call_args.args[1]
+        self.assertIn("进行中的远程会话：#R2", ctx)
+        # 路由判断是给会话的：remote_followup 转过去，回执记在会话名下
+        self.b.kernel.complete.return_value = '{"mode":"act","calls":[{"tool":"remote_followup","args":{}}]}'
+        self.assertEqual(self.dm("方案再加一套极简风的"), "已发给 MAC（#R2）继续执行…")
+        r.handle_private_message.assert_called_once()
+        self.assertEqual(r.handle_private_message.call_args.args[0], "方案再加一套极简风的")
+        self.assertEqual(self.a.reply_origin("wxid_owner"), "remote:R2")
+        # 点名会话：不问路由
+        self.b.kernel.complete.reset_mock()
+        r.named.return_value = True
+        self.assertEqual(self.dm("#R2 预览页用浏览器打开"), "已发给 MAC（#R2）继续执行…")
+        self.b.kernel.complete.assert_not_called()

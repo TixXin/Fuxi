@@ -49,6 +49,15 @@ class CardsTest(unittest.TestCase):
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertIsNone(cards.render("字\n" * 3000 + "- x\n" * 2000, "主人助手"))
 
+    @unittest.skipUnless(cards._font_path(), "没有中文字体")
+    def test_closing_punctuation_never_starts_a_line(self):
+        text = "有问题或想法随时在群里说，@我也行，我 24 小时在线，都会整理给作者。"
+        full = cards._font(27).getlength(text)
+        lines = cards._wrap(text, 27, int(full - cards._font(27).getlength("。") / 2))
+        self.assertEqual(len(lines), 1, "只差一个句号：挂在行尾，不单独起一行")
+        for w in range(200, 900, 37):
+            self.assertTrue(all(ln[0] not in cards.NO_LINE_START for ln in cards._wrap(text * 3, 27, w * 2)))
+
     def test_owner_reply_sends_card_then_summary(self):
         b = make_bridge()
         with mock.patch.object(cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx"):

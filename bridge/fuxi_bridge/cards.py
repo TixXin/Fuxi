@@ -40,6 +40,8 @@ LIST_RE = re.compile(r"^\s*(?:[-*•]\s|\d+[.、)]\s?|#{1,6}\s)")
 MARKER_TAIL_RE = re.compile(r"\n\s*[↩⋯✓]\s*$")
 MARKER_LINE_RE = re.compile(r"^\s*[↩⋯✓]\s*$")
 TOKEN_RE = re.compile(r"[A-Za-z0-9_./:@#$%+\-=~]+|\s+|.")
+# 不放在行首的标点：放不下也挂在上一行末尾（最多出界一个字，落在色块内边距里），免得「。」单独掉一行
+NO_LINE_START = frozenset("，。、；：！？）」』》〉】…,.;:!?)]}%")
 
 
 def strip_marker(text: str) -> str:
@@ -177,7 +179,7 @@ def _wrap(text: str, size: int, width: int) -> list[str]:
     lines: list[str] = []
     cur = ""
     for tok in TOKEN_RE.findall(text or ""):
-        if font.getlength(cur + tok) <= width:
+        if font.getlength(cur + tok) <= width or (tok in NO_LINE_START and cur.strip()):
             cur += tok
             continue
         if cur.strip():

@@ -269,5 +269,17 @@ class SelfCheckTest(unittest.TestCase):
         b.notify_owner.assert_called_once_with("自检")
 
 
+
+class AckEchoTest(unittest.TestCase):
+    def test_answer_after_ack_drops_its_own_greeting(self):
+        from fuxi_bridge.replying import strip_ack_echo
+        r = strip_ack_echo({"action": "reply", "bubbles": ["看到了，设置里那条「快速添加待办」写着……", "第二句"]})
+        self.assertEqual(r["bubbles"], ["设置里那条「快速添加待办」写着……", "第二句"])
+        self.assertEqual(strip_ack_echo({"action": "reply", "reply": "收到！这个是全局快捷键"})["reply"], "这个是全局快捷键")
+        same = {"action": "reply", "bubbles": ["看到了"]}
+        self.assertIs(strip_ack_echo(same), same, "只剩问候就别删")
+        other = {"action": "reply", "bubbles": ["这个确实是个漏收的问题"]}
+        self.assertIs(strip_ack_echo(other), other)
+
 if __name__ == "__main__":
     unittest.main()

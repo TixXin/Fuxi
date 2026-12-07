@@ -197,6 +197,61 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertIn("已退出 MAC 远程会话 #R1", out_exit)
         self.assertFalse(b.remote.has_active())
 
+    def test_readonly_session_turns_read_write_when_owner_says_go(self):
+        # 12-06 #R2：审完 PR 主人说「按你推荐来」，回评论、批 CI、开自动合并全被只读拦下
+        b = make_bridge()
+        r = b.remote
+        r.heartbeat("mac", "MacBookPro")
+        r.start_session("mac", "TixXin/Fuyu", "审下 PR #1526 给结论", readonly=True)
+        c = r.poll("mac", wait=0.1)
+        r.deliver_reply("R1", c[0]["seq"], True, "建议合并", claude_session_id="c1")
+        r.handle_private_message("为什么建议合并？")
+        c = r.poll("mac", wait=0.1)
+        self.assertTrue(c[0]["readonly"], "问问题不算要动手")
+        r.deliver_reply("R1", c[0]["seq"], True, "因为改动小", claude_session_id="c1")
+        r.handle_private_message("按你推荐来")
+        c = r.poll("mac", wait=0.1)
+        self.assertFalse(c[0]["readonly"])
+        self.assertTrue(c[0]["prompt"].startswith("【维护者已授权"))
+        self.assertTrue(c[0]["prompt"].endswith("按你推荐来"))
+
+    def test_dev_task_never_opens_read_only(self):
+        # 12-07 #R3：「调研分析然后开发首页小组件」路由给了只读，白跑一轮
+        b = make_bridge()
+        b.remote.heartbeat("mac", "MacBookPro")
+        b.kernel.complete.return_value = (
+            '{"mode":"act","calls":[{"tool":"remote_start","args":'
+            '{"target":"mac","repo":"TixXin/Fuyu","prompt":"调研分析然后开发插件系统的首页小组件功能","readonly":true}}]}')
+        b.agent.maybe_handle("wxid_owner", {
+            "chat_type": "private", "sender_id": "wxid_owner", "user_id": "wxid_owner",
+            "text": "让 mac 调研分析然后开发插件系统的首页小组件功能", "at_me": False, "reply_to_bot": False,
+            "self_names": ["浮汐"]})
+        self.assertFalse(b.remote.poll("mac", wait=0.1)[0]["readonly"])
+        b.remote.close_active()
+        b.remote.poll("mac", wait=0.1)
+        b.kernel.complete.return_value = (
+            '{"mode":"act","calls":[{"tool":"remote_start","args":'
+            '{"target":"mac","repo":"TixXin/Fuyu","prompt":"看下 PR 有没有问题，不要改代码","readonly":true}}]}')
+        b.agent.maybe_handle("wxid_owner", {
+            "chat_type": "private", "sender_id": "wxid_owner", "user_id": "wxid_owner",
+            "text": "让 mac 看下 #1526 这个 PR", "at_me": False, "reply_to_bot": False, "self_names": ["浮汐"]})
+        self.assertTrue(b.remote.poll("mac", wait=0.1)[0]["readonly"], "审 PR 照旧只读")
+
+    def test_owner_agent_result_in_user_group_goes_to_dm(self):
+        # 12-07 主人在群里「总结下刚才的私发给我」：反馈列表连同 /fix 用法整段发在了群里
+        b = make_bridge()
+        b.owner_agent = b.agent
+        b._is_user_group = lambda c: True
+        b.agent.pending["g@chatroom"] = {"at": time.time(), "desc": "派给 Mac", "fn": lambda: "派了"}
+        out = b._owner_agent_to_dm("g@chatroom", {"sender_id": "wxid_owner"}, "最近 1 天的反馈：FB-66 …（/fix 编号 修复）")
+        self.assertEqual(out, "好，私聊你了，要确认的在私聊回我")
+        self.assertEqual(b._sent[-1][0], "wxid_owner")
+        self.assertTrue(b._sent[-1][1].startswith("（你在「浮屿用户交流群」@ 我的，结果私聊给你）"))
+        self.assertIn("FB-66", b._sent[-1][1])
+        self.assertIn("wxid_owner", b.agent.pending)
+        self.assertNotIn("g@chatroom", b.agent.pending)
+        self.assertEqual(b._owner_agent_to_dm("g@chatroom", {"sender_id": "wxid_owner"}, "排上了"), "好，私聊你了")
+
     def test_owner_continuous_group_command_without_at_and_deliver_to_group(self):
         b = make_bridge()
         b.remote.heartbeat("mac", "MacBookPro")

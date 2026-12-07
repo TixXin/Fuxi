@@ -114,6 +114,55 @@ class MatchTest(unittest.TestCase):
         self.assertIsNone(it["issue"], "字面分 0.3 不够 0.5，不配")
 
 
+class FixedBeforeTest(unittest.TestCase):
+    # 12-07：「弹窗没跟着收起」「点空白收岛」都挂到了前一天修好关掉的 #1524，自动驾驶就不管了
+    CLOSED = {"number": 1524, "title": "待办弹窗下拉点岛别处会收起展开岛", "state": "closed",
+              "state_reason": "completed", "closed_at": "2026-12-06T16:41:34Z"}
+    AT = 1796575294.0   # 上面 closed_at 的时间戳
+
+    def make(self, *answers):
+        closed = self.CLOSED
+
+        class Fuyu(FakeFuyu):
+            issues = {1524: closed}
+
+            def find(self, text, k=1):
+                return [(0.9, closed)]
+        return fb.Feedback(tempfile.mkdtemp(), complete=FakeModel(*answers), fuyu=Fuyu())
+
+    def item(self, first_seen, **kw):
+        return {"id": 5, "category": "bug", "title": "岛收起后弹出的选项窗口没跟着收起", "detail": "", "status": "new",
+                "issue": None, "quotes": [], "first_seen": first_seen, **kw}
+
+    def test_reported_after_fix_is_not_linked(self):
+        pick = json.dumps({"matches": [{"id": 5, "issue": 1524}]})
+        f = self.make(pick, pick)
+        late = self.item(self.AT + 3600)
+        f._match([late])
+        self.assertIsNone(late["issue"])
+        self.assertNotIn("#1524", f.complete.prompts[0][1], "修好关掉的不进候选")
+        early = self.item(self.AT - 3600)
+        f._match([early])
+        self.assertEqual((early["issue"], early["status"]), (1524, "known"), "修好之前就报的照挂")
+        f2 = self.make(pick)
+        f2.fuyu.issues = {1524: dict(self.CLOSED, state_reason="not_planned")}
+        f2.fuyu.find = lambda text, k=1: [(0.9, f2.fuyu.issues[1524])]
+        late2 = self.item(self.AT + 3600)
+        f2._match([late2])
+        self.assertEqual(late2["issue"], 1524, "不计划处理的照挂：之前决定不做")
+
+    def test_old_wrong_links_are_unlinked(self):
+        f = self.make()
+        f.items = [self.item(self.AT + 60, id=62, status="known", issue=1524, issue_score=0.7),
+                   self.item(self.AT + 60, id=63, status="known", issue=1524, issue_score=1),        # /fix 开的
+                   self.item(self.AT + 60, id=64, status="known", issue=1524, issue_score=0.7,
+                             autopilot={"stage": "triaged"}),                                       # 自动驾驶在管
+                   self.item(self.AT - 60, id=65, status="known", issue=1524, issue_score=0.7)]     # 修好前报的
+        self.assertEqual(f._unlink_fixed_before(), 1)
+        self.assertEqual((f.items[0]["issue"], f.items[0]["status"], f.items[0]["unlinked_from"]), (None, "new", 1524))
+        self.assertEqual([i["issue"] for i in f.items[1:]], [1524, 1524, 1524])
+
+
 class ReportTest(unittest.TestCase):
     def setUp(self):
         self.f = make(FakeModel())

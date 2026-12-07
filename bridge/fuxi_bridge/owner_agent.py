@@ -171,7 +171,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 - 主人说「你能查 mac 正在跑的 agent 的任务进度吗」→ {"mode":"act","calls":[{"tool":"autopilot_status","args":{}}]}
 - 主人说「发 beta」「今晚发个测试版」→ {"mode":"act","calls":[{"tool":"autopilot_beta","args":{}}]}
 - 主人说「给你今晚下个目标任务 适配 Linux 系统 并发正式版」→ {"mode":"unsupported","want":"适配 Linux 系统并发正式版"}
-- 主人说「你全网调研一下竞品 整理个分析报告和方案出来 私发给我」→ {"mode":"unsupported","want":"全网调研竞品并整理分析报告和方案"}
+- 主人说「你全网调研一下竞品 整理个分析报告和方案出来 私发给我」→ {"mode":"act","calls":[{"tool":"research","args":{"topic":"浮屿的竞品：同类桌面灵动岛 / 效率工具的功能、口碑与差异","scope":"出分析报告和方案"}}]}
 - 主人说「那你能读取什么 能操控什么」→ {"mode":"chat"}
 - 主人说「帮我写一段新版本的群公告」→ {"mode":"chat"}
 """
@@ -276,6 +276,7 @@ class OwnerAgent:
         if not self._is_authorized(chat, payload):
             return None
         clean = self._clean_text(payload)
+        self._turn_text = clean          # 这一轮主人的原话：派 Mac 时看要不要读写
         remote = getattr(self.b, "remote", None)
         private = payload.get("chat_type") != "group"
         remote_on = remote is not None and payload.get("chat_type") == "private" and remote.has_active()
@@ -845,6 +846,9 @@ class OwnerAgent:
             if not prompt:
                 return "需要明确告诉电脑端 Agent 要做什么任务。"
             readonly = bool(args.get("readonly", True))
+            if readonly and WRITE_TASK_RE.search(getattr(self, "_turn_text", "") or ""):
+                # 路由给了只读，可主人原话要开发 / 修 / 提 PR（12-07「调研分析然后开发首页小组件」开成了只读，白跑一轮）
+                readonly = False
             deliver_to = str(args.get("deliver_to") or "private").strip().lower()
             reply_chat = chat if (deliver_to == "group" and chat.endswith("@chatroom")) else ""
             sess, dm = remote.start_session(

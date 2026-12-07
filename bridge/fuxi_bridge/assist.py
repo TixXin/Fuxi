@@ -662,7 +662,8 @@ class AssistMixin:
             owner = ""
         owner = owner if owner and not owner.startswith("wxid_") else "开发者"
         return (f"【群里说话的规矩】这是公开的用户群：称呼开发者用「{owner}」，绝不叫「主人」；群友看不到也用不了管理和遥控命令"
-                "（/ 开头的命令、换码、白名单、设置、自动驾驶指令），别跟群友讲这些；一两句话说完，颜文字写在句子里，别单独发一条。")
+                "（/ 开头的命令、换码、白名单、设置、自动驾驶指令），别跟群友讲这些；一两句话说完，颜文字写在句子里，别单独发一条。"
+                f"反馈和 issue 的状态你在群里改不了，别说「我划掉了」「我关了」「标成已解决」，说「我跟{owner}说一声」。")
 
     def _talk_budget_ok(self, chat: str) -> bool:
         """没被 @ 时主动开口的额度：最近一小时浮汐在这个群发的话不超过群友的 group_talk_ratio%（至少留 TALK_MIN 句）。

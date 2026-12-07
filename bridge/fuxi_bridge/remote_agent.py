@@ -111,6 +111,15 @@ def decode_card(card_png_b64: str) -> bytes | None:
     return data
 
 
+# 只读会话里主人发话要动手（改代码、提交、开 / 合 PR、发版）：后面几轮改成读写
+WRITE_GO_RE = re.compile(
+    r"按你(?:的)?(?:推荐|建议|说)的?(?:来|办|做)|就这么(?:办|做|来)|开始吧|开工|开干|动手|改吧|修吧|做吧|"
+    r"开发|实现|改代码|写代码|修复|修好|落地|提\s*PR|开\s*PR|合并|合了|合进去|部署|发\s*beta|发版")
+ASKING_RE = re.compile(r"[?？]|吗|为什么|为啥|怎么|是不是|能不能|要不要|会不会")
+UPGRADE_NOTE = ("【维护者已授权：从这一轮起改为读写协作模式，可以改代码、commit、push、开 PR；"
+                "合并、发版、部署只做维护者这句话里明确要求的】\n")
+
+
 class RemoteAgent:
     def __init__(self, bridge: "Bridge", root: str):
         self.b = bridge
@@ -283,6 +292,12 @@ class RemoteAgent:
             s = self.active
             if not s or s.get("status") != "active":
                 return "当前没有进行中的远程会话。"
+            if s.get("readonly") and WRITE_GO_RE.search(prompt or "") and not ASKING_RE.search(prompt or ""):
+                # 只读会话里主人发话要动手（「按你推荐来」「开始吧」「合并」）：后面几轮改成读写，跟电脑上的 Claude 说清楚。
+                # 12-06 #R2 审完 PR 主人说「按你推荐来」，回评论、批 CI、开自动合并全被只读拦下；12-07 #R3 要开发却是只读开的
+                s["readonly"] = False
+                prompt = UPGRADE_NOTE + prompt
+                log.warning("远程会话 #%s：主人要动手，只读改成读写", s["id"])
             s["last_at"] = now
             target = s["target"]
             sid = s["id"]

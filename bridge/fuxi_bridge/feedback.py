@@ -484,6 +484,8 @@ class Feedback:
                 self.meta["classified_mids"] = done
                 self.meta["last_error"] = ""
                 self._save()
+            if self.fuyu:
+                self._unlink_fixed_before()
             self._match(fresh)
             self.meta["classified_at"] = now
             self._save()
@@ -709,13 +711,45 @@ class Feedback:
                     seen[issue["number"]] = (score, issue)
         return sorted(seen.values(), key=lambda x: -x[0])[:CANDIDATES]
 
+    @staticmethod
+    def _fixed_before(issue: dict | None, ts: float) -> bool:
+        """issue 在这条反馈出现之前就修好关了：修好之后又有人报，是修复没生效或者是另一个问题，不能当「已知」挂上去
+        （12-07：「弹窗没跟着收起」「点空白收岛」都挂到了前一天修好关掉的 #1524，自动驾驶就再也不管了）。
+        不计划处理（not_planned）关掉的照挂：那是「之前决定不做」，对上了有用。"""
+        if not issue or issue.get("state") != "closed" or (issue.get("state_reason") or "completed") != "completed":
+            return False
+        from .fuyu import _ts
+        closed = _ts(issue.get("closed_at"))
+        return bool(closed) and closed < float(ts or 0)
+
+    def _unlink_fixed_before(self) -> int:
+        """以前查重挂错的：自动对上（不是 /fix、/issue 开的）、还没交给自动驾驶、对上的 issue 在反馈出现前就修好关了 →
+        摘掉，回到「新」，让自动驾驶重新分诊。返回摘了几条。"""
+        issues = getattr(self.fuyu, "issues", None) or {}
+        n = 0
+        with self._lock:
+            for it in self.items:
+                num = it.get("issue")
+                if (not num or it.get("status") != "known" or float(it.get("issue_score") or 0) >= 1
+                        or it.get("autopilot") or not self._fixed_before(issues.get(num), it.get("first_seen") or 0)):
+                    continue
+                it["issue"], it["status"], it["unlinked_from"] = None, "new", num
+                it.pop("issue_score", None)
+                n += 1
+            if n:
+                self._save()
+        if n:
+            log.warning("群反馈：%d 条挂在早就修好关掉的 issue 上，已摘掉重新分诊", n)
+        return n
+
     def _match(self, items: list[dict]) -> None:
         """给还没对应 issue 的 bug / 建议找 GitHub 上的同一个 issue：字面相似挑候选，模型判断是不是同一件事。"""
         items = [i for i in items if i["category"] != "question" and i["status"] != "ignored" and not i.get("issue")]
         if not self.fuyu or not items:
             return
         try:
-            cands = {i["id"]: self._candidates(i) for i in items}
+            cands = {i["id"]: [c for c in self._candidates(i) if not self._fixed_before(c[1], i.get("first_seen") or 0)]
+                     for i in items}
         except Exception as e:
             log.warning("反馈查重失败：%s", e)
             return

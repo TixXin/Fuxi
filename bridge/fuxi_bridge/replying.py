@@ -58,6 +58,27 @@ def tidy_bubbles(bubbles: list[str], group: bool) -> list[str]:
     return out
 
 
+# 先应过「看到了，翻下资料马上回你」：正式回答开头别再「看到了 / 收到」一遍（12-07 李斯文那条连着两句「看到了」）
+_ACK_ECHO = re.compile(r"^\s*(?:@\S+\s*)?(?:看到了|收到了?|好的?)[，,。！!～~\s]*")
+
+
+def strip_ack_echo(resp: dict) -> dict:
+    """先应过一声之后，去掉正式回答第一句开头的「看到了」「收到」。去掉后没剩下字就原样不动。"""
+    bubbles = list(resp.get("bubbles") or ([resp["reply"]] if resp.get("reply") else []))
+    if resp.get("action") != "reply" or not bubbles:
+        return resp
+    rest = _ACK_ECHO.sub("", bubbles[0], count=1)
+    if rest == bubbles[0] or not rest.strip():
+        return resp
+    bubbles[0] = rest
+    out = dict(resp)
+    if resp.get("bubbles"):
+        out["bubbles"] = bubbles
+    else:
+        out["reply"] = rest
+    return out
+
+
 THUMB_ONLY = "只收到缩略图，原图还没下载下来，看不清细节；别猜图里有什么，请对方说下截图里是什么或再发一次原图"
 
 
@@ -241,6 +262,7 @@ class ReplyMixin:
             self.sent_times.append((time.time(), chat))
             job = self.send(SendJob(chat=chat, text=random.choice(ACK_TEXTS), at=name, source="bot"))
             if job.ok:
+                t.acked = True
                 self.slow_acks = int(getattr(self, "slow_acks", 0) or 0) + 1
                 log.info("%s 的 %s 等了 %d 秒还没回复，先应了一声", self.name_of(chat), name, wait)
             else:
@@ -248,6 +270,7 @@ class ReplyMixin:
 
         t = threading.Timer(delay, fire)
         t.daemon = True
+        t.acked = False
         t.start()
         return t
 

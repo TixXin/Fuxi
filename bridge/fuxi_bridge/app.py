@@ -27,6 +27,7 @@ import time
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, outage, relogin
+from . import replying
 from . import faqgrow, jobs, moderation, owneranswers, profiles, research, selfcheck, sending, survey, testers, tips, watch
 from .allow import AllowList
 from .assist import AssistMixin
@@ -484,6 +485,26 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         if job.error:
             log.error("遥控回报发送失败（%s）：%s", reply_to, job.error)
 
+    def _owner_agent_to_dm(self, chat: str, payload: dict, reply: str) -> str:
+        """主人在用户群里 @ 浮汐办事（查反馈、看自动驾驶、派 Mac……）：结果私聊主人，群里只回一句。
+        12-07 主人在群里说「总结下刚才的私发给我」，反馈列表连同 /fix 用法、自动驾驶状态整段发在了群里。"""
+        masters = getattr(self, "masters", None) or []
+        sender = payload.get("sender_id") or payload.get("user_id") or ""
+        owner = sender if sender in masters else self.owner_chat()
+        if not owner:
+            return reply
+        text = self._card_reply(owner, f"（你在「{self.name_of(chat)}」@ 我的，结果私聊给你）\n{reply}")
+        job = self.send(SendJob(chat=owner, text=text, source="control"))
+        if not job.ok:
+            log.warning("主人在群里交代的事，结果私聊没发出去（%s），只在群里说一声", job.error)
+            return "办好了，但结果私聊没发出去，你私聊我再问一次"
+        # 要主人确认的（合并预览、派 Mac、发 beta……）跟着挪到私聊：主人在私聊回「好」才接得住
+        pend = getattr(getattr(self, "owner_agent", None), "pending", None)
+        if isinstance(pend, dict) and chat in pend:
+            pend[owner] = pend.pop(chat)
+            return "好，私聊你了，要确认的在私聊回我"
+        return "好，私聊你了"
+
     def _is_user_group(self, chat: str) -> bool:
         """反馈群或产品助手群（有群友在的公开群）。"""
         try:
@@ -849,6 +870,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             agent = getattr(self, "owner_agent", None)
             if agent is not None and not boot_catchup:
                 agent_reply = agent.maybe_handle(chat, payload, batch=batch)
+                if agent_reply is not None and chat.endswith("@chatroom") and self._is_user_group(chat):
+                    agent_reply = self._owner_agent_to_dm(chat, payload, agent_reply)
                 if agent_reply is not None:
                     agent_reply = self._card_reply(chat, agent_reply)
                     ch = getattr(self, "_control_hashes", None)
@@ -892,6 +915,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             finally:
                 if ack is not None:
                     ack.cancel()
+            if ack is not None and getattr(ack, "acked", False):
+                resp = replying.strip_ack_echo(resp)
             sticker = resp.get("sticker") or None   # 内核已为这次回复预留的表情包任务
             resp = self._guard_promise(chat, payload, resp, turn_at)
             delivered = False

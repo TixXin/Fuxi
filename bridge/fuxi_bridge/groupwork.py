@@ -10,7 +10,7 @@ import re
 import threading
 import time
 
-from . import feedback, fuyu, images, mediaread, outreach
+from . import cards, feedback, fuyu, images, mediaread, outreach
 from .messages import Message
 from .sending import PRIO_REPLY, SendJob, _h
 
@@ -499,21 +499,71 @@ class GroupWorkMixin:
                 log.warning("反馈摘要没发出去：%s", job.error)
         if group_due:
             fb.mark("group", now)
-            text = fb.group_summary(feedback._day(now))
-            if not text:
-                log.info("群反馈：今天没有反馈，不发群小结")
-                return
-            day = feedback._day(now)
-            chats = {c for i in fb.items if feedback._day(i["last_seen"]) == day for c in i["chats"]}
-            for chat in sorted(chats):
-                if not self.is_feedback_group(chat) or not self._allowed_chat(chat):
-                    continue
-                job = self.send(SendJob(chat=chat, text=text, source="control"))
+            self.post_group_summary(now)
+
+    def _summary_card_png(self, day: str) -> tuple[str, str]:
+        """群小结画成仿版本更新分享图的卡片：(图片路径, 配图那句话)；关了、画不出、存不下返回 ("", "")。"""
+        if not self.cfg.get("group_summary_card"):
+            return "", ""
+        md, caption, total = self.feedback.group_summary_card(day)
+        if not md:
+            return "", ""
+        y, m, d = day.split("-")
+        try:
+            png = cards.render(md, "今日反馈小结", f"{y} 年 {int(m)} 月 {int(d)} 日 · 共 {total} 条",
+                               "浮汐整理 · 不带人名", "有问题随时 @浮汐", kicker="浮汐 · 群反馈")
+        except Exception as e:
+            log.warning("群小结画卡片失败，改发文字：%s", e)
+            return "", ""
+        if not png:
+            log.warning("群小结画不成卡片（没字体或太长），改发文字")
+            return "", ""
+        root = getattr(self, "cards_dir", "") or os.path.join(os.environ.get("FUXI_STATE_DIR", "/state"), "cards")
+        try:
+            return cards.save(root, "group-summary", png), caption
+        except OSError as e:
+            log.warning("群小结卡片存盘失败，改发文字：%s", e)
+            return "", ""
+
+    def post_group_summary(self, now: float | None = None) -> str:
+        """把当天小结发到当天有反馈的反馈群：先发分享图再配一句话（设置「群小结发分享图」），
+        图画不出、发不出就发文字版。到点自动发和主人补发（/反馈 小结 发群、私聊「补发群小结」、POST /feedback/group_summary）共用。"""
+        now = now or time.time()
+        fb = self.feedback
+        day = feedback._day(now)
+        text = fb.group_summary(day)
+        if not text:
+            log.info("群反馈：今天没有反馈，不发群小结")
+            return "今天还没有反馈，没发群小结。"
+        chats = [c for c in sorted({c for i in fb.items if feedback._day(i["last_seen"]) == day for c in i["chats"]})
+                 if self.is_feedback_group(c) and self._allowed_chat(c)]
+        if not chats:
+            return "今天的反馈都不在可发的反馈群里，没发群小结。"
+        png, caption = self._summary_card_png(day)
+        sent, failed = [], []
+        for chat in chats:
+            ok, how = False, "文字"
+            if png:
+                job = self.send(SendJob(chat=chat, image=png, source="control"))
                 if job.ok:
-                    self.outreach.bot_posted(chat, now)
-                    log.info("群小结已发到 %s", self.name_of(chat))
+                    ok, how = True, "分享图"
+                    cap = self.send(SendJob(chat=chat, text=caption, source="control"))
+                    if not cap.ok:
+                        log.warning("群小结配图文字没发到 %s：%s", self.name_of(chat), cap.error)
                 else:
-                    log.warning("群小结没发到 %s：%s", self.name_of(chat), job.error)
+                    log.warning("群小结分享图没发到 %s（%s），改发文字", self.name_of(chat), job.error)
+            if not ok:
+                job = self.send(SendJob(chat=chat, text=text, source="control"))
+                ok = job.ok
+            if ok:
+                self.outreach.bot_posted(chat, now)
+                sent.append(f"{self.name_of(chat)}（{how}）")
+                log.info("群小结已发到 %s（%s）", self.name_of(chat), how)
+            else:
+                failed.append(self.name_of(chat))
+                log.warning("群小结没发到 %s：%s", self.name_of(chat), job.error)
+        out = f"群小结已发到 {'、'.join(sent)}" if sent else "群小结没发出去"
+        return out + (f"；没发到：{'、'.join(failed)}" if failed else "") + "。"
 
     AGENT_LATE = 2 * 3600
 

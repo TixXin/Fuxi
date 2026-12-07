@@ -425,6 +425,8 @@ class Control:
             return b.feedback.digest(since=time.time() - 86400)
         if cmd in ("小结", "summary"):
             return b.feedback.group_summary() or "今天还没有反馈，今晚不会发群小结。"
+        if re.sub(r"\s+", "", cmd) in ("小结发群", "补发小结", "summarysend"):
+            return b.post_group_summary()
         groups = b.cfg.get("feedback_groups")
         head = (f"反馈群：{'、'.join(groups)}；{b.feedback.brief()}\n{getattr(b, 'profiles', None) and b.profiles.brief() or ''}\n" if groups
                 else "还没设置反馈群（/set 反馈群 群名）\n")

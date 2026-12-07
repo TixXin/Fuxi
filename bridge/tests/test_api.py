@@ -98,6 +98,11 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "no", "ref": "71 72"})[0], 400)
         self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "no"})[0], 400)
 
+    def test_feedback_group_summary_resend(self):
+        self.b.post_group_summary.return_value = "群小结已发到 反馈群（分享图）。"
+        code, body = self.req("POST", "/feedback/group_summary", {})
+        self.assertEqual((code, body["result"]), (200, "群小结已发到 反馈群（分享图）。"))
+
     def test_send_sync_with_template(self):
         self.b.templates.put("问候", "{who}，在吗")
         code, body = self.req("POST", "/send", {"to": "阿青", "template": "问候", "vars": {"who": "阿青"}})

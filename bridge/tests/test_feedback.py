@@ -202,6 +202,23 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("农历", self.f.group_summary("2026-11-24"))
         self.assertEqual(self.f.group_summary("2026-11-25"), "", "没有反馈不发")
 
+    def test_group_summary_card_matches_text_numbering(self):
+        md, caption, total = self.f.group_summary_card("2026-11-24")
+        self.assertEqual(total, 3)
+        self.assertIn("**已修好 1 · 已解答 1 · 已记录 1**", md)
+        self.assertIn("## 问题 · 1 条\n1. 设置页闪退\n  - 已在 v0.3.13 修复，更新到最新版即可", md)
+        self.assertIn("## 提问 · 1 条\n3. 怎么关开机自启\n  - 已在群里解答", md, "编号和文字版一致")
+        self.assertTrue(caption.startswith("【今日反馈小结】11月24日：今天 3 条反馈都记下了"))
+        for secret in ("小明", "小红", "#1234", "issue", "旧问题"):
+            self.assertNotIn(secret, md + caption)
+        self.assertEqual(self.f.group_summary_card("2026-11-25"), ("", "", 0))
+        from fuxi_bridge import cards
+        if cards._font_path():
+            secs = cards.sections(md)
+            self.assertEqual([s["title"] for s in secs], ["", "问题 · 1 条", "建议 · 1 条", "提问 · 1 条", "谢谢大家"])
+            self.assertEqual(secs[1]["body"], [("li0", "1. 设置页闪退"), ("li1", "已在 v0.3.13 修复，更新到最新版即可")])
+            self.assertTrue(cards.render(md, "今日反馈小结", kicker="浮汐 · 群反馈").startswith(b"\x89PNG"))
+
     def test_detail_and_listing(self):
         d = self.f.detail(1)
         self.assertIn("反馈人：小明、小红", d)
@@ -238,6 +255,7 @@ class WiringTest(unittest.TestCase):
         b.allowlist = mock.Mock(items=["g@chatroom"])
         b._allowed_chat = lambda c: c == "g@chatroom"
         b.send = mock.Mock(return_value=mock.Mock(ok=True, error=""))
+        b.cards_dir = os.path.join(d, "cards")
         model = FakeModel(json.dumps({"items": [{"ref": None, "category": "bug", "title": "设置页闪退",
                                                  "messages": [1], "answered": False}]}),
                           json.dumps({"matches": [{"id": 1, "issue": 1234}]}))
@@ -277,11 +295,42 @@ class WiringTest(unittest.TestCase):
         self.assertIn("FB-1 [问题] 设置页闪退", job.text)
         b._feedback_tick(now=DAY + 12 * 3600 + 90)
         self.assertEqual(b.send.call_count, 1, "一天只发一次")
-        b._feedback_tick(now=DAY + 20 * 3600 + 30)            # 晚上：群小结发到反馈群
+        b.cfg.set("group_summary_card", False)
+        b._feedback_tick(now=DAY + 20 * 3600 + 30)            # 晚上：群小结发到反馈群（关了分享图：文字版）
         job = b.send.call_args.args[0]
         self.assertEqual(job.chat, "g@chatroom")
         self.assertIn("设置页闪退 —— 已在 v0.3.13 修复", job.text)
         self.assertNotIn("小明", job.text)
+
+    def test_summary_goes_out_as_share_card_then_caption(self):
+        from fuxi_bridge import cards
+        b = self.b
+        b._collect([self.msg(1, "设置页一点就闪退")])
+        b.feedback.classify(DAY + 12 * 3600)
+        if not cards._font_path():
+            self.skipTest("没有中文字体")
+        b.send.reset_mock()
+        res = b.post_group_summary(now=DAY + 20 * 3600 + 30)
+        jobs = [c.args[0] for c in b.send.call_args_list]
+        self.assertEqual([(j.chat, bool(j.image)) for j in jobs], [("g@chatroom", True), ("g@chatroom", False)])
+        self.assertTrue(jobs[0].image.endswith(".png"))
+        self.assertTrue(jobs[1].text.startswith("【今日反馈小结】11月24日：今天 1 条反馈都记下了"))
+        self.assertIn("浮屿用户交流群（分享图）", res)
+        self.assertIsNone(b.feedback.meta.get("group_day"), "补发不改「今天已发过」的记录")
+        b.outreach.bot_posted.assert_called_once()
+
+        b.send.reset_mock()
+        b.send.side_effect = lambda job: self.mock.Mock(ok=not job.image, error="图片发送失败" if job.image else "")
+        res = b.post_group_summary(now=DAY + 20 * 3600 + 60)
+        jobs = [c.args[0] for c in b.send.call_args_list]
+        self.assertEqual([bool(j.image) for j in jobs], [True, False], "图发不出去改发文字版")
+        self.assertIn("设置页闪退 —— 已在 v0.3.13 修复", jobs[1].text)
+        self.assertIn("（文字）", res)
+
+    def test_owner_command_resends_summary(self):
+        self.b.post_group_summary = self.mock.Mock(return_value="群小结已发到 浮屿用户交流群（分享图）。")
+        self.assertEqual(self.c.feedback("小结 发群"), "群小结已发到 浮屿用户交流群（分享图）。")
+        self.assertEqual(self.c.feedback("补发小结"), "群小结已发到 浮屿用户交流群（分享图）。")
 
     def test_no_groups_no_work(self):
         self.b.cfg.set("feedback_groups", "")

@@ -1373,26 +1373,77 @@ class Feedback:
             out.append(f"\n（上次整理出错：{self.meta['last_error']}）")
         return "\n".join(out)
 
-    def group_summary(self, day: str | None = None) -> str:
-        """给群里的当天小结；没有反馈返回空串（不发）。"""
-        day = day or _day()
+    SUMMARY_THANKS = "有问题或想法随时在群里说，@我也行，我 24 小时在线，都会整理给作者。"
+
+    def _summary_rows(self, day: str) -> list[tuple[str, list[tuple[str, str]]]]:
+        """当天小结的内容：[(分类, [(标题, 给群里看的进度), …]), …]，空列表 = 当天没有反馈。"""
         items = [i for i in self.items if i["status"] != "ignored"
                  and (_day(i["first_seen"]) == day or _day(i["last_seen"]) == day)]
-        if not items:
-            return ""
-        m, d = day[5:7].lstrip("0"), day[8:10].lstrip("0")
-        out = [f"【今日反馈小结】{m}月{d}日", f"今天大家提了 {len(items)} 条反馈，都已经记下来了："]
-        n = 0
+        rows = []
         for cat, zh in CATEGORIES.items():
             group = [i for i in items if i["category"] == cat]
-            if not group:
-                continue
+            if group:
+                rows.append((zh, [(i["title"], self.public_state(i)) for i in group]))
+        return rows
+
+    @staticmethod
+    def _md_day(day: str) -> str:
+        return f"{day[5:7].lstrip('0')}月{day[8:10].lstrip('0')}日"
+
+    def group_summary(self, day: str | None = None) -> str:
+        """给群里的当天小结（文字版）；没有反馈返回空串（不发）。"""
+        day = day or _day()
+        rows = self._summary_rows(day)
+        if not rows:
+            return ""
+        total = sum(len(g) for _, g in rows)
+        out = [f"【今日反馈小结】{self._md_day(day)}", f"今天大家提了 {total} 条反馈，都已经记下来了："]
+        n = 0
+        for zh, group in rows:
             out.append(f"\n{zh}")
-            for i in group:
+            for t, state in group:
                 n += 1
-                out.append(f"{n}. {i['title']} —— {self.public_state(i)}")
-        out.append("\n谢谢大家！有问题或想法随时在群里说，@我也行，我 24 小时在线，都会整理给作者。")
+                out.append(f"{n}. {t} —— {state}")
+        out.append("\n谢谢大家！" + self.SUMMARY_THANKS)
         return "\n".join(out)
+
+    @staticmethod
+    def _state_bucket(state: str) -> str:
+        if state == "已在群里解答":
+            return "已解答"
+        if state == "正在处理中":
+            return "处理中"
+        if "跟进" in state:
+            return "跟进中"
+        if state.startswith(("已修", "已在 v")):
+            return "已修好"
+        return "已记录"
+
+    def group_summary_card(self, day: str | None = None) -> tuple[str, str, int]:
+        """群小结画成分享图用：(卡片 Markdown, 配图的一句话, 条数)；没有反馈返回 ("", "", 0)。
+        每条标题一行、进度缩进一行；开头一行按进度归类计数。编号和文字版一致，群友说「第 5 条」能对上。"""
+        day = day or _day()
+        rows = self._summary_rows(day)
+        if not rows:
+            return "", "", 0
+        total = sum(len(g) for _, g in rows)
+        counts: dict[str, int] = {}
+        for _, group in rows:
+            for _, state in group:
+                b = self._state_bucket(state)
+                counts[b] = counts.get(b, 0) + 1
+        tally = " · ".join(f"{k} {counts[k]}" for k in ("已修好", "处理中", "跟进中", "已解答", "已记录") if counts.get(k))
+        lines = [f"今天大家提了 {total} 条反馈，都已经记下来了。", f"**{tally}**"]
+        n = 0
+        for zh, group in rows:
+            lines += ["", f"## {zh} · {len(group)} 条"]
+            for t, state in group:
+                n += 1
+                lines += [f"{n}. {t}", f"  - {state}"]
+        lines += ["", "## 谢谢大家", self.SUMMARY_THANKS]
+        caption = (f"【今日反馈小结】{self._md_day(day)}：今天 {total} 条反馈都记下了，各条进度见上图。"
+                   "有问题或想法随时在群里说，@我也行。")
+        return "\n".join(lines), caption, total
 
     def due(self, kind: str, at: str, now: float | None = None) -> bool:
         """kind = digest / group：今天到点了、还没发过、也没晚太久。"""

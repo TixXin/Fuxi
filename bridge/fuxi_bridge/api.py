@@ -400,6 +400,12 @@ def serve(bridge: "Bridge") -> None:
                     return self._json(200, {"ok": True, "status": it["status"], "ignored": bool(it.get("ignored"))})
                 except JobError as e:
                     return self._json(e.code, {"ok": False, "error": str(e)})
+            if path == "/feedback/group_summary":
+                try:
+                    res = bridge.post_group_summary()
+                except Exception as e:
+                    return self._json(502, {"ok": False, "error": str(e)})
+                return self._json(200, {"ok": True, "result": res})
             if path == "/feedback/classify":
                 try:
                     res = bridge.feedback.classify(__import__("time").time() + 31)

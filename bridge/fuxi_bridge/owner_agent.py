@@ -161,6 +161,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 - schedule_send: {"chat":"群名或联系人","at":"YYYY-MM-DD HH:MM 或 HH:MM","text":"要发的内容"} — 安排一条定时消息
 - announce_status: {"query":""} — 查浮屿发版公告（发版时自动发到群里的分享图和更新说明）的记录：发没发出去、失败原因、是否在排队；query 写版本号（如 0.3.15-beta.4）或留空看最近几条
 - announce_resend: {"query":""} — 重发发送失败或过期的发版公告；query 写版本号或 key，留空 = 最近一条没发出去的
+- group_summary_send: {} — 把今天的反馈小结（分享图 + 一句话）现在发到今天有反馈的反馈群；主人说「补发群小结 / 小结再发一次」时用（先给主人确认）
 - autopilot_status: {} — 查反馈自动驾驶的进度（在修什么、出了哪些 PR、今天合并 / 发版情况）和 Mac/Win 远程 agent 会话状态
 - autopilot_why: {"ref":"FB-51 或 GH-1474 或编号","query":""} — 主人问「为什么没修 / 为什么不做 / 为什么这么分诊 / 卡在哪」某条反馈或 issue 时用：列出分诊结论、闸门理由、决策代理和合并的决定、CI 情况；只提主题词时 ref 留空填 query
 - autopilot_beta: {} — 让自动驾驶立即发一班浮屿 beta（先给主人确认）
@@ -208,7 +209,7 @@ TOOL_TITLES = {
     "fuyu_sync": "浮屿仓库", "community_sync": "插件市场", "fuyu_status": "进度查询", "pr_merge": "合并 PR",
     "remote_start": "远程会话", "remote_followup": "远程会话", "remote_close": "远程会话", "system_status": "运行状态",
     "setting_get": "设置", "setting_set": "设置", "pause_bot": "运行状态", "schedule_send": "定时消息",
-    "announce_status": "发版公告", "announce_resend": "发版公告", "autopilot_status": "自动驾驶",
+    "announce_status": "发版公告", "announce_resend": "发版公告", "group_summary_send": "群小结", "autopilot_status": "自动驾驶",
     "autopilot_why": "处理经过", "autopilot_beta": "发 beta", "research": "联网调研",
 }
 
@@ -1136,6 +1137,14 @@ class OwnerAgent:
                 "fn": lambda _k=key: self._announce_resend(_k),
             }
             return f"【确认】{b.announcer.describe(it)}\n\n即将{desc}。回复「好 / 确认 / y」执行，回「取消」放弃。"
+
+        if tool == "group_summary_send":
+            preview = b.feedback.group_summary()
+            if not preview:
+                return "今天还没有反馈，没有群小结可发。"
+            desc = "把今天的反馈小结现在发到反馈群（分享图 + 一句话）"
+            self.pending[chat] = {"at": time.time(), "desc": desc, "fn": lambda: b.post_group_summary()}
+            return f"【确认】{preview}\n\n即将{desc}。回复「好 / 确认 / y」执行，回「取消」放弃。"
 
         # ---- Group F: 联网调研（建任务，Mac 跑完私发） ----
         if tool == "research":

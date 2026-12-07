@@ -1576,9 +1576,14 @@ class Autopilot:
                 if not is_gh:
                     self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 被关掉了，没合并。要重做回 /做 {ref}。", now, kind="info")
+            elif ev == "hands_off":
+                # 别的会话或人正在这个 PR 分支上推（12-07 统管给 #1621 推合并提交）：不自动 rebase、不自动修 CI
+                on = bool(body.get("on", True))
+                ap = self._set(it, hands_off=now if on else None, hands_off_by=_clip(body.get("by"), 60) if on else None,
+                               **({"rebase_due": False, "ci_fix_due": False} if on else {}))
             elif ev == "ci_failed":
                 rounds = int(self.ap(it).get("ci_rounds") or 0)
-                due = rounds < CI_FIX_MAX and self.mode() != "off"
+                due = rounds < CI_FIX_MAX and self.mode() != "off" and not self.ap(it).get("hands_off")
                 ap = self._set(it, ci_failed_at=now, ci_failed=_clip(body.get("checks"), 300), ci_fix_due=due)
                 tail = (f"Mac 自动处理第 {rounds + 1} 轮（决策 agent 判断是重跑还是改代码）。" if due
                         else f"已经自动处理 {rounds} 轮还没过，要人看一下。")
@@ -1601,7 +1606,7 @@ class Autopilot:
                                  f"{ap.get('pr_url', '')}\n要人看一下。", now)
             elif ev == "conflict_detected":
                 rounds = int(self.ap(it).get("rebase_rounds") or 0)
-                due = rounds < REBASE_MAX and self.mode() != "off"
+                due = rounds < REBASE_MAX and self.mode() != "off" and not self.ap(it).get("hands_off")
                 ap = self._set(it, conflict_at=now, rebase_due=due, **({} if due else {"merge_hold": True}))
                 if due:
                     self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 与最新 main 产生冲突，Mac 自动排入沙盒 Rebase 消解。",
@@ -2444,6 +2449,8 @@ class Autopilot:
         if ap.get("stage") == "running":
             return f"{code} 已经在修了" + ("（在 Orca 里）。" if self.is_orca(ap) else "。")
         if ap.get("stage") == "pr":
+            if ap.get("hands_off"):
+                return f"{code} 的 PR #{ap.get('pr')} 现在由 {ap.get('hands_off_by') or '别的会话'} 在改，浮汐不碰这个分支。"
             if ap.get("rebase_error") and not ap.get("rebasing") and not ap.get("rebase_due") and self.mode() != "off":
                 return self._retry_rebase(it, raw_note, now)
             return f"{code} 已经出了 draft PR #{ap.get('pr')}，要重做先在 GitHub 上关掉它。"

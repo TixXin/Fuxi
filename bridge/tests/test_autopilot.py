@@ -675,6 +675,22 @@ class GitHubIssueTest(unittest.TestCase):
         b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.11", "items": [], "external": True}, now=NOW + 4000)
         self.assertEqual(b.autopilot.queue(NOW + 4100)["beta_seen_tag"], "v0.3.16-beta.11")
 
+    def test_hands_off_blocks_auto_rebase_and_ci_fix(self):
+        """12-07 统管要给 #1621 推合并提交、修复会话也在推：守护进程别再自动 rebase、修 CI 把它们冲掉。"""
+        b = FakeBridge([item(72)])
+        b.cfg.set("autopilot_mode", "beta")
+        b.autopilot.record(72, {"event": "pr", "pr": 1621, "url": "https://x/1621"}, now=NOW)
+        b.autopilot.record(72, {"event": "hands_off", "by": "统管"}, now=NOW + 10)
+        b.autopilot.record(72, {"event": "ci_failed", "checks": "lint"}, now=NOW + 20)
+        b.autopilot.record(72, {"event": "conflict_detected"}, now=NOW + 30)
+        ap = b.feedback.get(72)["autopilot"]
+        self.assertFalse(ap.get("ci_fix_due"))
+        self.assertFalse(ap.get("rebase_due"))
+        self.assertIn("统管", b.autopilot.approve("72"))
+        b.autopilot.record(72, {"event": "hands_off", "on": False}, now=NOW + 40)
+        b.autopilot.record(72, {"event": "ci_failed", "checks": "lint"}, now=NOW + 50)
+        self.assertTrue(b.feedback.get(72)["autopilot"].get("ci_fix_due"))
+
     def test_reviewed_sha_exposed_and_updated_for_feedback_item(self):
         b = FakeBridge([item(51)])
         b.autopilot.record(51, {"event": "pr", "pr": 1440, "auto_merge": True, "reviewed_sha": "aaa111"}, now=NOW)

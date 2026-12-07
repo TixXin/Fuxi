@@ -1,7 +1,9 @@
 """微信 ↔ 电脑端 Claude Code 实时多轮遥控中继：
   - 服务器侧（fuxi-bridge）保存活跃会话与待发任务队列，提供长轮询接口给本机守护进程（Mac / Win）秒级领取；
   - 主人通过私聊或群里 @浮汐 发起任务（如「把最新的 PR 看下，把看法私发我」），结果统一私发给主人；
-  - 会话活跃期间，主人在私聊里的后续回复自动透传给同一 claude session（--resume）继续执行；
+  - 会话活跃期间，主人私聊点名会话（#R5）、引用会话的回复、或浮汐发给他的上一条就是会话的回复 / 进度时，
+    才直接透传给同一 claude session（--resume）；其余交给主人助手的路由判断（见 owner_agent.remote_direct）；
+  - 主人点名的模型 / 强度（「用 claude fable5.2 xhigh 跑」）随 run 命令下发，Mac 端用 --model / --effort 跑；
   - 支持运行中排队、随时打断（停一下 / /stop）、手机发图透传、2 小时空闲自动退出、退出时精准关闭 Ghostty 窗。
   - 长回复（≥600 字或 ≥8 个列表/标题行）由 Mac 端渲染成分享图风格的卡片（card_png_b64），这里发图 + 一句结论；
     图发不出去或没带图时照旧分段发文字。
@@ -16,9 +18,10 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from typing import TYPE_CHECKING
 
-from .sending import SendJob, _h
+from .sending import SendJob, _h, _squash
 
 if TYPE_CHECKING:
     from .app import Bridge
@@ -111,13 +114,53 @@ def decode_card(card_png_b64: str) -> bytes | None:
     return data
 
 
-# 只读会话里主人发话要动手（改代码、提交、开 / 合 PR、发版）：后面几轮改成读写
+# 只读会话里主人发话要动手（改代码、提交、开 / 合 PR、部署、发版）：后面几轮改成读写。
+# 12-07 #R6 审完 PR 主人回「先合 再改」没认出来，Claude 说只读不许合并
 WRITE_GO_RE = re.compile(
     r"按你(?:的)?(?:推荐|建议|说)的?(?:来|办|做)|就这么(?:办|做|来)|开始吧|开工|开干|动手|改吧|修吧|做吧|"
-    r"开发|实现|改代码|写代码|修复|修好|落地|提\s*PR|开\s*PR|合并|合了|合进去|部署|发\s*beta|发版")
+    r"开发|实现|改代码|写代码|修复|修好|落地|提\s*PR|开\s*PR|合并|合了|合吧|合掉|合一下|合进去|先合|"
+    r"再改|接着改|继续改|部署|上线|安装|装上|配置|提交|推送|push|commit|发\s*beta|发版", re.I)
 ASKING_RE = re.compile(r"[?？]|吗|为什么|为啥|怎么|是不是|能不能|要不要|会不会")
 UPGRADE_NOTE = ("【维护者已授权：从这一轮起改为读写协作模式，可以改代码、commit、push、开 PR；"
                 "合并、发版、部署只做维护者这句话里明确要求的】\n")
+
+# 主人点名的模型和强度（12-07 #R4「在 mac 用 claude fable5.2 xhigh 跑起来」：Mac 端没传，跑的是默认模型）
+MODEL_DEFAULTS = {"fable": "claude-fable-5-2", "opus": "claude-opus-5-5",
+                  "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
+MODEL_RE = re.compile(r"(?<![a-z])(fable|opus|sonnet|haiku)[\s-]*([4-9](?:[.\-]\d{1,2})?)?(?!\d)", re.I)
+# 从主人原话里认模型要有个「用 / 跑 / claude」之类的引子，免得「看下 opus 相关的 PR」也当成点名
+MODEL_CUE_RE = re.compile(r"(?:用|跑|换成?|切到|模型|model|claude)[\s:：-]*(?:claude[\s-]*)?$", re.I)
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORT_RE = re.compile(r"(?<![a-z])(xhigh|x-high|low|medium|high|max)(?![a-z])", re.I)
+EFFORT_CUE_RE = re.compile(r"(?:fable|opus|sonnet|haiku|claude|effort|强度|思考|推理)[^\n]{0,16}$", re.I)
+# 主人点名会话：「#R5」「#r5」「R5」（编号要对上当前会话）
+SESSION_TAG_RE = re.compile(r"(?<![A-Za-z0-9])#?[Rr](\d+)(?!\d)")
+
+
+def parse_model(text: str, cue: bool = True) -> str:
+    """「fable5.2」「Opus」「claude-sonnet-5-5」→ claude CLI 的 --model 全名；认不出返回空串。
+    cue=True（从主人原话里认）时前面要有「用 / 跑 / claude」这类引子。"""
+    s = text or ""
+    for m in MODEL_RE.finditer(s):
+        if cue and not MODEL_CUE_RE.search(s[max(0, m.start() - 12):m.start()]):
+            continue
+        fam, ver = m.group(1).lower(), m.group(2) or ""
+        return f"claude-{fam}-" + re.sub(r"[.\-]", "-", ver) if ver else MODEL_DEFAULTS[fam]
+    return ""
+
+
+def parse_effort(text: str, cue: bool = True) -> str:
+    """「xhigh」「max」→ --effort 档位（low / medium / high / xhigh / max）；cue=True 时要跟在模型名、强度这类词后面。"""
+    s = text or ""
+    for m in EFFORT_RE.finditer(s):
+        if cue and not EFFORT_CUE_RE.search(s[max(0, m.start() - 24):m.start()]):
+            continue
+        return m.group(1).lower().replace("-", "")
+    return ""
+
+
+def model_label(model: str, effort: str) -> str:
+    return " · ".join(x for x in (model or "默认模型", effort) if x)
 
 
 class RemoteAgent:
@@ -132,6 +175,7 @@ class RemoteAgent:
         self.commands: dict[str, list[dict]] = {"mac": [], "win": []}
         self._next_id = self._load_next_id()
         self._seq = 0
+        self._said: deque[tuple[str, str]] = deque(maxlen=60)   # (会话编号, 发出去的话去空白)：认主人引用的是不是会话的回复
 
     def _meta_path(self) -> str:
         return os.path.join(self.root, "meta.json")
@@ -185,37 +229,97 @@ class RemoteAgent:
             pass
         return path
 
-    def _send_chat(self, to: str, texts: list[str], image: str = "", fallback: list[str] | None = None) -> None:
-        """依次发出；带 image 时先发图，图发不出去就把 fallback（完整文字分段）补发在前面。"""
+    def _send_chat(self, to: str, texts: list[str], image: str = "", fallback: list[str] | None = None,
+                   sid: str = "") -> None:
+        """依次发出；带 image 时先发图，图发不出去就把 fallback（完整文字分段）补发在前面。
+        sid 非空：这是会话 #sid 的回复 / 进度，发送记录里标上 origin，主人接着回时才知道他在接会话的话。"""
         ch = getattr(self.b, "_control_hashes", None)
         texts = [wechat_plain(t) for t in texts]
+        fallback = list(fallback or [])
+        origin = f"remote:{sid}" if sid else ""
+        if sid:
+            with self._lock:
+                for t in texts + fallback:
+                    if t:
+                        self._said.append((sid, _squash(t)))
 
         def go():
             queue_texts = list(texts)
             if image:
-                job = self.b.send(SendJob(chat=to, image=image, source="control"))
+                job = self.b.send(SendJob(chat=to, image=image, source="control", origin=origin))
                 if not job.ok:
                     log.warning("远程 Agent 卡片图发送失败（%s）：%s，改发文字", to, job.error)
-                    queue_texts = [t for t in (fallback or []) if t] + queue_texts
+                    queue_texts = [t for t in fallback if t] + queue_texts
             for t in queue_texts:
                 if not t:
                     continue
                 if ch is not None:
                     ch.append(_h(t))
-                job = self.b.send(SendJob(chat=to, text=t, source="control"))
+                job = self.b.send(SendJob(chat=to, text=t, source="control", origin=origin))
                 if not job.ok:
                     log.warning("远程 Agent 回复发送失败（%s）：%s", to, job.error)
         threading.Thread(target=go, name="remote-send", daemon=True).start()
 
-    def _send_owner(self, texts: list[str], image: str = "", fallback: list[str] | None = None) -> None:
+    def _send_owner(self, texts: list[str], image: str = "", fallback: list[str] | None = None,
+                    sid: str | None = None) -> None:
+        """私发主人；sid 不给就记在当前活跃会话名下（会话的回复、进度、启动回执都走这里）。"""
         to = self.b.owner_chat() if hasattr(self.b, "owner_chat") else "filehelper"
-        self._send_chat(to, texts, image, fallback)
+        if sid is None:
+            with self._lock:
+                sid = self.active["id"] if self.active and self.active.get("status") == "active" else ""
+        self._send_chat(to, texts, image, fallback, sid=sid)
+
+    def said(self, quoted: str) -> str:
+        """主人引用的这段话是不是某个远程会话发的：是就返回会话编号，否则空串。
+        引用内容微信只给前 200 字（超出带「…」），所以按「去空白后的前 60 字是否出现在会话发过的话里」比。"""
+        key = _squash(quoted or "").rstrip("…")[:60]
+        if len(key) < 6:
+            return ""
+        with self._lock:
+            for sid, text in reversed(self._said):
+                if key in text:
+                    return sid
+        return ""
+
+    def active_info(self) -> dict | None:
+        """当前活跃会话的摘要（给主人助手判断这句话是不是给会话的）；没有返回 None。"""
+        with self._lock:
+            s = self.active
+            if not s or s.get("status") != "active":
+                return None
+            return {k: s.get(k) for k in ("id", "target", "repo", "readonly", "task", "model", "effort", "in_flight", "turns")}
+
+    def named(self, text: str) -> bool:
+        """主人这句话里点名了当前会话（#R5 / #r5 / R5）。"""
+        info = self.active_info()
+        if not info:
+            return False
+        num = str(info["id"]).lstrip("Rr")
+        return any(m.group(1) == num for m in SESSION_TAG_RE.finditer(text or ""))
+
+    def _run_cmd(self, s: dict, seq: int, prompt: str, images: list[dict] | None) -> dict:
+        return {
+            "op": "run",
+            "sid": s["id"],
+            "seq": seq,
+            "repo": s["repo"],
+            "readonly": bool(s["readonly"]),
+            "model": s.get("model") or "",
+            "effort": s.get("effort") or "",
+            "prompt": prompt,
+            "claude_session_id": s.get("claude_session_id") or "",
+            "images": images or [],
+        }
 
     # ---- 主人侧：启动 / 续接 / 打断 / 退出 ----
     def start_session(self, target: str, repo: str, prompt: str, readonly: bool = False,
-                      images: list[dict] | None = None, reply_chat: str = "") -> tuple[dict, str]:
+                      images: list[dict] | None = None, reply_chat: str = "",
+                      model: str = "", effort: str = "", task: str = "") -> tuple[dict, str]:
         target = target.lower() if target in ("mac", "win") else "mac"
         repo = (repo or self.b.cfg.get("knowledge_repo") or "TixXin/Fuyu").strip()
+        model = parse_model(model, cue=False)
+        effort = parse_effort(effort, cue=False)
+        task = " ".join((task or next((ln for ln in prompt.splitlines() if ln.strip()), "")).split())[:60]
         now = time.time()
         with self._cond:
             # 若已有旧活跃会话，先发关闭指令
@@ -232,6 +336,9 @@ class RemoteAgent:
                 "target": target,
                 "repo": repo,
                 "readonly": bool(readonly),
+                "model": model,
+                "effort": effort,
+                "task": task,
                 "reply_chat": reply_chat or "",
                 "status": "active",
                 "claude_session_id": "",
@@ -244,22 +351,14 @@ class RemoteAgent:
                 "queue": [],
             }
             self.active = sess
-            self.commands.setdefault(target, []).append({
-                "op": "run",
-                "sid": sid,
-                "seq": seq,
-                "repo": repo,
-                "readonly": bool(readonly),
-                "prompt": prompt,
-                "claude_session_id": "",
-                "images": images or [],
-            })
+            self.commands.setdefault(target, []).append(self._run_cmd(sess, seq, prompt, images))
             self._cond.notify_all()
 
         mode_label = "只读审查模式" if readonly else "读写协作模式"
         offline = self._offline_note(target, now)
-        dm = (f"已启动 {target.upper()} 远程会话 #{sid}（仓库 {repo}，{mode_label}），正在执行…\n"
-              f"后续在私聊里直接回复都会转发给电脑上的 Claude 接着做；发「停一下」打断当前轮，发「退出 agent」或「关闭终端」结束。{offline}")
+        dm = (f"已启动 {target.upper()} 远程会话 #{sid}（仓库 {repo}，{mode_label}，{model_label(model, effort)}），正在执行…\n"
+              f"接着它的回复说就会转给电脑上的 Claude；中间聊别的事要给它就带上「#{sid}」或引用它的回复。"
+              f"发「停一下」打断当前轮，发「退出 agent」或「关闭终端」结束。{offline}")
         return dict(sess), dm
 
     def last_reply_at(self) -> float:
@@ -275,10 +374,12 @@ class RemoteAgent:
             return bool(self.active and self.active.get("status") == "active")
 
     def handle_private_message(self, text: str, images: list[dict] | None = None) -> str | None:
-        """私聊直通入口：仅在存在活跃会话时接管主人私聊。"""
+        """私聊直通入口：仅在存在活跃会话时接管主人私聊（转不转由主人助手定，见 owner_agent.remote_direct）。"""
         clean = (text or "").strip()
         if not self.has_active():
             return None
+        if self.named(clean[:8]):   # 开头的「#R5」只是点名，去掉再认「停一下」「退出 agent」
+            clean = SESSION_TAG_RE.sub("", clean, count=1).lstrip(" ：:，, ").strip()
         first = clean.splitlines()[0].strip() if clean else ""
         if first and EXIT_RE.match(first):
             return self.close_active()
@@ -293,8 +394,8 @@ class RemoteAgent:
             if not s or s.get("status") != "active":
                 return "当前没有进行中的远程会话。"
             if s.get("readonly") and WRITE_GO_RE.search(prompt or "") and not ASKING_RE.search(prompt or ""):
-                # 只读会话里主人发话要动手（「按你推荐来」「开始吧」「合并」）：后面几轮改成读写，跟电脑上的 Claude 说清楚。
-                # 12-06 #R2 审完 PR 主人说「按你推荐来」，回评论、批 CI、开自动合并全被只读拦下；12-07 #R3 要开发却是只读开的
+                # 只读会话里主人发话要动手（「按你推荐来」「开始吧」「先合 再改」「部署」）：后面几轮改成读写，跟电脑上的 Claude 说清楚。
+                # 12-06 #R2 审完 PR 主人说「按你推荐来」，回评论、批 CI、开自动合并全被只读拦下；12-07 #R6「先合 再改」没认出来
                 s["readonly"] = False
                 prompt = UPGRADE_NOTE + prompt
                 log.warning("远程会话 #%s：主人要动手，只读改成读写", s["id"])
@@ -310,16 +411,7 @@ class RemoteAgent:
             s["in_flight"] = True
             s["running_since"] = now
             s["warned_long"] = False
-            self.commands.setdefault(target, []).append({
-                "op": "run",
-                "sid": sid,
-                "seq": seq,
-                "repo": s["repo"],
-                "readonly": s["readonly"],
-                "prompt": prompt,
-                "claude_session_id": s.get("claude_session_id") or "",
-                "images": images or [],
-            })
+            self.commands.setdefault(target, []).append(self._run_cmd(s, seq, prompt, images))
             self._cond.notify_all()
         offline = self._offline_note(target, now)
         img_tip = f"（附 {len(images)} 张图）" if images else ""
@@ -405,16 +497,7 @@ class RemoteAgent:
                 nxt = s["queue"].pop(0)
                 s["in_flight"] = True
                 s["running_since"] = now
-                next_cmd = {
-                    "op": "run",
-                    "sid": sid,
-                    "seq": self._next_seq(),
-                    "repo": s["repo"],
-                    "readonly": s["readonly"],
-                    "prompt": nxt["prompt"],
-                    "claude_session_id": s.get("claude_session_id") or "",
-                    "images": nxt.get("images") or [],
-                }
+                next_cmd = self._run_cmd(s, self._next_seq(), nxt["prompt"], nxt.get("images"))
                 self.commands.setdefault(target, []).append(next_cmd)
                 self._cond.notify_all()
 
@@ -434,22 +517,22 @@ class RemoteAgent:
             image = self._save_card(sid, seq, card)
             summary = card_summary(body)
             if reply_chat:
-                self._send_chat(reply_chat, [summary] if summary else [], image, fallback=chunks)
-                self._send_owner([f"已把 {target.upper()} #{sid} 的核实结果（图片）发到「{self.b.name_of(reply_chat)}」。{footer.strip()}"])
+                self._send_chat(reply_chat, [summary] if summary else [], image, fallback=chunks, sid=sid)
+                self._send_owner([f"已把 {target.upper()} #{sid} 的核实结果（图片）发到「{self.b.name_of(reply_chat)}」。{footer.strip()}"], sid=sid)
                 return {"ok": True, "queued_next": bool(next_cmd), "delivered_group": True, "card": True}
             self._send_owner([f"{summary}{footer}" if summary else footer.strip()], image,
-                             fallback=chunks[:-1] + [chunks[-1] + footer])
+                             fallback=chunks[:-1] + [chunks[-1] + footer], sid=sid)
             return {"ok": True, "queued_next": bool(next_cmd), "card": True}
         if reply_chat and ok and chunks:
             # 发给群的结论不带主人控制尾注
-            self._send_chat(reply_chat, chunks)
-            self._send_owner([f"已把 {target.upper()} #{sid} 的核实结果发到「{self.b.name_of(reply_chat)}」。{footer.strip()}"])
+            self._send_chat(reply_chat, chunks, sid=sid)
+            self._send_owner([f"已把 {target.upper()} #{sid} 的核实结果发到「{self.b.name_of(reply_chat)}」。{footer.strip()}"], sid=sid)
             return {"ok": True, "queued_next": bool(next_cmd), "delivered_group": True}
         if chunks:
             chunks[-1] = chunks[-1] + footer
         else:
             chunks = [f"（本轮无文本输出）{footer}"]
-        self._send_owner(chunks)
+        self._send_owner(chunks, sid=sid)
         return {"ok": True, "queued_next": bool(next_cmd)}
 
     # ---- 定时巡检（空闲超时 & 单轮超时提醒） ----
@@ -491,5 +574,6 @@ class RemoteAgent:
             s = self.active
             if s and s.get("status") == "active":
                 st = "运行中" if s.get("in_flight") else "等待你回复"
-                return f"节点 {nstr}；活跃会话 #{s['id']}（{s['target']}/{s['repo']}，第 {s['turns']} 轮，{st}）"
+                return (f"节点 {nstr}；活跃会话 #{s['id']}（{s['target']}/{s['repo']}，"
+                        f"{model_label(s.get('model', ''), s.get('effort', ''))}，第 {s['turns']} 轮，{st}）")
         return f"节点 {nstr}；无活跃会话"

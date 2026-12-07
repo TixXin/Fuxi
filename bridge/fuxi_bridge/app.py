@@ -502,8 +502,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             return reply
         agent = getattr(self, "owner_agent", None)
         title = agent.card_title(chat) if agent is not None and hasattr(agent, "card_title") else ""
+        origin = agent.reply_origin(chat) if agent is not None and hasattr(agent, "reply_origin") else ""
         text = self._card_reply(owner, f"（你在「{self.name_of(chat)}」@ 我的，结果私聊给你）\n{reply}", title)
-        job = self.send(SendJob(chat=owner, text=text, source="control"))
+        job = self.send(SendJob(chat=owner, text=text, source="control", origin=origin))
         if not job.ok:
             log.warning("主人在群里交代的事，结果私聊没发出去（%s），只在群里说一声", job.error)
             return "办好了，但结果私聊没发出去，你私聊我再问一次"
@@ -582,6 +583,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             "reply_to_bot": quote.get("sender") == self.self_wxid if quote else False,
             "reply_to_name": quote.get("name", ""),
             "reply_to_user_id": quote.get("sender", ""),
+            "reply_to_text": quote.get("text", ""),
             "mentioned_names": mentioned,
             "self_names": names,
             "chat_title": self.name_of(chat) if last.is_group else "",
@@ -891,7 +893,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                     if memo_ is not None:   # 被路由接走的话内核没见过：补记，回复由发送线程按 owner-agent 补记
                         memo_.user_said(chat, payload["text"], uid=payload.get("sender_id") or "",
                                         name=payload.get("senderName") or "")
-                    self._deliver(chat, batch, {"action": "reply", "reply": agent_reply, "source": "owner-agent"}, tr, k0)
+                    origin = agent.reply_origin(chat) if hasattr(agent, "reply_origin") else ""
+                    self._deliver(chat, batch, {"action": "reply", "reply": agent_reply, "source": "owner-agent",
+                                                "origin": origin}, tr, k0)
                     return
             if seq_before is not None:
                 payload["_chat_seq"] = seq_before

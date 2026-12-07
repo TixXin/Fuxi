@@ -40,6 +40,9 @@ class SendJob:
     chat: str               # username
     text: str | None = None
     source: str = "bot"     # bot（自动回复，受限速）| reminder | api
+    # 这条是谁的话：remote:R5 = 远程会话 #R5 的回复 / 进度；空 = 其他（API /send、自动驾驶卡片、调研结果、聊天……）。
+    # 主人私聊回话时按发给他的上一条的 origin 判断他在接谁（12-07 回统管审批的「做」被 #R5 吞了）
+    origin: str = ""
     image: str | None = None
     sticker: str | None = None  # 表情包文件（按文件粘贴，GIF 保持动图）
     at: str = ""                # 群里真 @ 的对象（成员在群里的显示名）；用不上真 @ 时退回文字「@名字」
@@ -100,6 +103,17 @@ class SendingMixin:
         if job.source in ("bot", "owner-agent", "reminder"):
             return PRIO_REPLY
         return PRIO_NOTICE
+
+    def note_out(self, job: SendJob) -> None:
+        """记下发到这个会话的最后一条是谁的话（job.origin），见 last_out。"""
+        last = getattr(self, "_last_out", None)
+        if last is None:
+            last = self._last_out = {}
+        last[job.chat] = (time.time(), job.origin or "")
+
+    def last_out(self, chat: str) -> tuple[float, str]:
+        """浮汐发到 chat 的最后一条：(发出时间, origin)；没发过返回 (0, "")。"""
+        return (getattr(self, "_last_out", None) or {}).get(chat, (0.0, ""))
 
     def _note_wait(self, job: SendJob) -> None:
         waits = getattr(self, "queue_waits", None)
@@ -251,6 +265,7 @@ class SendingMixin:
             if job.image or job.sticker:
                 self.media_sent[job.chat] = time.time()
             job.ok = True
+            self.note_out(job)
             job.t_sent = time.monotonic()
             job.open_s = self.sender.last_open
             if job.verify:

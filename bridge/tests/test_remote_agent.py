@@ -40,6 +40,7 @@ def make_bridge():
 
     def fake_send(job: SendJob):
         job.ok = True
+        b.note_out(job)
         b._sent.append((job.chat, job.text))
         return job
 
@@ -276,6 +277,230 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertNotIn("退出 agent", group_msgs[0])  # 群发不带主人控制尾注
 
 
+def owner_dm(b, text, **extra):
+    """主人私聊浮汐一句（extra 可带 reply_to_bot / reply_to_text 模拟引用）。"""
+    payload = {"chat_type": "private", "sender_id": "wxid_owner", "user_id": "wxid_owner", "text": text,
+               "at_me": False, "reply_to_bot": False, "self_names": ["浮汐", "浮汐 - Fuxi"]}
+    payload.update(extra)
+    return b.agent.maybe_handle("wxid_owner", payload)
+
+
+def owner_at(b, text):
+    """主人在群里 @浮汐 - Fuxi 说一句（群名片带「- Fuxi」，12-07 #R5 就是这样开到了 Fuxi 仓库）。"""
+    return b.agent.maybe_handle("g@chatroom", {
+        "chat_type": "group", "sender_id": "wxid_owner", "user_id": "wxid_owner", "text": text,
+        "at_me": True, "reply_to_bot": False, "self_names": ["浮汐", "浮汐 - Fuxi"]})
+
+
+def route(b, obj):
+    import json
+    b.kernel.complete.return_value = json.dumps(obj, ensure_ascii=False)
+
+
+R3_WORDS = "@浮汐 - Fuxi 让 mac 调研分析然后开发插件系统的首页小组件功能（预留以后的桌面小组件入口） 当前提示词你优化下再发给 agent"
+R4_WORDS = "@浮汐 - Fuxi 把刚才满天星河提的建议 在 mac 用 claude fable5.2 xhigh 跑起来 先调研 然后交给主管 agent 审批"
+R5_WORDS = ("@浮汐 - Fuxi 我觉得现在的设置菜单 选项太多 设置项也多 要改设置得到处找 还乱 在 amc 启动 claude 调研分析 "
+            "出重新设计方案 让 Gemini 出预览页 多弄几种方案 让我选择 另外把我托管机房服务器上搭建的 frp 在 mac 上部署 "
+            "预览页出来把 访问 url 私发给我 有问题去找主管 agent 审批")
+
+
+class RemoteWriteModeTest(unittest.TestCase):
+    """12-07：#R3 要开发、#R5 要部署 frp 都开成了只读；#R6 审完 PR 主人回「先合 再改」没升级成读写。"""
+
+    def test_r3_dev_task_opens_read_write(self):
+        b = make_bridge()
+        b.remote.heartbeat("mac", "MacBookPro")
+        route(b, {"mode": "act", "calls": [{"tool": "remote_start", "args": {
+            "target": "mac", "repo": "TixXin/Fuyu", "prompt": "调研并开发插件系统的首页小组件", "readonly": True}}]})
+        owner_at(b, R3_WORDS)
+        cmd = b.remote.poll("mac", wait=0.1)[0]
+        self.assertFalse(cmd["readonly"])
+        self.assertEqual(cmd["repo"], "TixXin/Fuyu")
+
+    def test_r5_settings_redesign_with_frp_deploy_goes_to_fuyu_read_write(self):
+        b = make_bridge()
+        b.remote.heartbeat("mac", "MacBookPro")
+        # 路由没认出工具（当天就是 unsupported），走「派给 Mac」的预览
+        route(b, {"mode": "unsupported", "want": "在 Mac 上启动 Claude 调研并重新设计浮屿设置菜单（让 Gemini 出预览页），"
+                                                  "同时把托管机房服务器上搭建的 frp 部署到 Mac"})
+        prev = owner_at(b, R5_WORDS)
+        self.assertIn("- 仓库：TixXin/Fuyu", prev)
+        self.assertIn("写模式", prev)
+        self.assertNotIn("Fuxi", prev.split("- 仓库：")[1].splitlines()[0])
+        out = b.agent.maybe_handle("g@chatroom", {
+            "chat_type": "group", "sender_id": "wxid_owner", "user_id": "wxid_owner", "text": "确认",
+            "at_me": False, "reply_to_bot": False, "self_names": ["浮汐", "浮汐 - Fuxi"]})
+        self.assertIn("已交给 MAC 处理", out)
+        cmd = b.remote.poll("mac", wait=0.1)[0]
+        self.assertEqual(cmd["repo"], "TixXin/Fuyu")
+        self.assertFalse(cmd["readonly"])
+        self.assertIn("这是写任务", cmd["prompt"])
+        self.assertNotIn("- Fuxi", cmd["prompt"])
+
+    def test_read_only_session_upgrades_on_go_words_but_not_questions(self):
+        cases = [("先合 再改", True),                      # 12-07 #R6
+                 ("把 frp 在 mac 上部署一下", True),          # 12-07 #R5
+                 ("接着改", True), ("合吧", True), ("上线吧", True),
+                 ("frp 部署好了吗？", False), ("为什么建议先合", False), ("再看下第二条风险", False)]
+        for words, upgrade in cases:
+            with self.subTest(words=words):
+                b = make_bridge()
+                r = b.remote
+                r.start_session("mac", "TixXin/Fuyu", "审下 PR #1580 给结论", readonly=True)
+                c = r.poll("mac", wait=0.1)
+                r.deliver_reply("R1", c[0]["seq"], True, "建议先合再改", claude_session_id="c1")
+                r.handle_private_message(words)
+                c = r.poll("mac", wait=0.1)
+                self.assertEqual(not c[0]["readonly"], upgrade)
+                self.assertEqual(c[0]["prompt"].startswith("【维护者已授权"), upgrade)
+
+
+class RemoteModelTest(unittest.TestCase):
+    """12-07 #R4 主人说「在 mac 用 claude fable5.2 xhigh 跑起来」，Mac 端没传模型，跑的是默认模型。"""
+
+    def test_parse_model_and_effort(self):
+        self.assertEqual(ra.parse_model(R4_WORDS), "claude-fable-5-2")
+        self.assertEqual(ra.parse_effort(R4_WORDS), "xhigh")
+        self.assertEqual(ra.parse_model("让 mac 用 opus 跑"), "claude-opus-5-5")
+        self.assertEqual(ra.parse_model("换成 sonnet"), "claude-sonnet-5-5")
+        self.assertEqual(ra.parse_model("claude opus 4.8 high"), "claude-opus-4-8")
+        self.assertEqual(ra.parse_effort("claude opus 4.8 high"), "high")
+        self.assertEqual(ra.parse_model("看下 opus 相关的 PR"), "", "没说用它跑，不算点名")
+        self.assertEqual(ra.parse_effort("让 mac 看下 max 值为什么不对"), "")
+        self.assertEqual(ra.parse_model("claude-fable-5-2", cue=False), "claude-fable-5-2")
+        self.assertEqual(ra.parse_model("Fable 5.2", cue=False), "claude-fable-5-2")
+        self.assertEqual(ra.parse_model("gpt-9", cue=False), "")
+        self.assertEqual(ra.parse_effort("X-High", cue=False), "xhigh")
+        self.assertEqual(ra.parse_effort("ultra", cue=False), "")
+
+    def test_r4_model_and_effort_reach_every_run_command(self):
+        b = make_bridge()
+        b.remote.heartbeat("mac", "MacBookPro")
+        # 路由没填 model / effort：从主人原话里认
+        route(b, {"mode": "act", "calls": [{"tool": "remote_start", "args": {
+            "target": "mac", "repo": "TixXin/Fuyu", "prompt": "调研满天星河的两条插件 SDK 建议", "readonly": True}}]})
+        owner_at(b, R4_WORDS)
+        sent = wait_sent(b, 1)
+        self.assertIn("claude-fable-5-2 · xhigh", sent[0][1])
+        c = b.remote.poll("mac", wait=0.1)[0]
+        self.assertEqual((c["model"], c["effort"]), ("claude-fable-5-2", "xhigh"))
+        b.remote.deliver_reply("R1", c["seq"], True, "调研完了", claude_session_id="c1")
+        b.remote.handle_private_message("接着看第二条")
+        c2 = b.remote.poll("mac", wait=0.1)[0]
+        self.assertEqual((c2["model"], c2["effort"]), ("claude-fable-5-2", "xhigh"))
+        self.assertIn("claude-fable-5-2 · xhigh", b.remote.brief())
+
+    def test_router_model_wins_and_no_model_means_default(self):
+        b = make_bridge()
+        route(b, {"mode": "act", "calls": [{"tool": "remote_start", "args": {
+            "target": "mac", "repo": "TixXin/Fuyu", "prompt": "审 PR", "readonly": True, "model": "opus", "effort": "high"}}]})
+        dm = owner_dm(b, "让 mac 审下 #1580")
+        self.assertIn("claude-opus-5-5 · high", dm)
+        c = b.remote.poll("mac", wait=0.1)[0]
+        self.assertEqual((c["model"], c["effort"]), ("claude-opus-5-5", "high"))
+        _, dm2 = b.remote.start_session("mac", "TixXin/Fuyu", "看下日志")
+        self.assertIn("默认模型", dm2)
+        c = [x for x in b.remote.poll("mac", wait=0.1) if x["op"] == "run"][0]
+        self.assertEqual((c["model"], c["effort"]), ("", ""))
+
+
+class RemotePassthroughTest(unittest.TestCase):
+    """12-07 #R5 开着时：15:02 主人回「做」是在回 15:01:58 浮汐私发的统管审批意见，15:04「结果转成图片分享卡片 发群里」
+    说的是 Pulse 调研，两句都被转进了 #R5。现在只有点名会话、引用会话的回复、或在接会话刚发的话才直通。"""
+
+    def setUp(self):
+        self.b = b = make_bridge()
+        b.remote._next_id = 5
+        b.remote.heartbeat("mac", "MacBookPro")
+        route(b, {"mode": "act", "calls": [{"tool": "remote_start", "args": {
+            "target": "mac", "repo": "TixXin/Fuyu", "prompt": "重新设计浮屿设置菜单", "readonly": False}}]})
+        dm = owner_dm(b, "让 mac 重新设计浮屿设置菜单")
+        self.assertIn("#R5", dm)
+        # 主人助手的回复由 app 按 reply_origin 标上会话：启动回执算会话的话
+        b.send(SendJob(chat="wxid_owner", text=dm, source="owner-agent", origin=b.agent.reply_origin("wxid_owner")))
+        self.assertEqual(b.last_out("wxid_owner")[1], "remote:R5")
+        self.seq = b.remote.poll("mac", wait=0.1)[0]["seq"]
+        b.remote.deliver_reply("R5", self.seq, True, "预览页做好了：Gemini 出了四套方案，我逐页打开测过，都能交互。",
+                               claude_session_id="c5")
+        wait_sent(b, 2)
+        b.kernel.complete.reset_mock()
+        route(b, {"mode": "chat"})
+
+    def other_message(self, text, source="api"):
+        """浮汐发给主人的非会话消息（API /send、调研回执、自动驾驶卡片……）。"""
+        self.b.send(SendJob(chat="wxid_owner", text=text, source=source))
+
+    def forwarded(self):
+        return [c for c in self.b.remote.poll("mac", wait=0.05) if c["op"] == "run"]
+
+    def test_reply_to_session_goes_straight_through(self):
+        out = owner_dm(self.b, "按你推荐来")
+        self.assertIn("已发给 MAC（#R5）", out)
+        self.b.kernel.complete.assert_not_called()
+        self.assertEqual(self.forwarded()[0]["prompt"], "按你推荐来")
+        self.assertEqual(self.b.agent.reply_origin("wxid_owner"), "remote:R5")
+
+    def test_todays_two_messages_are_not_swallowed(self):
+        self.other_message("（接 #R4 的调研）统管的审批意见回来了：FB-72 同意按方案 A 做，只做平台这一步。")
+        self.assertIsNone(owner_dm(self.b, "做"))
+        self.other_message("已建调研任务 #1「开源文件管理软件 Pulse 的底层实现原理」", source="control")
+        self.assertIsNone(owner_dm(self.b, "结果转成图片分享卡片 发群里"))
+        self.assertEqual(self.forwarded(), [])
+        self.assertEqual(self.b.kernel.complete.call_count, 2)
+        ctx = self.b.kernel.complete.call_args.args[1]
+        self.assertIn("进行中的远程会话：#R5", ctx)
+        self.assertIn("任务：重新设计浮屿设置菜单", ctx)
+
+    def test_named_quoted_and_control_words_still_reach_session(self):
+        self.other_message("🤖 自动驾驶攒了 3 件要你拍板")
+        out = owner_dm(self.b, "预览页用浏览器打开\n#r5 按你推荐来")       # 12-07 15:17 原话
+        self.assertIn("已发给 MAC（#R5）", out)
+        c = self.forwarded()[0]
+        self.assertIn("#r5 按你推荐来", c["prompt"])
+        self.b.remote.deliver_reply("R5", c["seq"], True, "定稿预览页和分步计划已提交。", claude_session_id="c5")
+        wait_sent(self.b, 4)
+        self.other_message("🤖 FB-75 分诊：要群友补信息")
+        # 引用会话的回复（微信只给前 200 字）
+        out = owner_dm(self.b, "第二套展开说说\n（引用 你 的消息：预览页做好了：Gemini 出了四套方案…）",
+                       reply_to_bot=True, reply_to_text="预览页做好了：Gemini 出了四套方案…")
+        self.assertIn("已发给 MAC（#R5）", out)
+        self.assertEqual(len(self.forwarded()), 1)
+        self.other_message("🤖 FB-76 分诊：先问你")
+        self.assertIn("打断", owner_dm(self.b, "停一下"))
+        self.b.kernel.complete.assert_not_called()
+
+    def test_quoting_another_message_beats_session_spoke_last(self):
+        # 会话刚回过话，但主人明明白白引用的是别的消息：交给路由
+        self.assertIsNone(owner_dm(self.b, "做\n（引用 你 的消息：统管的审批意见回来了：FB-72 同意按方案 A 做）",
+                                   reply_to_bot=True, reply_to_text="统管的审批意见回来了：FB-72 同意按方案 A 做"))
+        self.assertEqual(self.forwarded(), [])
+        self.b.kernel.complete.assert_called_once()
+
+    def test_router_can_still_forward_with_remote_followup(self):
+        self.other_message("已建调研任务 #1「Pulse」", source="control")
+        route(self.b, {"mode": "act", "calls": [{"tool": "remote_followup", "args": {}}]})
+        out = owner_dm(self.b, "设置菜单那几套方案再加一套极简风的")
+        self.assertIn("已发给 MAC（#R5）", out)
+        self.assertEqual(self.forwarded()[0]["prompt"], "设置菜单那几套方案再加一套极简风的")
+
+    def test_send_attempt_records_origin(self):
+        b = object.__new__(Bridge)
+        b.cfg = settings.Settings(os.path.join(tempfile.mkdtemp(), "s.json"), {})
+        b.sender = mock.Mock()
+        b.sender.human_idle.return_value = None
+        b.sender.last_open = 0.0
+        b.names_cache = {"wxid_owner": "煜哥"}
+        b.sent_hashes = []
+        b.media_sent = {}
+        job = SendJob(chat="wxid_owner", text="#R5 的回复", source="control", origin="remote:R5", verify=False)
+        b._attempt(job)
+        self.assertTrue(job.ok)
+        self.assertEqual(b.last_out("wxid_owner")[1], "remote:R5")
+        b._attempt(SendJob(chat="wxid_owner", text="审批意见", source="api", verify=False))
+        self.assertEqual(b.last_out("wxid_owner")[1], "")
+        self.assertEqual(b.last_out("someone_else"), (0.0, ""))
+
+
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 LONG = "结论：卡片图走通了。\n\n## 现在的情况\n" + "\n".join(f"- 第 {i} 条" for i in range(12)) + "\n\n↩"
 
@@ -284,6 +509,8 @@ def record_with_images(b, fail_image: bool = False):
     def fake_send(job: SendJob):
         job.ok = not (fail_image and job.image)
         job.error = "" if job.ok else "paste failed"
+        if job.ok:
+            b.note_out(job)
         b._sent.append((job.chat, job.text if job.text is not None else f"<image:{os.path.basename(job.image or '')}>"))
         return job
     b.send = fake_send

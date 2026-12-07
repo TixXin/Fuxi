@@ -94,7 +94,10 @@ class ApiTest(unittest.TestCase):
         ap.approve.assert_called_with("FB-71", go=False)
         self.req("POST", "/autopilot/owner", {"action": "hold", "ref": "58"})
         ap.hold_merge.assert_called_with("58")
-        self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "merge", "ref": "58"})[0], 400)
+        ap.release_merge.return_value = "好，放行了"
+        self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "merge", "ref": "58"})[1]["reply"], "好，放行了")
+        ap.release_merge.assert_called_with("58")
+        self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "ship", "ref": "58"})[0], 400)
         self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "no", "ref": "71 72"})[0], 400)
         self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "no"})[0], 400)
 

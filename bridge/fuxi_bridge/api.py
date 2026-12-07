@@ -441,9 +441,10 @@ def serve(bridge: "Bridge") -> None:
                 ap = bridge.autopilot
                 run = {"go": lambda: ap.approve(ref, go=True, note=note),   # 说明单独传，开头的数字不会被当成编号
                        "no": lambda: ap.approve(ref, go=False),
-                       "hold": lambda: ap.hold_merge(ref)}.get(act)
+                       "hold": lambda: ap.hold_merge(ref),
+                       "merge": lambda: ap.release_merge(ref)}.get(act)
                 if run is None or not ref or len(ref.split()) != 1:
-                    return self._json(400, {"ok": False, "error": "action 要是 go / no / hold，ref 写一个条目（51、FB-51、GH-1234）"})
+                    return self._json(400, {"ok": False, "error": "action 要是 go / no / hold / merge，ref 写一个条目（51、FB-51、GH-1234）"})
                 reply = run()
                 log.warning("API 代主人 %s %s：%s", act, ref, reply.splitlines()[0] if reply else "")
                 return self._json(200, {"ok": True, "reply": reply})

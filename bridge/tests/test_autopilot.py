@@ -366,6 +366,21 @@ class SilenceMergeTest(unittest.TestCase):
         self.assertIn("现在没有等合并的 PR", FakeBridge([item()]).autopilot.hold_merge("51"))
         self.assertIn("/别合", control.COMMANDS)
 
+    def test_release_merge_lifts_hold_and_hands_off(self):
+        b = FakeBridge([item()])
+        self.pr(b)
+        b.autopilot.hold_merge("51")
+        b.autopilot.record(51, {"event": "hands_off", "on": True, "by": "统管"}, now=NOW + 10)
+        self.assertIn("放行了", b.autopilot.release_merge("51"))
+        w = self.watch(b, NOW + 120)
+        self.assertFalse(w.get("merge_hold"))
+        self.assertFalse(w["merge_go"])
+        self.assertTrue(w["auto_merge"])
+        ap = b.autopilot.ap(b.feedback.get(51))
+        self.assertIsNone(ap.get("hands_off"))
+        self.assertFalse(ap.get("disable_auto_merge"))
+        self.assertIn("现在没有等合并的 PR", FakeBridge([item()]).autopilot.release_merge("51"))
+
     def test_already_auto_merging_or_disabled(self):
         b = FakeBridge([item()])
         self.pr(b, auto=True)

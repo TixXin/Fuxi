@@ -2152,6 +2152,25 @@ class Autopilot:
             return f"好，已拦下 {code} 的 PR #{ap.get('pr')}，Mac 守护进程下一轮自动关掉 GitHub 自动合并。"
         return f"好，{code} 的 PR #{ap.get('pr')} 不自动合并，等你回「合并」。"
 
+    def release_merge(self, arg: str) -> str:
+        """主人放行已拦下的 PR：清掉合并保持和 hands-off，记成已开自动合并。
+        GitHub 上的自动合并由代办的会话自己开（gh pr merge --auto），守护进程不再去关它、也不拿旧审查 sha 重开。"""
+        parts = arg.strip().split()
+        it, label = self._resolve_target(parts[0]) if parts else (None, "")
+        if not label:
+            return "用法：给 51（或 FB-51、#1234、GH-1234）"
+        if not it:
+            return f"没有 {label}"
+        code = item_code(it)
+        ap = self.ap(it)
+        if ap.get("stage") != "pr":
+            return f"{code} 现在没有等合并的 PR。"
+        now = time.time()
+        self._set(it, merge_hold=False, merge_go=False, disable_auto_merge=False, rejected=False,
+                  hands_off=None, hands_off_by=None, auto_merge=True, auto_merge_at=now,
+                  owner_override=now, owner_override_kind="merge")
+        return f"好，{code} 的 PR #{ap.get('pr')} 放行了，GitHub 自动合并开着就 CI 全过后合。"
+
     # ---- 没回复就自动开工 ----
     def auto_go_wait(self) -> int:
         try:

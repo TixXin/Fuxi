@@ -1895,6 +1895,22 @@ def merge_blockers(q: dict, it: dict, files: list[str], lines: int, text: str, r
     return hard, soft
 
 
+def auto_merge_blocked(n: int, src: str, rearm: bool = True) -> str:
+    """修 CI、解冲突、开 PR 都要跑好一阵，中间主人可能 /别做、/别合，别的会话也可能拦了合并：
+    开自动合并前按 bridge 现在的状态再看一眼，不用开工时拿到的旧状态。返回拦下的理由，空串 = 可以开。
+    rearm=True 是重开（之前开过）：还得 bridge 上记着开着、没被拦；首次开 PR 只看有没有 /别做。"""
+    path = f"/autopilot/github/{n}" if src == "github" else f"/feedback/{n}"
+    try:
+        ap = (api("GET", path).get("item") or {}).get("autopilot") or {}
+    except Exception as e:
+        return f"读不到 bridge 上的最新状态（{str(e)[:80]}）"
+    if ap.get("rejected"):
+        return "主人回了 /别做"
+    if rearm and (ap.get("merge_hold") or ap.get("disable_auto_merge") or not ap.get("auto_merge")):
+        return "合并现在拦着（/别合 或合并保持）"
+    return ""
+
+
 def enable_auto_merge(pr: int, logf: str, head_sha: str = "", branch: str = "",
                       item_info: dict | None = None) -> tuple[str, str]:
     """转正式并开 GitHub 自动合并（CI 全过才合，不用 --admin）；支持识别 updateBehind 主干同步并显式注入 Squash Release note。
@@ -1967,6 +1983,13 @@ def watch_prs(q: dict) -> None:
                 post_event(w["id"], "auto_merge_off", source=src)
                 log(f"{code} 的 PR #{w['pr']} 已按 /别合 关闭 GitHub 自动合并")
             continue
+        if w.get("merge_hold") and not w.get("merge_go") and d.get("autoMergeRequest"):
+            # 合并拦着，GitHub 上却开着自动合并（比如修 CI 那一轮拿旧状态重开了）：关掉，免得 CI 一过就合
+            rc_dis, _ = run(["gh", "pr", "merge", str(w["pr"]), "-R", REPO, "--disable-auto"], timeout=60, logf=mlog)
+            if rc_dis == 0:
+                post_event(w["id"], "auto_merge_off", source=src)
+                log(f"{code} 的 PR #{w['pr']} 合并拦着却开着 GitHub 自动合并，已关掉")
+            continue
         if d.get("mergeable") == "CONFLICTING" and not w.get("conflict_pending"):
             post_event(w["id"], "conflict_detected", source=src)
             log(f"{code} 的 PR #{w['pr']} 与最新 main 产生冲突（CONFLICTING）")
@@ -1979,7 +2002,7 @@ def watch_prs(q: dict) -> None:
                 log(f"{code} 的 PR #{w['pr']} 检测到 updateBehind 主干同步（{rev_sha[:8]} → {remote_sha[:8]}），更新 reviewed_sha")
                 rev_sha = remote_sha
                 post_event(w["id"], "sha_refreshed", source=src, reviewed_sha=remote_sha)
-                if w.get("auto_merge") and not d.get("autoMergeRequest"):
+                if w.get("auto_merge") and not w.get("merge_hold") and not d.get("autoMergeRequest"):
                     err, _ = enable_auto_merge(w["pr"], mlog, head_sha=rev_sha, branch=branch)
                     if err:
                         log(f"{code} 主干同步后重挂自动合并失败：{err}")
@@ -2071,7 +2094,11 @@ def _ci_fix(it: dict, q: dict, st: dict) -> None:
         elif verdict == "fix":
             reviewed_sha = repair_ci(it, q, t, branch, logs, d, logf)
             if ap.get("auto_merge") and not ap.get("disable_auto_merge"):
-                enable_auto_merge(pr, logf, head_sha=reviewed_sha, branch=branch, item_info={"id": n, "source": src})
+                held = auto_merge_blocked(n, src)
+                if held:
+                    log(f"{code} 修完 CI 不重开自动合并：{held}")
+                else:
+                    enable_auto_merge(pr, logf, head_sha=reviewed_sha, branch=branch, item_info={"id": n, "source": src})
             post_event(n, "ci_fix_pushed", source=src, reason=reason, reviewed_sha=reviewed_sha)
         else:
             post_event(n, "ci_gave_up", source=src, reason=reason)
@@ -2216,7 +2243,11 @@ def _rebase_conflict(it: dict, q: dict, st: dict) -> None:
             sq_subj, sq_body = build_squash_commit(it, t, issue, pr, branch, zh_note, en_note, red_msg)
             save_squash_meta(pr, sq_subj, sq_body)
             if ap.get("auto_merge") and not ap.get("disable_auto_merge"):
-                enable_auto_merge(pr, logf, head_sha=reviewed_sha, branch=branch)
+                held = auto_merge_blocked(n, src)
+                if held:
+                    log(f"{code} 解完冲突不重开自动合并：{held}")
+                else:
+                    enable_auto_merge(pr, logf, head_sha=reviewed_sha, branch=branch)
         post_event(n, "rebased", source=src, reviewed_sha=reviewed_sha)
     except AuthNeeded as e:
         log(f"{code} 解冲突因 agy 未登录暂停并保留重试资格：{e}")
@@ -2466,6 +2497,10 @@ def _work(it: dict, q: dict, st: dict) -> None:
                                   "why_not_automatic": soft, "commits_and_diff": diff[:60000]}, logf)
             if dm and dm["verdict"] == "merge":
                 why = []
+        if not why:
+            held = auto_merge_blocked(n, src, rearm=False)
+            if held:
+                why = [held]
         if not why:
             log(f"满足自动合并条件：转正式并开 GitHub 自动合并（匹配 {reviewed_sha[:8]}，显式注入 Release note，CI 全过才合）")
             err, reviewed_sha = enable_auto_merge(

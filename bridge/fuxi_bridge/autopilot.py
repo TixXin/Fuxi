@@ -579,6 +579,8 @@ class Autopilot:
                     row["reviewed_sha"] = ap["reviewed_sha"]
                 if ap.get("disable_auto_merge"):
                     row["disable_auto_merge"] = True
+                if ap.get("merge_hold") or ap.get("rejected"):
+                    row["merge_hold"] = True
                 if ap.get("conflict_at"):
                     row["conflict_pending"] = True
                 watch.append(row)
@@ -591,6 +593,8 @@ class Autopilot:
                     row["reviewed_sha"] = ap["reviewed_sha"]
                 if ap.get("disable_auto_merge"):
                     row["disable_auto_merge"] = True
+                if ap.get("merge_hold") or ap.get("rejected"):
+                    row["merge_hold"] = True
                 if ap.get("conflict_at"):
                     row["conflict_pending"] = True
                 watch.append(row)
@@ -1365,7 +1369,7 @@ class Autopilot:
                                  f"开了自动合并：CI 全过就合，合上了告诉你。", now, kind="info")
             elif ev == "auto_merge_off":
                 ap = self._set(it, auto_merge=False, merge_go=False, disable_auto_merge=False, merge_hold=True)
-                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已按你的 /别合 指令关掉 GitHub 自动合并，等你回「合并」。",
+                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已关掉 GitHub 自动合并（合并拦着），等你回「合并」。",
                              now, kind="info")
             elif ev == "sha_refreshed":
                 ap = self._set(it, reviewed_sha=_clip(body.get("reviewed_sha"), 64))

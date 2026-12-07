@@ -785,7 +785,15 @@ class GitHubIssueTest(unittest.TestCase):
         w2 = b.autopilot.queue(NOW + 30)["watch"][0]
         self.assertFalse(w2["auto_merge"])
         self.assertNotIn("disable_auto_merge", w2)
-        self.assertIn("已按你的 /别合 指令关掉", b.sent[-1])
+        self.assertTrue(w2["merge_hold"], "守护进程靠它在 GitHub 上被重开时再关掉")
+        self.assertIn("已关掉 GitHub 自动合并（合并拦着）", b.sent[-1])
+
+    def test_watch_row_carries_merge_hold_only_when_held(self):
+        b = FakeBridge([item(51)])
+        b.autopilot.record(51, {"event": "pr", "pr": 1499, "auto_merge": True, "reviewed_sha": "sha999"}, now=NOW)
+        self.assertNotIn("merge_hold", b.autopilot.queue(NOW + 10)["watch"][0])
+        b.autopilot.approve("51", go=False)
+        self.assertTrue(b.autopilot.queue(NOW + 20)["watch"][0]["merge_hold"], "/别做 也算拦着")
 
 
 class V3AndV4FactoryTest(unittest.TestCase):

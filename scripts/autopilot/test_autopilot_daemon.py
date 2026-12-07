@@ -739,6 +739,56 @@ USAGE = ("Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-13T03:17:54Z\n"
          "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n")
 
 
+class MergeHoldTest(unittest.TestCase):
+    """12-07 #1569：修 CI 那一轮拿开工时的旧状态重开了自动合并，绕过了中途设的合并保持。"""
+
+    def test_auto_merge_blocked_reads_live_state(self):
+        from unittest import mock
+        live = {}
+        with mock.patch.object(DAEMON, "api", lambda m, p, *a, **k: {"item": {"autopilot": live}}):
+            live.update(auto_merge=True)
+            self.assertEqual(DAEMON.auto_merge_blocked(58, "feedback"), "")
+            live.update(merge_hold=True, auto_merge=False)
+            self.assertIn("拦着", DAEMON.auto_merge_blocked(58, "feedback"))
+            self.assertEqual(DAEMON.auto_merge_blocked(58, "feedback", rearm=False), "", "首次开 PR 只看 /别做")
+            live.update(rejected=True)
+            self.assertIn("/别做", DAEMON.auto_merge_blocked(71, "feedback", rearm=False))
+
+        def down(*_a, **_k):
+            raise OSError("tunnel down")
+        with mock.patch.object(DAEMON, "api", down):
+            self.assertIn("读不到", DAEMON.auto_merge_blocked(58, "feedback"), "读不到就别开")
+
+    def test_watch_turns_off_auto_merge_reopened_behind_a_hold(self):
+        from unittest import mock
+        calls, events = [], []
+        pr_view = {"state": "OPEN", "mergeable": "MERGEABLE", "headRefOid": "abc", "headRefName": "autopilot/fb-58",
+                   "autoMergeRequest": {"enabledAt": "x"}, "statusCheckRollup": []}
+
+        def fake_run(args, timeout=60, logf=None, **_k):
+            calls.append(args)
+            return (0, json.dumps(pr_view)) if args[:3] == ["gh", "pr", "view"] else (0, "")
+
+        q = {"watch": [{"id": 58, "pr": 1569, "auto_merge": False, "merge_hold": True, "ci_failed": False,
+                        "merge_go": False, "reviewed_sha": "abc"}]}
+        with mock.patch.object(DAEMON, "run", fake_run), \
+                mock.patch.object(DAEMON, "post_event", lambda n, ev, **k: events.append((n, ev))), \
+                mock.patch.object(DAEMON, "log", lambda _m: None):
+            DAEMON.watch_prs(q)
+        self.assertIn(["gh", "pr", "merge", "1569", "-R", DAEMON.REPO, "--disable-auto"], calls)
+        self.assertEqual(events, [(58, "auto_merge_off")])
+
+        calls.clear()
+        events.clear()
+        q["watch"][0]["merge_go"] = True              # 主人回了「合并」就不再关
+        with mock.patch.object(DAEMON, "run", fake_run), \
+                mock.patch.object(DAEMON, "post_event", lambda n, ev, **k: events.append((n, ev))), \
+                mock.patch.object(DAEMON, "log", lambda _m: None), \
+                mock.patch.object(DAEMON, "enable_auto_merge", lambda *a, **k: ("", "abc")):
+            DAEMON.watch_prs(q)
+        self.assertNotIn("--disable-auto", [a for c in calls for a in c])
+
+
 class QuotaRouteTest(unittest.TestCase):
     def test_parse_usage_takes_tighter_limit(self):
         pools = DAEMON.parse_usage(USAGE)

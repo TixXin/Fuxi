@@ -14,6 +14,14 @@ from . import cards, feedback, fuyu, images, mediaread, outreach
 from .messages import Message
 from .sending import PRIO_REPLY, SendJob, _h
 
+# 像在报问题 / 提建议的群消息（和 assist.FEEDBACK_RE、BUG_Q 同口径，这里只用来提前整理，认错了也只是早整理一次）
+_REPORT_RE = re.compile(
+    r"小问题|新问题|有问题|bug|报错|闪退|崩溃|卡死|卡顿|打不开|用不了|没反应|不显示|看不到|没效果|不生效|异常|失灵|"
+    r"失效|无效|不见了|消失|出不来|乱码|错位|重叠|遮挡|不对|不一致|跳跃|乱序|显示不全|展示不完|"
+    r"建议|希望(能|可以)?|能不能加|可以加个|想要个|提个?需求|支持一下",
+    re.I,
+)
+
 log = logging.getLogger("fuxi")
 
 
@@ -72,6 +80,8 @@ class GroupWorkMixin:
                 self.feedback.add(m.msg_id, float(m.create_time), m.chat, m.sender, name, text, role)
             except OSError as e:
                 log.warning("反馈收集写入失败：%s", e)
+            if not role and _REPORT_RE.search(text):
+                self.feedback.request_soon(float(m.create_time))   # 报问题 / 提建议：2 分钟后就整理，好让自动驾驶早点接
             oa = getattr(self, "owner_answers", None)
             if oa is not None and role != "bot":
                 try:
@@ -480,7 +490,7 @@ class GroupWorkMixin:
         digest_due = fb.due("digest", self.cfg.get("digest_time"), now)
         group_due = fb.due("group", self.cfg.get("group_summary_time"), now)
         interval = fb.classify_interval(now) if hasattr(fb, "classify_interval") else feedback.CLASSIFY_EVERY
-        if digest_due or group_due or now - float(fb.meta.get("classified_at") or 0) >= interval:
+        if digest_due or group_due or fb.soon_due(now) or now - float(fb.meta.get("classified_at") or 0) >= interval:
             try:
                 msg = fb.classify(now)
                 if msg != "没有新消息":

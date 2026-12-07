@@ -2547,10 +2547,63 @@ def with_live_note(it: dict) -> dict:
     return {**it, "autopilot": ap}
 
 
+INFLIGHT = os.path.join(WORK, "inflight.json")
+
+
+def _inflight(update=None) -> dict:
+    """正在修的条目 {"feedback:70": 开工时间}：守护进程被重装、重启打断时，下次启动凭它马上放回队列。"""
+    with STATE_LOCK:
+        try:
+            with open(INFLIGHT, encoding="utf-8") as f:
+                cur = json.load(f)
+        except (OSError, ValueError):
+            cur = {}
+        if update is not None:
+            update(cur)
+            os.makedirs(WORK, exist_ok=True)
+            tmp = INFLIGHT + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cur, f)
+            os.replace(tmp, INFLIGHT)
+        return cur
+
+
+def requeue_interrupted() -> bool:
+    """上一个守护进程开了工没做完就被停掉（重装、重启、断电）：这些条目在 bridge 上还是「在修」，
+    要等 3 小时才算断了重新领。启动时把它们放回队列（12-07 19:06 重装打断了刚开工的 FB-65、FB-70）。
+    返回是否处理完（bridge 连不上就留着，下一轮再试；只试一次，不像 api_retry 那样卡住主循环 5 分钟）。"""
+    done, left = [], []
+    for key in list(_inflight()):
+        src, _, num = key.partition(":")
+        path = f"/autopilot/github/{num}" if src == "github" else f"/feedback/{num}/autopilot"
+        try:
+            api("POST", path, {"event": "interrupted"})
+            log(f"{'GH' if src == 'github' else 'FB'}-{num} 上次开工被打断，放回队列")
+            done.append(key)
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500:
+                log(f"被打断的 {key} 在 bridge 上对不上（{e.code}），不再放回")
+                done.append(key)
+            else:
+                log(f"把被打断的 {key} 放回队列失败，下一轮再试：{e}")
+                left.append(key)
+        except Exception as e:
+            log(f"把被打断的 {key} 放回队列失败，下一轮再试：{e}")
+            left.append(key)
+    if done:
+        _inflight(lambda cur: [cur.pop(k, None) for k in done])
+    return not left
+
+
 def work(it: dict, q: dict, st: dict) -> None:
     code = item_code(it)
     slug = item_slug(it)
-    with_live(f"浮汐自动驾驶 · 修复 {code}：{it.get('title', '')}", f"{slug}-fix", slug, _work, it, q, st)
+    key = f"{item_source(it)}:{it['id']}"
+    _inflight(lambda cur: cur.__setitem__(key, time.time()))
+    try:
+        with_live(f"浮汐自动驾驶 · 修复 {code}：{it.get('title', '')}", f"{slug}-fix", slug, _work, it, q, st)
+    finally:
+        _inflight(lambda cur: cur.pop(key, None))
 
 
 def _work(it: dict, q: dict, st: dict) -> None:
@@ -3064,7 +3117,10 @@ def main_loop(once: bool = False) -> None:
         log(f"{AGENT_ENV} 里没有 FUXI_API_TOKEN")
         return
     log(f"启动：{BASE}，隔离用户 {AUTO_USER}，分诊 {' → '.join(TRIAGE_ROUTE)}，实现 {' → '.join(IMPL_ROUTE)}")
+    requeued = False
     while True:
+        if not requeued and not DRY:
+            requeued = requeue_interrupted()
         st = load_state()
         try:
             tick(st, async_lanes=not once)

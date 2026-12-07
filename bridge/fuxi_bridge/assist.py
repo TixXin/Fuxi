@@ -41,6 +41,8 @@ GROUP_CAPABILITY_GUARD = (
     "【浮汐真实能力与公开群保密须知】你是浮屿的 AI 助手浮汐：群友在群里直接发言或 @ 你反馈问题与建议，你会自动整理归档；"
     "后台自动驾驶流水线会自动分诊定位源码、自动在 GitHub 脱敏创建 Issue、在隔离沙盒写代码跑测试并提 PR、随测试版发版后回群通知。"
     "严禁说「我没法直接建 issue」这类过时说法，也绝对不要在公开群里透露 `/开issue`、`/做`、`/合并` 等仅限私聊的内部遥控指令！"
+    "问题和建议不用等开发者拍板：别说「转给煜哥 / 等煜哥看 / 得看煜哥 / 不替煜哥答应」，说已经记下、会自动排进处理，"
+    "有【已核对】进度就按进度说。只有账号、合作、商务、投诉这类必须开发者本人回的事，才说会转告开发者。"
 )
 # 未 @ 时判定「明显在聊浮屿」的词；纯通用词（如「更新」「截图」）不放这里，避免把日常聊天误当成浮屿话题
 FUYU_TOPIC_RE = re.compile(
@@ -126,6 +128,10 @@ RESEARCH_SYSTEM = """你是「浮汐」（浮屿 / Fuyu 桌面悬浮岛软件的
 - 只输出一行合法 JSON，不要解释、不要 markdown 围栏：
   {"calls":[{"tool":"工具名","args":{...}}],"need_handoff":false}
   （当这是第二轮、且已查过相关工具仍确定没有任何资料能回答该问题时，输出 {"calls":[],"need_handoff":true}）"""
+
+# 资料里没答案时的默认说法：问题和建议都会自动进整理和自动驾驶，不再说「转给开发者 / 等煜哥」（12-07 主人：要全自动）
+UNKNOWN_LOGGED = ("浮屿资料与仓库里暂未查到这个问题的直接答案：坦诚直说目前没有对应资料，严禁猜测编造原因；"
+                  "告诉对方这条已经记进群反馈，会自动整理、排进处理，别说转给开发者或等煜哥。")
 
 NO_PROMISE_RULE = (
     "【回复硬约束】只根据上面工具查到的真实内容回答；查不到的就坦诚直说目前没有资料，严禁编造。"
@@ -385,7 +391,7 @@ class AssistMixin:
         return ""
 
     def _exec_readonly_tool(self, tool: str, args: dict, catalog: list[tuple[str, str]],
-                            recent_lines: list[str] | None = None) -> tuple[str, bool]:
+                            recent_lines: list[str] | None = None, sender: str = "") -> tuple[str, bool]:
         """执行单个只读查询工具，返回 (输出文本, 是否查到有效信息)。绝不做任何写操作。"""
         if tool == "get_release_notes":
             fuyu = getattr(self, "fuyu", None)
@@ -466,7 +472,13 @@ class AssistMixin:
             items = [it for it in getattr(fb, "items", []) if it.get("status") not in ("ignored", "fixed")]
             items.sort(key=lambda it: float(it.get("last_seen") or 0), reverse=True)
             if query:
-                filtered = [it for it in items if query in (it.get("title") or "").lower() or query in (it.get("detail") or "").lower()]
+                # 和认已知问题同一套相似度，再加上这位群友自己刚报过的（12-07 20:32「顶部滚动切换」字面对不上 FB-70
+                # 「页头滚动切页」，浮汐说成「没查到记录、转给煜哥」）；拿不到就退回字面包含
+                try:
+                    filtered = list(fb.search(query, sender=sender))
+                except (TypeError, AttributeError):
+                    filtered = [it for it in items
+                                if query in (it.get("title") or "").lower() or query in (it.get("detail") or "").lower()]
                 if not filtered:
                     # 以前没对上也拿最近 5 条凑数、算「查到了」，没 @ 时主动答疑就带着不相干的反馈开口
                     return (f"近期群反馈里没有和「{query}」相关的", False)
@@ -556,7 +568,7 @@ class AssistMixin:
                 log.debug("汇总自动驾驶工作状态出错：%s", e)
         return "\n".join(parts)
 
-    def _research_readonly(self, chat: str, q: str) -> tuple[list[str], bool, bool] | None:
+    def _research_readonly(self, chat: str, q: str, sender: str = "") -> tuple[list[str], bool, bool] | None:
         """轻量只读 Tool-Use 调研（最多 2 轮，每轮最多 3 个只读调用）。
         返回 (工具结果段列表, 是否查到有效信息, 是否明确建议转人工)；
         模型不可用或返回非 JSON 时返回 None，让调用方无缝回退到旧 BM25 逻辑。"""
@@ -617,7 +629,7 @@ class AssistMixin:
                 if sig in seen_calls:
                     continue
                 seen_calls.add(sig)
-                res, ok = self._exec_readonly_tool(tool, args, catalog, recent_lines=recent)
+                res, ok = self._exec_readonly_tool(tool, args, catalog, recent_lines=recent, sender=sender)
                 log.info("产品助手只读工具 %s(%s) → %s（%d 字）", tool, json.dumps(args, ensure_ascii=False)[:60],
                          "命中" if ok else "未命中", len(res))
                 if ok:
@@ -804,13 +816,15 @@ class AssistMixin:
             )
             payload["fuxi_thinking"] = True
             return
-        known = self._known_issue(chat, payload, q) if BUG_Q.search(q) else ""
+        sender = payload.get("sender_id") or payload.get("user_id") or ""
+        reporting = bool(BUG_Q.search(q) or FEEDBACK_RE.search(q)) or self._recent_reporter(sender)
+        known = self._known_issue(chat, payload, q) if reporting else ""
         if known:
             append_context(payload, known)
         is_q = knowledge.is_question(q) or bool(EXPLAIN_Q.search(q))
         want_research = is_q or bool(RESEARCH_Q.search(q))
         if want_research:
-            res = self._research_readonly(chat, q)
+            res = self._research_readonly(chat, q, sender=sender)
             if res is not None:
                 evidence, any_found, need_handoff = res
                 if any_found:
@@ -821,7 +835,7 @@ class AssistMixin:
                     append_context(
                         payload,
                         *evidence,
-                        self._unknown_note(payload, "浮屿资料与仓库里暂未查到这个问题的直接答案。请坦诚直说目前没有对应资料、会转给开发者确认，严禁编造。"),
+                        self._unknown_note(payload, UNKNOWN_LOGGED),
                         NO_PROMISE_RULE,
                     )
                     self._handoff(chat, payload, q)
@@ -837,14 +851,14 @@ class AssistMixin:
         if hits:
             blocks.append(
                 "以下是浮屿的说明资料，回答问题时以它为准；如果资料主题和对方问的弹窗、报错或具体代码对不上，"
-                "严禁硬套或编造，直接说不确定、需要查源码或已经转给主人了：\n" + knowledge.render(hits)
+                "严禁硬套或编造，直接说不确定、需要查源码，这条已经记进群反馈了：\n" + knowledge.render(hits)
             )
             log.info("产品助手 %s：附上 %d 段资料（%s）", self.name_of(chat), len(hits), "、".join(h.title[:20] for h in hits))
         if notes:
             blocks.append("浮屿仓库的最新情况，回答版本、修没修时参考；开发记录未必就是对方说的问题，对不上就别提：\n" + "\n".join(notes))
             log.info("产品助手 %s：附上仓库信息 %d 条", self.name_of(chat), len(notes))
         if not hits and not sure and is_q:
-            blocks.append(self._unknown_note(payload, "浮屿资料里没找到这个问题的答案。不确定就直说不知道或需要核实源码，严禁猜测编造原因，简短告诉对方会转给开发者即可。"))
+            blocks.append(self._unknown_note(payload, UNKNOWN_LOGGED))
             self._handoff(chat, payload, q)
         if blocks:
             append_context(payload, *blocks, NO_PROMISE_RULE)
@@ -1005,7 +1019,7 @@ class AssistMixin:
         if sender and sender in set(getattr(self, "masters", None) or []):
             return ""
         try:
-            it = fb.known_issue(q)
+            it = fb.known_issue(q, sender=sender)
         except Exception as e:
             log.warning("认已知问题失败：%s", e)
             return ""
@@ -1227,7 +1241,7 @@ class AssistMixin:
             if action == "ignore":
                 return
             if action == "answer":
-                res = self._research_readonly(chat, q)
+                res = self._research_readonly(chat, q, sender=sender)
                 if res is not None:
                     evidence, any_found, _ = res
                     if any_found:
@@ -1536,6 +1550,16 @@ class AssistMixin:
         except Exception:
             return False
 
+    def _recent_reporter(self, sender: str) -> bool:
+        """这位群友最近一天报过还没处理完的问题 / 建议：他接着补充定位、截图时也去认那条，别说「没查到记录」。"""
+        fb = getattr(self, "feedback", None)
+        if not sender or fb is None or sender in set(getattr(self, "masters", None) or []):
+            return False
+        try:
+            return fb.recent_reporter(sender) is True
+        except Exception:
+            return False
+
     def _from_owner(self, payload: dict) -> bool:
         sender = payload.get("sender_id") or payload.get("user_id") or ""
         return bool(sender) and sender in set(getattr(self, "masters", None) or [])
@@ -1550,6 +1574,8 @@ class AssistMixin:
         return default
 
     def _handoff(self, chat: str, payload: dict, q: str) -> None:
+        """资料里没答案：这条已经在反馈收件箱里，约 2 分钟后整理成条目（问题、建议交给自动驾驶）。
+        设置「答不上时私聊我」开着才另外私聊主人【浮屿群求助】（12-07 主人：别老是等煜哥，要全自动）。"""
         if self._from_owner(payload):   # 主人自己在群里问的，转人工就是转回给他自己
             log.info("产品助手 %s：资料里没找到，提问的是主人，不转人工", self.name_of(chat))
             return
@@ -1557,6 +1583,15 @@ class AssistMixin:
             log.info("产品助手 %s：资料里没找到，是主人让答的，不再私聊主人", self.name_of(chat))
             return
         now = time.time()
+        fb = getattr(self, "feedback", None)
+        is_fb = getattr(self, "is_feedback_group", None)
+        if fb is not None and callable(is_fb) and is_fb(chat):
+            try:
+                fb.request_soon(now)
+            except Exception as e:
+                log.warning("约整理失败：%s", e)
+        self.last_handoff = {"at": now, "chat": chat, "sender": payload.get("sender_id") or payload.get("user_id") or "",
+                             "name": payload.get("senderName") or "", "q": q[:500], "mids": list(payload.get("_mids") or [])}
         recent = [t for t, c in self.handoffs if now - t < 3600]
         if len(recent) >= 10 or any(c == chat and now - t < 180 for t, c in self.handoffs):
             log.info("产品助手 %s：转人工太频繁，这次不私聊主人", self.name_of(chat))
@@ -1564,8 +1599,11 @@ class AssistMixin:
         self.handoffs.append((now, chat))
         self.events.publish("handoff", {"chat": chat, "chat_name": self.name_of(chat),
                                         "sender": payload.get("senderName") or "", "question": q[:300]})
+        if not self.cfg.get("handoff_dm"):
+            log.info("产品助手 %s：资料里没找到，记进反馈、约了整理，不私聊主人", self.name_of(chat))
+            return
         text = (f"【浮屿群求助】{payload.get('senderName') or '有人'} 在「{self.name_of(chat)}」问：\n{q[:300]}\n"
-                "资料里没找到相关内容，可能需要你来回。")
+                "资料里没找到相关内容，已记进群反馈。要建成任务开干，回「建任务」。")
         sent_now = self.notify_owner(text)
         to = self.owner_chat()
         log.info("产品助手 %s：资料里没找到，已%s（%s）", self.name_of(chat),

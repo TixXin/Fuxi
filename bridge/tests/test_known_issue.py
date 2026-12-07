@@ -126,5 +126,36 @@ class AssistTest(unittest.TestCase):
         self.assertEqual(len(b.feedback.get(1)["reporters"]), 1)
 
 
+class SenderTest(unittest.TestCase):
+    """12-07 20:32：小李接着补充「顶部滚动切换」，和他报的 FB-70 字面对不上，浮汐说成「没查到记录」。"""
+    Q = "顶部滚动切换的时候，显示的内容和标签不一致"
+
+    def store(self, complete=None):
+        f = store(complete=complete)
+        f.items.append(item(70, "页头滚动切页时内容跳到别的页", "滚动页头切换分页，内容和标签对不上",
+                            reporters=("wxid_li",), ago=1800))
+        return f
+
+    def test_sender_boost_makes_own_report_a_candidate(self):
+        f = self.store(complete=mock.Mock(return_value='{"same": 70}'))
+        plain = dict((it["id"], s) for s, it in f.find_known(self.Q))
+        mine = dict((it["id"], s) for s, it in f.find_known(self.Q, sender="wxid_li"))
+        self.assertLess(plain[70], fb.KNOWN_CAND)
+        self.assertGreaterEqual(mine[70], fb.KNOWN_CAND, "自己刚报过的加分")
+        self.assertIsNone(f.known_issue(self.Q), "别人说同样的话够不上候选，不问模型")
+        self.assertEqual(f.known_issue(self.Q, sender="wxid_li")["id"], 70)
+
+    def test_search_is_fuzzy_and_puts_own_reports_first(self):
+        f = self.store()
+        self.assertEqual([it["id"] for it in f.search(self.Q)][:1], [70], "不再要求字面包含")
+        self.assertEqual([it["id"] for it in f.search("设置那个页面点了打不开")][:1], [2])
+        self.assertEqual([it["id"] for it in f.search("今天天气不错呀大家", sender="wxid_li")], [70],
+                         "这位群友一天内报过的总带上")
+        self.assertTrue(f.recent_reporter("wxid_li"))
+        self.assertFalse(f.recent_reporter("wxid_zz"))
+        f.get(70)["status"] = "fixed"
+        self.assertFalse(f.recent_reporter("wxid_li"), "修好的不算还在跟进")
+
+
 if __name__ == "__main__":
     unittest.main()

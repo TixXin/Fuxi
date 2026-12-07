@@ -342,7 +342,8 @@ class WiringTest(unittest.TestCase):
         t0 = DAY + 10 * 3600
         b.feedback.meta["classified_at"] = t0
         self.assertEqual(b.feedback.classify_interval(t0 + 600), fb.CLASSIFY_EVERY)
-        b._collect([self.msg(1, "设置页一点就闪退", ts=t0 + 60)])
+        b._collect([self.msg(1, "设置页一点就关掉了", ts=t0 + 60)])     # 不像报问题的话：照 15 分钟
+        self.assertFalse(b.feedback.soon_due(t0 + 600))
         self.assertTrue(b.feedback.has_unclassified(t0 + 120))
         self.assertEqual(b.feedback.classify_interval(t0 + 120), fb.ACTIVE_CLASSIFY_EVERY)
         # 10 分钟后未满 15 分钟冷却，暂不整理
@@ -353,6 +354,24 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(len(b.feedback.items), 1)
         self.assertFalse(b.feedback.has_unclassified(t0 + 910))
         self.assertEqual(b.feedback.classify_interval(t0 + 910), fb.CLASSIFY_EVERY)
+
+    def test_report_is_classified_two_minutes_later(self):
+        """12-07：有人报问题 / 提建议，2 分钟后就整理成条目（自动驾驶好早点接），他接着补充不往后推。"""
+        b = self.b
+        t0 = DAY + 10 * 3600
+        b.feedback.meta["classified_at"] = t0
+        b._collect([self.msg(1, "设置页一点就闪退", ts=t0 + 60)])
+        b._collect([self.msg(2, "再补一张截图", ts=t0 + 150)])
+        b._feedback_tick(now=t0 + 170)
+        self.assertEqual(len(b.feedback.items), 0, "还没到 2 分钟")
+        b._feedback_tick(now=t0 + 185)
+        self.assertEqual(len(b.feedback.items), 1)
+        self.assertFalse(b.feedback.soon_due(t0 + 190))
+        b._collect([self.msg(3, "哈哈好的", sender="wxid_me", ts=t0 + 200)])   # 主人说的、不像报问题：不约
+        self.assertFalse(b.feedback.soon_due(t0 + 400))
+        b._collect([self.msg(4, "托盘图标也不见了", ts=t0 + 190)])
+        self.assertFalse(b.feedback.soon_due(t0 + 320), "离上次整理不到 3 分钟，等一等")
+        self.assertTrue(b.feedback.soon_due(t0 + 370))
 
     def test_commands(self):
         self.b._collect([self.msg(1, "设置页一点就闪退", ts=time.time() - 60)])

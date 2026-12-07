@@ -63,6 +63,10 @@ CANDIDATES = 8         # 每条反馈交给模型判断的候选 issue 数
 BATCH = 150            # 每次交给模型的消息条数
 CLASSIFY_EVERY = 3600
 ACTIVE_CLASSIFY_EVERY = 900   # 有待整理新消息时缩短至 15 分钟，缩短群反馈进自动驾驶的延迟
+SOON_DELAY = 120              # 群友报了问题 / 提了建议：2 分钟后就整理（等他把截图、补充发完），整理出条目自动驾驶就接
+SOON_GAP = 180                # 这种提前整理离上次整理至少 3 分钟：一群人接连抱怨时不会每 2 分钟调一次模型
+SEARCH_FLOOR = 0.15           # 浮汐回复时查记录：比认已知问题宽一些，只是给模型看的候选
+SENDER_BOOST = 0.25           # 认已知问题时，这位群友自己两天内报过的条目加分：他接着补充定位、截图时别认成「没记录」
 LATE_LIMIT = 2 * 3600  # 定时任务最多晚多久还补发
 MAX_MEDIA = 6          # 每条反馈最多挂几个附件
 NEAR_MEDIA = 300       # 同一人前后这么多秒内发的图片 / 视频算同一条反馈的附件
@@ -443,11 +447,25 @@ class Feedback:
         """有待整理新消息时 15 分钟整理一次，平时保持 60 分钟静默。"""
         return ACTIVE_CLASSIFY_EVERY if self.has_unclassified(now) else CLASSIFY_EVERY
 
+    def request_soon(self, now: float | None = None, delay: int = SOON_DELAY) -> None:
+        """群里有人报问题 / 提建议：delay 秒后就整理一次，不等 15 分钟。已经约了更早的就不往后推（他接着补充不会一直拖）。"""
+        at = (now or time.time()) + delay
+        cur = float(getattr(self, "_soon_at", 0) or 0)
+        if not cur or at < cur:
+            self._soon_at = at
+
+    def soon_due(self, now: float | None = None) -> bool:
+        now = now or time.time()
+        cur = float(getattr(self, "_soon_at", 0) or 0)
+        return bool(cur) and cur <= now and now - float(self.meta.get("classified_at") or 0) >= SOON_GAP
+
     def classify(self, now: float | None = None) -> str:
         """把还没整理的消息交给模型；返回说明。没有新消息时什么都不做。"""
         if not self.complete:
             return "没有可用的模型"
         now = now or time.time()
+        if self.soon_due(now):
+            self._soon_at = 0
         if self.fuyu:
             self._unlink_fixed_before()   # 没有新消息也要摘：以前挂错的
         with self._lock:
@@ -781,15 +799,22 @@ class Feedback:
                     i["status"] = "known"
 
     # ---- 当场认出已知问题 ----
-    def find_known(self, text: str, k: int = 3, now: float | None = None) -> list[tuple[float, dict]]:
+    def _reported_by(self, it: dict, sender: str, now: float, days: float = 2) -> bool:
+        return bool(sender) and float(it.get("last_seen") or 0) > now - days * 86400 \
+            and any(r.get("wxid") == sender for r in it.get("reporters") or [])
+
+    def find_known(self, text: str, k: int = 3, now: float | None = None, sender: str = "",
+                   cats: tuple = ("bug", "suggestion")) -> list[tuple[float, dict]]:
         """新消息像哪几条已有的问题 / 建议：idf 加权的字面相似度，取「消息里的词被条目覆盖多少」和「条目标题被消息
-        覆盖多少」的平均，0~1。只比 KNOWN_DAYS 天内还有人提过、没忽略的。"""
+        覆盖多少」的平均，0~1。只比 KNOWN_DAYS 天内还有人提过、没忽略的。
+        sender 是发消息的群友：他自己两天内报过的条目加 SENDER_BOOST（12-07 20:32 小李接着补充「顶部滚动切换」的
+        原因，跟他报的 FB-70「页头滚动切页」字面对不上，浮汐说成「没查到记录」）。"""
         from .fuyu import tokens
         now = now or time.time()
         q = Counter(tokens(own_words(text)))
         if len(q) < 3:
             return []
-        items = [i for i in self.items if i.get("category") in ("bug", "suggestion") and i.get("status") != "ignored"
+        items = [i for i in self.items if i.get("category") in cats and i.get("status") != "ignored"
                  and float(i.get("last_seen") or 0) > now - KNOWN_DAYS * 86400]
         if not items:
             return []
@@ -810,14 +835,36 @@ class Feedback:
             tw = sum(idf(t) for t in tt) or 1
             tcov = sum(idf(t) for t in tt if t in q) / tw
             s = (qcov + tcov) / 2
+            if self._reported_by(it, sender, now):
+                s += SENDER_BOOST
             if s > 0:
                 scored.append((round(s, 3), it))
         scored.sort(key=lambda x: (-x[0], -x[1]["id"]))
         return scored[:k]
 
-    def known_issue(self, text: str, now: float | None = None) -> dict | None:
+    def search(self, query: str, sender: str = "", k: int = 6, now: float | None = None) -> list[dict]:
+        """浮汐回复时查「群里记过没有」：和认已知问题同一套相似度（不再要求字面包含），问题、建议、提问都查；
+        这位群友自己两天内报过的排在前面。"""
+        now = now or time.time()
+        hits = [it for s, it in self.find_known(query, k=k, now=now, sender=sender,
+                                                 cats=("bug", "suggestion", "question")) if s >= SEARCH_FLOOR]
+        mine = [it for it in sorted(self.items, key=lambda i: -float(i.get("last_seen") or 0))
+                if it.get("status") != "ignored" and self._reported_by(it, sender, now, days=1)]
+        out: list[dict] = []
+        for it in mine[:2] + hits:
+            if it not in out:
+                out.append(it)
+        return out[:k]
+
+    def recent_reporter(self, sender: str, now: float | None = None, hours: float = 24) -> bool:
+        """这位群友最近 hours 小时内报过还没处理完的问题 / 建议（他接着补充时要先对上那条）。"""
+        now = now or time.time()
+        return any(it.get("status") not in ("ignored", "fixed", "answered") and it.get("category") in ("bug", "suggestion")
+                   and self._reported_by(it, sender, now, days=hours / 24) for it in self.items)
+
+    def known_issue(self, text: str, now: float | None = None, sender: str = "") -> dict | None:
         """这条消息说的是不是已有的某条反馈：字面相似挑候选，模型判断是不是同一个问题（没模型只认很像的）。"""
-        cands = [(s, it) for s, it in self.find_known(text, now=now) if s >= KNOWN_CAND]
+        cands = [(s, it) for s, it in self.find_known(text, now=now, sender=sender) if s >= KNOWN_CAND]
         if not cands:
             return None
         loose = cands[0][1] if cands[0][0] >= KNOWN_FLOOR else None
@@ -1060,7 +1107,7 @@ class Feedback:
                    "不能说已经修好" + ("；如果对方还没更新到上面说的版本，可以提醒先更新试试"
                                     if re.search(r"v\d", shipped) else ""))
         elif st == "in_progress":
-            now = "开发者正在修，还没修好，也还没发版"
+            now = "正在修，还没修好，也还没发版"
         elif shipped:
             now = shipped
         elif st == "known":
@@ -1068,7 +1115,7 @@ class Feedback:
         elif st == "answered":
             now = "之前在群里解答过"
         else:
-            now = "已经记下转给开发者，还没开始修"
+            now = "已经记下，会自动排进处理，还没开始修"
         return f"{head}\n现在的状态：{now}。"
 
     def ignore(self, iid: int) -> str:

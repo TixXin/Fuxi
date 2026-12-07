@@ -9,7 +9,7 @@
 
 | 已有 | 复用方式 |
 |---|---|
-| bridge 每小时归类 → `/state/feedback.json`（FB-N、状态、原话、附件） | autopilot 的输入；通过已有 SSH 隧道 `127.0.0.1:18790` 读 `GET /feedback` |
+| bridge 每小时归类（有没整理的消息时 15 分钟；群友说了像报问题、提建议的话，约 2 分钟后就整理，这种提前整理离上次至少隔 3 分钟）→ `/state/feedback.json`（FB-N、状态、原话、附件） | autopilot 的输入；通过已有 SSH 隧道 `127.0.0.1:18790` 读 `GET /feedback` |
 | `fuxi-fb claim/done`（`in_progress` / `fixed`） | 认领防撞车（和本地开发会话、`/修` 互斥）；结单后照常在正式版发布时回群 @ 反馈人 |
 | `issues.py` 脱敏开 issue（`from-wechat`） | 不在 Mac 上另写脱敏，调 bridge 开 issue |
 | `fix-local.sh`：独立克隆 `~/.fuxi-fix/Fuyu` + worktree + draft PR + `claude-stuck` | 修复阶段沿用它的目录、分支、标签约定 |
@@ -182,10 +182,17 @@ X / Discord 上的反馈进 issue 由 agent 修，每个 tag 等 CI 全绿才发
 我们照搬的：
 
 - **决策 agent**（`claude -p` 无工具，只读标准输入，`prompts/decide.md` + `decide.schema.json`）替主人在三处拍板：
-  1. 分诊结论是「先问你」时：`go`（替你选方案，写进给实现 agent 的说明）/ `skip` / `hold`（大功能、大改动、数据安全、整体改版才等你）；
-  2. PR 开出来、规则没放行自动合并时：`merge`（开 GitHub 自动合并，CI 全过才合）/ `hold`；
+  1. 分诊结论是「先问你」时：`go`（替你选方案，写进给实现 agent 的说明）/ `skip` / `hold`。2026-12-07 起开工从宽：
+     产品取舍、新功能、L 级、界面改动都 `go`，选最稳妥、最小的方案，新行为默认关或做成选项；只有这几类 `hold` 等你：
+     用户数据的迁移 / 删除 / 同步格式、安全和权限、签名和发版、要你本人给的东西（账号、密钥、素材、商务决定）、
+     需求含糊到写不出验收标准。（之前「大功能、大改动」也 hold，两天里 8 条卡在等你。）
+  2. PR 开出来、规则没放行自动合并时：`merge`（开 GitHub 自动合并，CI 全过才合）/ `hold`；分诊是产品取舍或 L 级、
+     开工是决策 agent 放的，合并要更严：改动集中、默认行为不变、审查干净才 `merge`，否则 `hold` 等你看；
   3. CI 没过时：`rerun`（和改动无关：浏览器没起来、超时、runner 排不到）/ `fix`（agy 按失败日志在同一分支上改、本地测、审查后推）/ `give_up`。
   硬规则（禁区、审查可疑、CI 必须全过、发布说明不许带链接）还在代码里，决策 agent 越不过去。决策 agent 调用失败就退回原来的规则和 1 分钟等待。
+- **被打断马上放回**：守护进程开工时把条目记进 `~/.fuxi-autopilot/inflight.json`，做完（成功失败都算）就划掉；被重装、
+  重启、断电打断的，下次启动立刻发 `interrupted` 事件，bridge 把还停在「在修」的放回「已批准」重新排队（已出 PR 的不动，
+  不占当天开工数）。以前要等 3 小时被当成卡住才重新领（12-07 重装打断了 FB-65、FB-70）。bridge 连不上留着下一轮再试。
 - **CI 自愈**：守护进程等 PR 的检查全部跑完才判定失败（重跑要整个 run 结束），每个 PR 最多自动处理 2 轮，修 CI 不占每天的开工名额。
   2026-12-04 #1454 的 Windows 回归分片「浏览器 60 秒没起来」，决策 agent 判 `rerun`。
 - **GitHub Issue 统一接入**（`autopilot_github_issues`，代码默认关，线上 2026-12-04 打开）：除微信群反馈（`FB-N`）外，仓库近 7 天内新开的公开 Issue（`GH-N`）也自动进入同一套分诊 / 实现 / 审查 / 自动合并 / 自动 beta 队列（自动排除 `from-wechat`、`wontfix`、`invalid`、`duplicate`、`autopilot-skip`、`claude-stuck`、`fixed-in-beta`、bot 账号、仓库主人自己提的（主人的 Issue 是路线图任务，别的会话正在做，自动驾驶不能抢）、已关联 `FB-N` 或已有 PR 的 Issue）。私聊指令同时支持 `51` / `FB-51` / `#1234` / `GH-1234`。

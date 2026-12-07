@@ -74,6 +74,8 @@ CARD_GO_RE = re.compile(
     r"(?:吧|呗)?" + _CARD_REF + r"\s*[。！!~～]*$",
     re.I,
 )
+# 回【浮屿群求助】「建任务」：不调模型，直接把那条求助交给自动驾驶
+HANDOFF_RE = re.compile(r"^(?:那就|就|好[，,]?\s*|可以[，,]?\s*)?(?:建|开|记)(?:个|一?下)?任务(?:吧|呗)?\s*[。！!~～]*$")
 CARD_NO_RE = re.compile(
     r"^(?:别做|不做|先别做|不用做|跳过)(?:了|吧)?" + _CARD_REF + r"\s*[。！!~～]*$",
     re.I,
@@ -134,6 +136,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 
 可用工具白名单：
 - feedback_sync: {} — 立刻把反馈群新消息和刚收到的截图归类成反馈条目
+- handoff_task: {} — 主人回【浮屿群求助】说「建任务 / 开干 / 做这个 / 记个任务」时：把那条求助对上（或当场整理出）反馈条目，直接交给自动驾驶开工（它会开 issue、写代码、出 PR）
 - feedback_list: {"days":7} — 列出最近 N 天群反馈
 - feedback_detail: {"fb_id":0,"query":""} — 查看某条反馈详情（知道编号填 fb_id；只提主题词如「日历」时 fb_id=0 且填 query）
 - feedback_ignore: {"fb_id":0,"query":""} — 忽略某条反馈
@@ -184,6 +187,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 - 上下文里有进行中的远程会话 #R5（设置菜单重设计），最近消息里浮汐刚发的是「统管的审批意见回来了：FB-72 同意按方案 A 做……」，主人说「做」→ {"mode":"chat"}（在接审批意见，不是给 #R5 的）
 - 主人说「你分析下这个问题什么原因导致的 怎么解决」→ {"mode":"chat"}
 - 主人说「0.3.15-beta.4 的更新公告怎么没发到群里」→ {"mode":"act","calls":[{"tool":"announce_status","args":{"query":"0.3.15-beta.4"}}]}
+- 最近消息里浮汐刚发了「【浮屿群求助】小李 在「浮屿用户交流群」问：…回「建任务」」，主人说「建任务」→ {"mode":"act","calls":[{"tool":"handoff_task","args":{}}]}
 - 主人说「把 beta.4 那条发版公告补发一下」→ {"mode":"act","calls":[{"tool":"announce_resend","args":{"query":"beta.4"}}]}
 - 主人说「群里插话概率调成 3」→ {"mode":"act","calls":[{"tool":"setting_set","args":{"key":"free_chat_pct","value":"3"}}]}
 - 最近通知里有「【代理出 PR 了】… PR #1371」，主人说「看过了 没问题 合进去」→ {"mode":"act","calls":[{"tool":"pr_merge","args":{"repo":"TixXin/Fuyu","number":1371}}]}
@@ -202,7 +206,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 TOOLS = tuple(re.findall(r"^- (\w+): ", ROUTER_SYSTEM, re.M))
 # 长结果画成卡片时胶囊上的大字：按调了哪些工具定（不写「主人助手」）；没列的从内容里取
 TOOL_TITLES = {
-    "feedback_sync": "群反馈", "feedback_list": "群反馈", "feedback_detail": "反馈详情", "feedback_ignore": "群反馈",
+    "feedback_sync": "群反馈", "handoff_task": "建任务", "feedback_list": "群反馈", "feedback_detail": "反馈详情", "feedback_ignore": "群反馈",
     "feedback_attach_images": "反馈截图", "issue_open": "开 issue", "issue_fix": "派修",
     "persona_add_rule": "人设规则", "persona_undo_rule": "人设规则", "persona_list_rules": "人设规则",
     "kb_faq_add": "常见问答", "kb_faq_del": "常见问答", "kb_faq_list": "常见问答", "kb_sync": "资料库",
@@ -545,6 +549,12 @@ class OwnerAgent:
         if single and BETA_RE.match(clean):
             self.note_owner_reply(chat)
             return self._exec(chat, "autopilot_beta", {})
+        # 回群求助「建任务」：6 小时内有群求助、且比远程会话最近一次回话新
+        if private and single and HANDOFF_RE.match(clean):
+            h = getattr(self.b, "last_handoff", None) or {}
+            if h and time.time() - float(h.get("at") or 0) <= 6 * 3600 and float(h.get("at") or 0) >= since:
+                self.note_owner_reply(chat)
+                return self._handoff_task()
         # 回分诊卡：「做」「按你推荐来」「别做」对应最近等你回的那张卡
         if private and single:
             res = self._card_shortcut(clean, since)
@@ -777,11 +787,48 @@ class OwnerAgent:
                 pass
         return list(reversed(found))
 
+    def _handoff_task(self, now: float | None = None) -> str:
+        """主人回「建任务」：最近一条群求助对上反馈条目（还没整理就当场整理），交给自动驾驶开工。
+        12-07 20:34 主人回「建任务」，路由只能调 issue_open 又没有编号，最后只回了一张卡片。"""
+        b = self.b
+        now = now or time.time()
+        h = getattr(b, "last_handoff", None) or {}
+        if not h or now - float(h.get("at") or 0) > 6 * 3600:
+            return "最近 6 小时没有群求助可以建任务。要做哪条反馈，说编号（如「做 70」）。"
+        fb = b.feedback
+
+        def pick() -> dict | None:
+            try:
+                it = fb.known_issue(h["q"], sender=h.get("sender") or "")
+                return it or next(iter(fb.search(h["q"], sender=h.get("sender") or "")), None)
+            except Exception as e:
+                log.warning("建任务：对反馈条目失败：%s", e)
+                return None
+
+        it = pick()
+        if it is None:
+            try:
+                fb.classify(now + 31)
+            except Exception as e:
+                log.warning("建任务：当场整理失败：%s", e)
+            it = pick()
+        if it is None:
+            return f"「{h['q'][:40]}」还没整理成反馈条目，过两分钟再说「建任务」，或者直接说编号。"
+        code = fb_mod.fb_code(it["id"])
+        ap = getattr(b, "autopilot", None)
+        if ap is None:
+            return f"{code}「{it['title']}」已经在反馈里了，但自动驾驶没开，没法直接开工。"
+        res = ap.approve(str(it["id"]), go=True, note="主人回「建任务」：群求助里这条直接开干")
+        return f"{code}「{it['title']}」：{res}"
+
     def _exec(self, chat: str, tool: str, args: dict) -> str:
         b = self.b
         log.warning("主人 Agent 调用工具：%s %s", tool, json.dumps(args, ensure_ascii=False)[:120])
 
         # ---- Group A: 群反馈 / 补图 / Issue / 修复 ----
+        if tool == "handoff_task":
+            return self._handoff_task()
+
         if tool == "feedback_sync":
             try:
                 return b.feedback.classify(time.time() + 31)

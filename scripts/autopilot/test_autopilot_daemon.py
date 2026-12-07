@@ -1129,7 +1129,56 @@ class GitHubSpamAndFollowupGuardTest(unittest.TestCase):
         self.assertEqual(events[-1][1], "reopened")
 
 
+class RequeueInterruptedTest(unittest.TestCase):
+    """12-07 19:06 重装守护进程打断了刚开工的 FB-65、FB-70，bridge 上一直是「在修」，要等 3 小时才重新领。"""
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, val in (("WORK", d), ("INFLIGHT", os.path.join(d, "inflight.json")), ("log", lambda *a, **k: None)):
+            p = mock.patch.object(DAEMON, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_work_marks_inflight_and_clears_after(self):
+        seen = []
+        with self.mock.patch.object(DAEMON, "with_live", lambda *a: seen.append(dict(DAEMON._inflight()))):
+            DAEMON.work({"id": 70, "title": "页头滚动切页"}, {}, {})
+            DAEMON.work({"id": 1600, "source": "github", "title": "x"}, {}, {})
+        self.assertEqual([list(x) for x in seen], [["feedback:70"], ["github:1600"]])
+        self.assertEqual(DAEMON._inflight(), {})
+
+        def boom(*a):
+            raise KeyboardInterrupt
+        with self.mock.patch.object(DAEMON, "with_live", boom), self.assertRaises(KeyboardInterrupt):
+            DAEMON.work({"id": 71, "title": "y"}, {}, {})
+        self.assertEqual(DAEMON._inflight(), {}, "进程内出错也清掉；只有进程被杀才留下")
+
+    def test_requeue_posts_interrupted_and_keeps_failures(self):
+        import urllib.error
+        DAEMON._inflight(lambda cur: cur.update({"feedback:65": 1, "feedback:70": 2, "github:1600": 3, "feedback:9": 4}))
+        calls = []
+
+        def fake_api(method, path, body=None, **kw):
+            calls.append((method, path, body))
+            if path == "/feedback/70/autopilot":
+                raise urllib.error.URLError("bridge 在重新部署")
+            if path == "/feedback/9/autopilot":
+                raise urllib.error.HTTPError(path, 404, "not found", {}, None)
+            return {"ok": True}
+        with self.mock.patch.object(DAEMON, "api", fake_api):
+            self.assertFalse(DAEMON.requeue_interrupted())
+        self.assertEqual(set(DAEMON._inflight()), {"feedback:70"}, "连不上的留着下一轮再试，对不上的丢掉")
+        self.assertIn(("POST", "/autopilot/github/1600", {"event": "interrupted"}), calls)
+        self.assertIn(("POST", "/feedback/65/autopilot", {"event": "interrupted"}), calls)
+        calls.clear()
+        with self.mock.patch.object(DAEMON, "api", lambda *a, **k: calls.append(a) or {"ok": True}):
+            self.assertTrue(DAEMON.requeue_interrupted())
+        self.assertEqual(DAEMON._inflight(), {})
+        self.assertEqual([c[1] for c in calls], ["/feedback/70/autopilot"])
+
+
 if __name__ == "__main__":
     unittest.main()
-
-

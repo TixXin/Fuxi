@@ -241,6 +241,23 @@ class UnpromptedTest(unittest.TestCase):
         self.assertNotIn("待办归档", out)
         self.assertIn("Pulse", assist.TRIAGE_SYSTEM)
 
+    def test_feedback_lookup_matches_meaning_and_sender(self):
+        """12-07 20:32：「顶部滚动切换」对不上字面「页头滚动切页」，浮汐说没查到、转给煜哥。"""
+        from fuxi_bridge import feedback as fbm
+        b = bridge()
+        b.feedback = fbm.Feedback(tempfile.mkdtemp(), complete=None)
+        b.feedback.items = [{"id": 70, "category": "bug", "title": "页头滚动切页时内容跳到别的页",
+                             "detail": "滚动页头切换分页，内容和标签对不上", "status": "new", "first_seen": NOW - 1800,
+                             "last_seen": NOW - 1800, "count": 1, "reporters": [{"wxid": "wxid_li", "name": "小李"}],
+                             "quotes": [], "issue": None, "chats": [G]}]
+        out, ok = b._exec_readonly_tool("list_feedback", {"query": "顶部滚动切换 内容和标签不一致"}, [], sender="wxid_li")
+        self.assertTrue(ok)
+        self.assertIn("FB-70", out)
+        out, ok = b._exec_readonly_tool("list_feedback", {"query": "托盘图标不见了"}, [], sender="wxid_li")
+        self.assertIn("FB-70", out, "这位群友一天内自己报过的也带上")
+        out, ok = b._exec_readonly_tool("list_feedback", {"query": "托盘图标不见了"}, [], sender="wxid_zz")
+        self.assertFalse(ok)
+
 
 class ReleaseTimeTest(unittest.TestCase):
     """16:17 小俊问 beta.7 是不是凌晨 1 点发的：浮汐说只有日期，16:20 又编「仓库 11 月中有更新」。"""

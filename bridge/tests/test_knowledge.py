@@ -519,12 +519,19 @@ class AssistTest(unittest.TestCase):
         b.send.assert_not_called()                                    # 私聊不转人工
 
     def test_handoff_once(self):
+        """12-07 起答不上只记进群反馈、不说「转给开发者」，默认也不私聊主人；设置「答不上时私聊我」开着才私聊。"""
         b = assist_bridge()
         with mock.patch("threading.Thread") as th:
             th.return_value.start = lambda: th.call_args.kwargs["target"]()
             p = payload("@浮汐 能导出到 Notion 吗")
             b._assist("g@chatroom", p)
-            self.assertIn("会转给开发者", p.get("fuxi_context", ""))
+            self.assertIn("记进群反馈", p.get("fuxi_context", ""))
+            self.assertNotIn("会转给开发者", p.get("fuxi_context", ""))
+            b.send.assert_not_called()
+            self.assertEqual(b.last_handoff["q"], "能导出到 Notion 吗")
+            b.handoffs.clear()
+            b.cfg.set("handoff_dm", True)
+            b._assist("g@chatroom", payload("@浮汐 能导出到 Notion 吗"))
             msg = b.send.call_args.args[0]
             self.assertEqual(msg.chat, "filehelper")
             self.assertIn("小明 在「浮屿用户群」问", msg.text)
@@ -563,7 +570,7 @@ class AssistTest(unittest.TestCase):
         with mock.patch("threading.Thread"):
             p = payload("@浮汐 更新后打不开了怎么办")
             b._assist("g@chatroom", p)
-        self.assertIn("会转给开发者", p.get("fuxi_context", ""))
+        self.assertIn("记进群反馈", p.get("fuxi_context", ""))
         self.assertEqual(len(b.handoffs), 1)
 
     def test_issue_number_and_bug_match(self):
@@ -591,7 +598,7 @@ class AssistTest(unittest.TestCase):
         b._assist("g@chatroom", p)
         b._handoff.assert_called_once()
         self.assertNotIn("【截图", p.get("fuxi_context", ""))
-        self.assertIn("会转给开发者", p.get("fuxi_context", ""))
+        self.assertIn("记进群反馈", p.get("fuxi_context", ""))
 
     def test_judge_error_keeps_hits(self):
         b = assist_bridge()

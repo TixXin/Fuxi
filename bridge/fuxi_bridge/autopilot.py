@@ -1462,6 +1462,13 @@ class Autopilot:
                 )
                 if not is_gh:
                     self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
+            elif ev == "interrupted":
+                # Mac 守护进程重启时放回上次开了工、没做完的；只认还停在「在修」的（已出 PR、卡住的不动）
+                ap = self.ap(it)
+                if ap.get("stage") == "running":
+                    ap = self._set(it, **base_extra, stage="approved", go=True, started_at=None, stuck=None)
+                    if not is_gh:
+                        self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
             elif ev in ("auth_hold", "quota_hold"):
                 cur_ap = self.ap(it)
                 if cur_ap.get("stage") == "pr":

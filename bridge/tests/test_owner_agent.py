@@ -282,6 +282,32 @@ class QuickReplyTest(unittest.TestCase):
         self.assertIn("「做 57」", out)
         self.b.autopilot.approve.assert_not_called()
 
+    def test_handoff_reply_starts_the_matching_item(self):
+        """12-07 20:34：主人回【浮屿群求助】「建任务」，路由调 issue_open 没编号，什么也没建。"""
+        ap = self.b.autopilot
+        ap.approve.side_effect = lambda ref, go=True, note=None: f"已开工 {ref}（{note}）"
+        self.assertIn("最近 6 小时没有群求助", self.a._handoff_task())
+        self.b.last_handoff = {"at": time.time() - 60, "chat": "g@chatroom", "sender": "wxid_u1", "name": "群友A",
+                               "q": "日历能加上国际节日吗", "mids": []}
+        out = self.dm("建任务")
+        self.assertIn("FB-7「日历支持国际节日」：已开工 7", out)
+        self.assertIn("建任务", ap.approve.call_args.kwargs["note"])
+        self.b.kernel.complete.assert_not_called()
+        self.b.last_handoff["at"] = time.time() - 7 * 3600
+        self.assertIn("最近 6 小时没有群求助", self.a._handoff_task())
+
+    def test_handoff_unclassified_message_classifies_first(self):
+        self.b.last_handoff = {"at": time.time() - 60, "chat": "g@chatroom", "sender": "wxid_zz", "name": "群友B",
+                               "q": "托盘图标点了没反应", "mids": []}
+        with mock.patch.object(self.b.feedback, "classify", return_value="") as cl:
+            out = self.a._handoff_task()
+        cl.assert_called_once()
+        self.assertIn("还没整理成反馈条目", out)
+        self.b.autopilot.approve.assert_not_called()
+        with mock.patch.object(self.b.feedback, "classify", return_value=""):
+            self.assertIn("还没整理成反馈条目", self.a._exec("wxid_owner", "handoff_task", {}))
+        self.assertIn("handoff_task", oa.TOOLS)
+
     def test_no_card_falls_through_to_router(self):
         self.b.autopilot.awaiting.return_value = []
         self.b.kernel.complete.return_value = '{"mode":"chat"}'

@@ -1120,6 +1120,24 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(b.autopilot.started_today(NOW + 40), 0)
 
 
+    def test_interrupted_requeues_running_only(self):
+        """12-07 守护进程重装打断了 FB-65 / FB-70，要等 3 小时才被当成卡住放回队列；现在重启时立即放回。"""
+        b = FakeBridge([item(52), item(53)])
+        b.cfg.set("autopilot_mode", "beta")
+        for iid in (52, 53):
+            b.autopilot.record(iid, {"event": "triage", "triage": TRIAGE, "gate": "auto_fix"}, now=NOW)
+            b.autopilot.approve(str(iid))
+            b.autopilot.record(iid, {"event": "start", "branch": f"autopilot/fb-{iid}"}, now=NOW + 10)
+        b.autopilot.record(53, {"event": "pr", "pr": 1460, "url": "https://x/1460", "review": "approve"}, now=NOW + 20)
+        b.autopilot.record(52, {"event": "interrupted"}, now=NOW + 30)
+        b.autopilot.record(53, {"event": "interrupted"}, now=NOW + 30)
+        ap52, ap53 = b.feedback.get(52)["autopilot"], b.feedback.get(53)["autopilot"]
+        self.assertEqual((ap52["stage"], ap52["go"]), ("approved", True))
+        self.assertEqual(b.feedback.get(52)["status"], "new")
+        self.assertEqual(ap53["stage"], "pr", "已出 PR 的不动")
+        self.assertEqual(ap53["pr"], 1460)
+        self.assertEqual(b.autopilot.started_today(NOW + 40), 1, "放回的不占今天的开工数")
+
 class BatchCardTest(unittest.TestCase):
     def bridge(self, mode="auto"):
         b = FakeBridge([item(51), item(52), item(53)])

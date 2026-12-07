@@ -6,14 +6,26 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import re
 import threading
 import time
 
-from . import feedback, fuyu, mediaread, outreach
+from . import feedback, fuyu, images, mediaread, outreach
 from .messages import Message
-from .sending import SendJob, _h
+from .sending import PRIO_REPLY, SendJob, _h
 
 log = logging.getLogger("fuxi")
+
+
+# 看图结果说的是「白的 / 看不清 / 只有缩略图」：原图换上之后要重看一遍（12-07 FB-75 等 6 张都记成了「纯白」或「只有缩略图」）
+_STALE_SEEN = re.compile(r"纯白|空白|全黑|过模糊|无法辨认|只收到缩略图")
+FETCH_GAP = 20.0   # 同一会话为了下原图最多多久打开一次（秒）
+
+
+def stale_seen(text: str) -> bool:
+    """收件箱里这条图片消息的看图结果是不是「白的 / 看不清 / 只有缩略图」那种。"""
+    _, sep, seen = (text or "").partition("（图片内容：")
+    return bool(sep) and bool(_STALE_SEEN.search(seen))
 
 
 def _date_ts(d: str) -> float:
@@ -189,6 +201,46 @@ class GroupWorkMixin:
             log.info("反馈录屏 %s 看完：%d 字", fname, len(desc))
         return desc
 
+    def fetch_original(self, chat: str):
+        """要看的图只有缩略图：排个界面任务在微信里打开这个会话，让微信去下原图（只打开，不发东西）。
+        Linux 微信只给打开着的会话自动下原图：12-07 Lucifer 14:58、15:14 两张图，原图都是 50 多秒后浮汐回群里
+        说话、打开了那个群才下下来；17:01 主人在群里发的图，浮汐一直待在私聊，原图就一直没有。
+        images.Images.load 等原图时调这里；同一会话 FETCH_GAP 秒内只开一次。返回 SendJob（已入队）或 None。"""
+        if not self.cfg.get("fetch_original") or getattr(self, "paused", False) or getattr(self, "halted", ""):
+            return None
+        last = getattr(self, "_fetch_at", None)
+        if last is None:
+            last = self._fetch_at = {}
+        now = time.monotonic()
+        if chat in last and now - last[chat] < FETCH_GAP:
+            return None
+        last[chat] = now
+        name = self.name_of(chat)
+
+        def action() -> str:
+            self.sender.probe_open(name)
+            log.info("为了下原图打开了会话 %s", name)
+            return "ok"
+
+        return self.enqueue(SendJob(chat=chat, source="gui", verify=False, action=action, priority=PRIO_REPLY))
+
+    def _reseen(self, chat: str, mid: str, jpg: bytes, tag: str, text: str = "") -> str:
+        """原图换上了、收件箱里的看图结果却还是「白的 / 只有缩略图」：用新图重看，把结果改过来。返回新结果。"""
+        if not text:
+            text = (next(iter(self.feedback.records([mid])), None) or {}).get("text") or ""
+        if not stale_seen(text) or not hasattr(self, "_see"):
+            return ""
+        try:
+            got = self._see(chat, jpg, tag)
+        except Exception as e:
+            log.info("反馈图片重看失败 %s：%s", mid, e)
+            return ""
+        if not got or stale_seen(f"（图片内容：{got}"):
+            return ""
+        self.feedback.annotate(mid, f"{text.partition('（图片内容：')[0]}（图片内容：{got}）")
+        log.info("反馈图片 %s 换原图后重看了一遍（%d 字）", mid, len(got))
+        return got
+
     def fetch_feedback_video(self, chat: str, name: str, manual: bool = False):
         """排一个界面任务：在微信里点开这个视频（让微信下载 mp4），下好就把封面换成视频。
         刚收到的视频就在聊天区底部；manual（/feedback/<id>/fetch-videos）时会往上多翻几屏去找。
@@ -274,6 +326,8 @@ class GroupWorkMixin:
                 log.info("反馈附件 %s 已换成%s", fname, "视频文件" if p["kind"] == "video" else "原图")
                 if p["kind"] == "video":
                     self._describe_video_later(new, p.get("mid") or "")
+                elif p.get("mid"):
+                    self._reseen(p["chat"], p["mid"], jpg, tag)
             else:
                 fb.media_retry(fname, now)
 
@@ -291,6 +345,7 @@ class GroupWorkMixin:
         fb, since = self.feedback, time.time() - days * 86400
         recs = fb._inbox(since)
         have = {r["mid"]: r.get("media") for r in recs}
+        texts = {r["mid"]: r.get("text") or "" for r in recs}
         n = up = 0
         for chat in sorted({r["chat"] for r in recs if self.is_feedback_group(r["chat"])}):
             try:
@@ -304,13 +359,15 @@ class GroupWorkMixin:
                 if not have[m.msg_id]:
                     n += bool(self._capture_feedback_media(m, wait=0, tries=1))
                 elif m.type == "image":
-                    up += self._refresh_saved_image(m, have[m.msg_id])
+                    up += self._refresh_saved_image(m, have[m.msg_id], texts.get(m.msg_id, ""))
         if n or up:
-            log.info("补存了 %d 个反馈附件，%d 张缩略图换成了原图", n, up)
+            log.info("补存了 %d 个反馈附件，%d 张缩略图或白图换成了原图", n, up)
         fb.attach_nearby()
 
-    def _refresh_saved_image(self, m: Message, fname: str) -> bool:
-        """旧版存下的可能只是缩略图：原图 / 高清已经下好且明显更大就换上，还没有就排进重试。"""
+    def _refresh_saved_image(self, m: Message, fname: str, text: str = "") -> bool:
+        """旧版存下的可能只是缩略图，或者是解错的纯白图（12-07 之前两段式 wxgf 只解出了透明度蒙版）：
+        原图 / 高清已经下好、而且明显更大或者旧的是纯色新的不是，就换上；看图结果是「白的」的顺便重看。
+        还没有原图就排进重试。"""
         fb = self.feedback
         p = fb.media_path(fname)
         if not p or feedback.media_kind(fname) != "image":
@@ -322,12 +379,20 @@ class GroupWorkMixin:
             return False
         try:
             jpg, tag = self.images.load(m.chat, m.media, wait=0)
+            with open(p, "rb") as f:
+                old = f.read()
         except Exception as e:
             log.debug("反馈图片 %s 重新解密失败：%s", m.media[:8], e)
             return False
-        if tag == "t" or len(jpg) <= os.path.getsize(p) * 1.2:
+        if tag == "t":
+            return False
+        was_flat = images.is_flat(old) and not images.is_flat(jpg)
+        if not was_flat and len(jpg) <= len(old) * 1.2:
             return False
         fb.save_media(m.media, jpg, overwrite=True)
+        if was_flat:
+            log.info("反馈图片 %s 之前存的是纯白图，换成了原图", fname)
+        self._reseen(m.chat, m.msg_id, jpg, tag, text)
         return True
 
     def _feedback_loop(self) -> None:

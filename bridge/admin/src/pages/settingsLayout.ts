@@ -20,7 +20,7 @@ export const TABS: SettingsTab[] = [
       { title: "节奏", keys: ["settle_ms", "group_settle_ms", "stale_sec", "boot_catchup_min", "reply_self"] },
     ],
   },
-  { id: "understand", label: "理解消息", groups: [{ title: "图片和语音", keys: ["vision", "voice"] }] },
+  { id: "understand", label: "理解消息", groups: [{ title: "图片和语音", keys: ["vision", "fetch_original", "voice"] }] },
   {
     id: "proactive",
     label: "主动与限速",

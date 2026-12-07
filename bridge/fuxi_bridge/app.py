@@ -124,6 +124,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.kernel_data = env.get("FUXI_KERNEL_DATA", "/kernel-data")  # 内核 data 卷（只读）挂在这里
         self.images = images.Images(os.path.dirname(os.path.normpath(self.db_root)), self.self_wxid,
                                     os.path.join(state, "imgkey.json"))
+        self.images.fetch = self.fetch_original   # 等原图时在微信里打开会话（见 groupwork.fetch_original）
         self.voices = voice.Voices(self.cache)
         self.media_cache: collections.OrderedDict[str, str] = collections.OrderedDict()   # 看图/语音结果
         self.announcer = announce.Announcer(self, os.path.join(state, "announce"))

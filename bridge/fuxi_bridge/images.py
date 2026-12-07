@@ -16,8 +16,15 @@ V1（头 'V1'）用固定密钥 cfcd208495d565ef；更老的无头格式整文�
 视频在 <账号目录>/msg/video/<年-月>/<名>.mp4，封面 <名>_thumb.jpg（明文 JPEG）。<名> 同样在
 packed_info_data 里。Linux 微信只自动下封面，mp4 要有人在微信里点开视频才会下载。
 
-wxgf 是微信自己的 HEVC 封装：从第一个 00 00 00 01 起就是裸 HEVC 码流，OpenCV 自带的
-FFmpeg 能解出第一帧。
+wxgf 是微信自己的 HEVC 封装：「wxgf」+ 头（第 5 字节是头长）之后是一段或几段
+[4 字节大端长度][裸 HEVC 码流（00 00 00 01 + VPS 开头）]，OpenCV 自带的 FFmpeg 能解出第一帧。
+头长 19 的只有一段彩色图；头长 18 的是两段：先一小段透明度蒙版（灰度，不透明处 255），再是彩色图。
+以前从第一个起始码解到结尾，解出来的是蒙版——纯白（12-07 漫天星河 14:39、Yunjl 15:55 的 FB-75 截图都是这样，
+服务器上近 20 天 108 张 wxgf 里 38 张是两段的）。现在按段切开，取最大的一段当彩色图，另一段当蒙版叠白底。
+
+原图不一定马上有：Linux 微信只给当前打开着的会话自动下原图，别的会话只有缩略图（12-07 Lucifer 15:14 的图，
+原图 55 秒后浮汐回群里说话、打开了那个群才下下来）。所以等原图时先调一次 fetch（app 里接到「在微信里打开这个会话」）。
+解出来是纯色、缩略图却有内容的，当原图解坏了，退回缩略图（宁可看不清，也不说「你的图是白的」）。
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ import struct
 import tempfile
 import threading
 import time
+from typing import Callable
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -93,30 +101,110 @@ def decrypt(data: bytes, key: bytes | None, xor: int | None) -> bytes:
     raise ValueError("不认识的图片格式")
 
 
-def to_jpeg(raw: bytes) -> bytes:
-    """任意格式（wxgf/PNG/JPEG/GIF）→ 长边不超过 MAX_SIDE 的 JPEG。"""
-    import cv2  # 延迟导入：只有看图时才需要
+_START = b"\x00\x00\x00\x01"
+FLAT_STD = 2.0     # 灰度标准差低于这个算纯色图（纯白蒙版是 0）
+THUMB_STD = 8.0    # 缩略图标准差高于这个算有内容
+
+
+def wxgf_parts(raw: bytes) -> list[bytes]:
+    """wxgf 头后面的各段 HEVC 码流（按「4 字节大端长度 + 以 VPS 开头的码流」一段接一段）；认不出返回空表。"""
+    if raw[:4] != b"wxgf" or len(raw) < 5:
+        return []
+    out: list[bytes] = []
+    i = raw[4]
+    while i < len(raw):
+        j = raw.find(_START, max(i, 4))
+        if j < 0 or j + 4 >= len(raw):
+            break
+        n = struct.unpack(">I", raw[j - 4:j])[0]
+        if 0 < n <= len(raw) - j and (raw[j + 4] >> 1) & 0x3F == 32:   # NAL 类型 32 = VPS
+            out.append(raw[j:j + n])
+            i = j + n
+        else:
+            i = j + 1
+    return out
+
+
+def _hevc_frame(stream: bytes):
+    """裸 HEVC 码流的第一帧（BGR）；解不出返回 None。"""
+    import cv2
+
+    fd, path = tempfile.mkstemp(suffix=".hevc")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(stream)
+        cap = cv2.VideoCapture(path)
+        ok, img = cap.read()
+        cap.release()
+    finally:
+        os.unlink(path)
+    return img if ok else None
+
+
+def _over_white(img, alpha):
+    """按透明度（0~1 浮点，形状 h×w×1）叠到白底上；全不透明原样返回。"""
+    import numpy as np
+
+    if float(alpha.min()) >= 0.98:
+        return img
+    return (img.astype(np.float32) * alpha + 255.0 * (1.0 - alpha)).clip(0, 255).astype(np.uint8)
+
+
+def _wxgf_image(raw: bytes):
+    parts = wxgf_parts(raw)
+    if not parts:   # 认不出分段：照老办法从第一个起始码解到结尾
+        i = raw.find(_START)
+        if i < 0:
+            raise ValueError("wxgf 里没有 HEVC 码流")
+        parts = [raw[i:]]
+    main = max(parts, key=len)   # 彩色图最大；蒙版对不透明图只有一两百字节
+    img = _hevc_frame(main)
+    if img is None:
+        raise ValueError("wxgf 解码失败")
+    if len(parts) == 2:
+        mask = _hevc_frame(parts[0] if parts[1] is main else parts[1])
+        if mask is not None and mask.shape[:2] == img.shape[:2]:
+            img = _over_white(img, mask[:, :, :1].astype("float32") / 255.0)
+    return img
+
+
+def _decode(raw: bytes):
+    import cv2
     import numpy as np
 
     if raw[:4] == b"wxgf":
-        i = raw.find(b"\x00\x00\x00\x01")
-        if i < 0:
-            raise ValueError("wxgf 里没有 HEVC 码流")
-        fd, path = tempfile.mkstemp(suffix=".hevc")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw[i:])
-            cap = cv2.VideoCapture(path)
-            ok, img = cap.read()
-            cap.release()
-        finally:
-            os.unlink(path)
-        if not ok:
-            raise ValueError("wxgf 解码失败")
-    else:
-        img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("图片解码失败")
+        return _wxgf_image(raw)
+    buf = np.frombuffer(raw, np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError("图片解码失败")
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":   # 带透明度的 PNG：透明处的颜色是随便填的，叠白底再看
+        full = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+        if full is not None and full.ndim == 3 and full.shape[2] == 4 and full.shape[:2] == img.shape[:2]:
+            top = 65535.0 if full.dtype == np.uint16 else 255.0
+            img = _over_white(img, full[:, :, 3:4].astype(np.float32) / top)
+    return img
+
+
+def flatness(jpeg: bytes) -> float:
+    """JPEG 灰度的标准差（纯色图接近 0）；解不开返回 -1。"""
+    import cv2
+    import numpy as np
+
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
+    return -1.0 if img is None else float(img.std())
+
+
+def is_flat(jpeg: bytes) -> bool:
+    """是不是一张纯色图（纯白、纯黑）。"""
+    return 0 <= flatness(jpeg) < FLAT_STD
+
+
+def to_jpeg(raw: bytes) -> bytes:
+    """任意格式（wxgf/PNG/JPEG/GIF）→ 长边不超过 MAX_SIDE 的 JPEG；透明处叠白底。"""
+    import cv2  # 延迟导入：只有看图时才需要
+
+    img = _decode(raw)
     h, w = img.shape[:2]
     if max(h, w) > MAX_SIDE:
         s = MAX_SIDE / max(h, w)
@@ -160,6 +248,8 @@ class Images:
         self.uin: int | None = None
         self._deriving = threading.Lock()
         self._failed_at = 0.0
+        # 只有缩略图、要等原图时调一次 fetch(chat)：app 里接到「在微信里打开这个会话」，让微信去下原图
+        self.fetch: Callable[[str], None] | None = None
         try:
             with open(state_path) as f:
                 self.uin = int(json.load(f)["uin"])
@@ -236,25 +326,50 @@ class Images:
         return out
 
     def load(self, chat: str, name: str, wait: float = 5.0) -> tuple[bytes, str]:
-        """等原图/高清下好（最多 wait 秒，否则用缩略图），返回 (JPEG, 来源 full|h|t)。"""
+        """等原图/高清下好（最多 wait 秒，否则用缩略图），返回 (JPEG, 来源 full|h|t)。
+        wait > 0 且原图还没有时，先叫 fetch 让微信去下（wait=0 的补扫、换原图不叫，免得反复点界面）。"""
         if not self.ensure_key():
             raise ValueError("还没有图片密钥")
         deadline = time.monotonic() + wait
+        asked = False
         while True:
             found = self.locate(chat, name)
             if "full" in found or "h" in found or time.monotonic() >= deadline:
                 break
+            if not asked and self.fetch is not None:
+                asked = True
+                try:
+                    self.fetch(chat)
+                except Exception as e:
+                    log.info("叫微信下原图失败 %s：%s", name[:8], e)
             time.sleep(0.5)
+        flat = b""
         for tag in ("full", "h", "t"):
             if tag not in found:
                 continue
             try:
                 with open(found[tag], "rb") as f:
                     raw = decrypt(f.read(), self.key, self.xor)
-                return to_jpeg(raw), tag
+                jpg = to_jpeg(raw)
             except (OSError, ValueError) as e:
                 log.info("图片 %s（%s）解不开：%s", name[:8], tag, e)
+                continue
+            if tag != "t" and "t" in found and is_flat(jpg) and self._thumb_has_content(found["t"]):
+                # 原图解出纯色、缩略图却有内容：多半是又遇到没见过的封装，别拿纯白图去看（12-07 白图）
+                log.warning("图片 %s（%s）解出来是纯色、缩略图有内容，改用缩略图", name[:8], tag)
+                flat = flat or jpg
+                continue
+            return jpg, tag
+        if flat:
+            return flat, "full"
         raise ValueError("没找到可用的图片文件")
+
+    def _thumb_has_content(self, path: str) -> bool:
+        try:
+            with open(path, "rb") as f:
+                return flatness(to_jpeg(decrypt(f.read(), self.key, self.xor))) >= THUMB_STD
+        except (OSError, ValueError):
+            return False
 
     # ---- 视频 ----
     def _video_hit(self, name: str, suffix: str) -> str | None:

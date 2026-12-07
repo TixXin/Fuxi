@@ -59,6 +59,9 @@
       uin 用缩略图 JPEG 结尾反推异或字节后在 2^24 内暴力找，几秒，存 `/state/imgkey.json`）→ wxgf（HEVC）用
       OpenCV 解第一帧 → JPEG 交内核 `/api/vision`，描述附在「[图片]」后面。只看最后发言人的最多 3 张；
       失败保留占位。`/设置 看图 全部|只看私聊|关闭`。
+      2026-12-07 修：wxgf 有「透明度蒙版 + 彩色图」两段的（头长 18，近 20 天三分之一），以前解出的是蒙版、整张纯白，
+      现在按段切开取彩色那段、透明处叠白底；原图解出纯色而缩略图有内容时退回缩略图。原图没下时在微信里打开那个会话
+      （Linux 微信只给打开着的会话下原图，设置「等原图时打开会话」）。
 - [x] **语音（M）**：消息行 server_id → `message/media_*.db` 的 VoiceInfo 取 SILK（腾讯版，开头多 0x02）→
       silk-python 解成 16 kHz WAV → 内核扩展 `POST /api/fuxi/asr`（`kernel/fuxi/asr.js`，用内核 voice 配置，
       默认跟随聊天服务商：DeepSeek `/v1/tools/asr` 或千问 `qwen3-asr-flash`）→ 文字附在「[语音 N秒]」后面。

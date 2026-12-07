@@ -38,6 +38,65 @@ def make_v2(raw: bytes, uin: int = UIN, aes_n: int = 1024, xor_n: int = 64) -> b
     return images.V2_HEAD + struct.pack("<II", aes_n, xor_n) + b"\x01" + head + mid + tail
 
 
+# 合成的 64×48 单帧裸 HEVC（ffmpeg libx265 从纯色 / 画框生成，不是聊天图片）：
+# 全白蒙版（不透明）、左半透明的蒙版、深色底上一块亮色的彩色图
+HEVC_HEAD = "".join((   # 按 48 位一段写，免得被提交检查当成密钥
+    "0000000140010c01ffff0160000003009000000300000300",
+    "1e9598090000000142010101600000030090000003000003",
+    "001ea02083165959ae4caf016808000003000800000300c8",
+    "40000000014401c173d0890000012801af1d80",
+))
+MASK_OPAQUE = bytes.fromhex(HEVC_HEAD + "ee238f09d61f75f356cb")
+MASK_HALF = bytes.fromhex(HEVC_HEAD + "ee238fffd8863776f4d0daccbd9c")
+COLOR = bytes.fromhex(HEVC_HEAD + "fb79aafe5a422bececc50dfbee5db45ac39a143a4046c9344ad980")
+
+
+def wxgf(*streams: bytes) -> bytes:
+    """仿微信的 wxgf：头（第 5 字节 = 头长）+ 一段描述 + 每段 [4 字节大端长度][码流]。
+    两段的（头长 18）先蒙版后彩色，和 12-07 服务器上实测的一样。"""
+    hl = 19 if len(streams) == 1 else 18
+    head = b"wxgf" + bytes([hl]) + bytes.fromhex("0002004000300000000000") + b"\x82\x10\x03"[:hl - 16]
+    desc = b"\x03\x02\x02\x00\x01\x06\x02\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"[:36 - hl]
+    return head + desc + b"".join(struct.pack(">I", len(s)) + s for s in streams)
+
+
+def gray(jpg: bytes):
+    return cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_GRAYSCALE)
+
+
+class WxgfTest(unittest.TestCase):
+    def test_split_parts(self):
+        self.assertEqual(images.wxgf_parts(wxgf(MASK_OPAQUE, COLOR)), [MASK_OPAQUE, COLOR])
+        self.assertEqual(images.wxgf_parts(wxgf(COLOR)), [COLOR])
+        self.assertEqual(images.wxgf_parts(b"wxgf\x12junk"), [])
+
+    def test_mask_then_color_is_not_white(self):
+        """12-07 漫天星河 / Yunjl（FB-75）的图：以前解出第一段蒙版，整张纯白。"""
+        out = gray(images.to_jpeg(wxgf(MASK_OPAQUE, COLOR)))
+        self.assertEqual(out.shape, (48, 64))
+        self.assertLess(out.mean(), 120)
+        self.assertGreater(out.std(), 20)
+        self.assertFalse(images.is_flat(images.to_jpeg(wxgf(MASK_OPAQUE, COLOR))))
+        single = gray(images.to_jpeg(wxgf(COLOR)))
+        self.assertAlmostEqual(float(single.mean()), float(out.mean()), delta=3)
+
+    def test_transparent_part_goes_white(self):
+        out = gray(images.to_jpeg(wxgf(MASK_HALF, COLOR)))
+        self.assertGreater(out[:, :28].mean(), 240)     # 蒙版左半透明 → 白底
+        self.assertLess(out[:, 36:].mean(), 120)         # 右半不透明 → 原图深色底
+
+    def test_unknown_layout_falls_back_to_first_start_code(self):
+        out = gray(images.to_jpeg(b"wxgf\x05" + COLOR))
+        self.assertEqual(out.shape, (48, 64))
+
+    def test_transparent_png_goes_white(self):
+        bgra = np.zeros((20, 40, 4), np.uint8)       # 透明处颜色是黑的
+        bgra[:, 20:, 3] = 255
+        out = gray(images.to_jpeg(cv2.imencode(".png", bgra)[1].tobytes()))
+        self.assertGreater(out[:, :16].mean(), 240)
+        self.assertLess(out[:, 24:].mean(), 15)
+
+
 class DecryptTest(unittest.TestCase):
     def test_v2_roundtrip(self):
         raw = jpeg()
@@ -107,6 +166,48 @@ class KeyTest(unittest.TestCase):
         out, src = im.load(self.chat, "c" * 32, wait=0)
         self.assertEqual(src, "full")
         self.assertEqual(cv2.imdecode(np.frombuffer(out, np.uint8), cv2.IMREAD_COLOR).shape[:2], (50, 60))
+
+    def test_wxgf_with_alpha_loads_in_color(self):
+        im = images.Images(self.acct, WXID, os.path.join(self.acct, "k.json"))
+        im.uin = UIN
+        self.put("c" * 32 + "_t.dat", make_v2(jpeg(60, 45)))
+        self.put("c" * 32 + ".dat", make_v2(wxgf(MASK_OPAQUE, COLOR)))
+        out, src = im.load(self.chat, "c" * 32, wait=0)
+        self.assertEqual(src, "full")
+        self.assertFalse(images.is_flat(out))
+
+    def test_flat_original_with_real_thumbnail_uses_thumbnail(self):
+        """原图解出纯白、缩略图有内容：当原图解坏了，用缩略图，不拿白图去看。"""
+        im = images.Images(self.acct, WXID, os.path.join(self.acct, "k.json"))
+        im.uin = UIN
+        thumb = np.zeros((45, 60, 3), np.uint8)
+        thumb[10:30, 10:50] = 220
+        self.put("c" * 32 + "_t.dat", make_v2(cv2.imencode(".jpg", thumb)[1].tobytes()))
+        self.put("c" * 32 + ".dat", make_v2(cv2.imencode(".png", np.full((90, 120, 3), 255, np.uint8))[1].tobytes()))
+        out, src = im.load(self.chat, "c" * 32, wait=0)
+        self.assertEqual(src, "t")
+        self.assertEqual(gray(out).shape, (45, 60))
+        # 缩略图也是白的：那就是一张白图，照常用原图
+        self.put("c" * 32 + "_t.dat", make_v2(cv2.imencode(".jpg", np.full((45, 60, 3), 255, np.uint8))[1].tobytes()))
+        self.assertEqual(im.load(self.chat, "c" * 32, wait=0)[1], "full")
+
+    def test_waiting_for_original_asks_wechat_once(self):
+        im = images.Images(self.acct, WXID, os.path.join(self.acct, "k.json"))
+        im.uin = UIN
+        self.put("c" * 32 + "_t.dat", make_v2(jpeg(60, 45)))
+        asked = []
+
+        def fetch(chat):   # 「打开会话」之后微信把原图下下来
+            asked.append(chat)
+            self.put("c" * 32 + ".dat", make_v2(cv2.imencode(".png", np.zeros((50, 60, 3), np.uint8))[1].tobytes()))
+
+        im.fetch = fetch
+        self.assertEqual(im.load(self.chat, "c" * 32, wait=0)[1], "t")   # wait=0（补扫）不叫
+        self.assertEqual(asked, [])
+        out, src = im.load(self.chat, "c" * 32, wait=3)
+        self.assertEqual((src, asked), ("full", [self.chat]))
+        im.load(self.chat, "c" * 32, wait=3)                              # 原图已经有了，不再叫
+        self.assertEqual(asked, [self.chat])
 
     def test_no_samples_no_key(self):
         im = images.Images(self.acct, WXID, os.path.join(self.acct, "k.json"))

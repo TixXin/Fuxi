@@ -78,7 +78,7 @@ class CardsTest(unittest.TestCase):
         self.assertEqual(cards.title(fb), "最近 7 天的反馈")
         self.assertEqual(cards.title("（你在「群」@ 我的，结果私聊给你）\n自动驾驶：在修 2 个"), "自动驾驶")
         self.assertEqual(cards.title("这是一段特别特别长的第一句话没有任何标点所以不像标题"), "浮汐")
-        self.assertEqual(cards.summary(fb), "最近 7 天的反馈，详见上图")
+        self.assertEqual(cards.summary(fb), "", "只是引出列表的表头：卡片里有了，不单发")
 
     def test_card_uses_given_title(self):
         b = make_bridge()
@@ -115,6 +115,31 @@ class CardsTest(unittest.TestCase):
         b.control.handle.return_value = "已暂停"
         b._run_command("/暂停", reply_to="wxid_owner")
         self.assertEqual([j.text for j in b.sent], ["已暂停"])
+
+    def test_list_header_is_not_sent_alone_after_the_card(self):
+        """12-07 13:22「看看群反馈」：发完卡片又单发了一行「最近 7 天的反馈（/fb 编号 看详情…）：」。"""
+        listing = ("最近 7 天的反馈（/fb 编号 看详情，/fix 编号 [mac|win] [fg] 修复，/ignore 编号）：\n"
+                   + "\n".join(f"FB-{60 + i} [问题] 第 {i} 条：岛收起后弹出的选项窗口没跟着收起 → issue #{1500 + i}" for i in range(16)))
+        b = make_bridge()
+        with mock.patch.object(cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx"):
+            out = b._card_reply("wxid_owner", listing, "群反馈")
+        self.assertTrue(cards.nothing_more(out))
+        b = make_bridge()
+        b._control_hashes = []
+        b.control = mock.Mock()
+        b.control.handle.return_value = listing
+        with mock.patch.object(cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx"):
+            b._run_command("/fb", reply_to="wxid_owner")
+        self.assertEqual([bool(j.image) for j in b.sent], [True], "只发卡片")
+        # 画不出卡片：整段文字照发
+        b = make_bridge()
+        b._control_hashes = []
+        b.control = mock.Mock()
+        b.control.handle.return_value = listing
+        with mock.patch.object(cards, "render", return_value=None):
+            b._run_command("/fb", reply_to="wxid_owner")
+        self.assertEqual([j.text for j in b.sent], [listing])
+        self.assertFalse(cards.nothing_more("反馈群：浮屿用户交流群；68 条（待处理 9）"))
 
     def test_owner_agent_tool_titles(self):
         self.assertTrue(set(TOOL_TITLES) <= set(TOOLS))

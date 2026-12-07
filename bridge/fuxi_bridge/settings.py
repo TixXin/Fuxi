@@ -44,6 +44,9 @@ class Item:
 ITEMS: list[Item] = [
     Item("vision", "看图", "choice", "all", "收到图片时用内核的看图模型看懂内容",
          {"all": "全部", "private": "只看私聊", "off": "关闭"}, env="FUXI_VISION"),
+    Item("fetch_original", "等原图时打开会话", "bool", True,
+         "要看图、原图却还没下载（只有缩略图）时，在微信里打开那个会话让微信去下原图（只打开，不发任何东西；"
+         "Linux 微信只给打开着的会话自动下原图）；同一会话 20 秒内最多开一次"),
     Item("voice", "语音转文字", "choice", "all", "收到语音时用内核的语音识别转成文字（服务商跟随内核 voice 配置）",
          {"all": "全部", "private": "只听私聊", "off": "关闭"}),
     Item("care_on", "主动搭话", "bool", True, "一阵子没人说话时主动找主人聊一句（时段/间隔/上限由内核定）",
@@ -164,6 +167,8 @@ ITEMS: list[Item] = [
          "（花每月 $100 的 API 额度）",
          {"claude": "Claude", "gemini": "Gemini Deep Research"}),
     Item("research_timeout_min", "调研超时分钟", "int", 45, "单个调研任务最多跑多少分钟，超时判失败（不重跑）", min=5, max=180),
+    Item("research_cards", "调研报告发卡片", "bool", True,
+         "调研跑完先私发卡片图（最多 3 张，仿版本更新分享图），再发一句摘要；关掉或画图、发图失败时照旧分段发文字"),
     Item("group_tip_at", "每周小贴士", "text", "周四 12:30",
          "每周这个时候在反馈群发一条「你可能不知道」的功能小贴士（从浮屿功能文档里挑，优先跟最近提问相关的），如「周四 12:30」；空 = 不发"),
     Item("watch_groups", "只读的同类群", "list", [],

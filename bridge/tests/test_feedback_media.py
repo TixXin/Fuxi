@@ -456,3 +456,106 @@ class FetchVideoTest(_MediaBase):
         job.action()
         self.assertEqual(b.sender.open_media.call_args.kwargs["max_scroll"], 80)
         self.assertEqual(f.items[0]["images"], [cover, "p.jpg"], "没找到就保持封面")
+
+
+class FetchOriginalTest(_MediaBase):
+    """12-07：Linux 微信只给打开着的会话下原图。等原图时先在微信里打开那个会话。"""
+
+    def wire(self):
+        import queue
+        from fuxi_bridge import settings
+        b = self.b
+        b.cfg = settings.Settings(os.path.join(self.acct, "s.json"), {})
+        b.cfg.set("human_quiet_s", 0)
+        b.sendq, b.halted, b.paused = queue.Queue(), "", False
+        b.names_cache = {self.chat: "浮屿用户交流群"}
+        b.sender = mock.Mock()
+        b.images.fetch = b.fetch_original
+        return b
+
+    def test_thumbnail_only_opens_the_chat_and_gets_the_original(self):
+        from fuxi_bridge.sending import PRIO_REPLY
+        b = self.wire()
+        name = "8" * 32
+        self.put(self.img_dir, f"{name}_t.dat", make_v2(jpeg(60, 45)))
+        orig = cv2.imencode(".png", np.zeros((90, 120, 3), np.uint8))[1].tobytes()
+        b.sender.probe_open.side_effect = lambda chat: self.put(self.img_dir, f"{name}.dat", make_v2(orig))
+        jobs = []
+
+        def worker():
+            job = b.sendq.get(timeout=3)
+            jobs.append(job)
+            b._attempt(job)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        out, src = b.images.load(self.chat, name, wait=3)
+        t.join()
+        self.assertEqual(src, "full")
+        b.sender.probe_open.assert_called_once_with("浮屿用户交流群")
+        b.sender.send_text.assert_not_called()
+        self.assertEqual((jobs[0].priority, jobs[0].verify, jobs[0].ok), (PRIO_REPLY, False, True))
+        self.assertIsNone(b.fetch_original(self.chat), "20 秒内同一会话不再开")
+        self.assertTrue(b.sendq.empty())
+
+    def test_setting_off_or_paused_does_nothing(self):
+        b = self.wire()
+        b.cfg.set("fetch_original", False)
+        self.assertIsNone(b.fetch_original(self.chat))
+        b.cfg.set("fetch_original", True)
+        b.paused = True
+        self.assertIsNone(b.fetch_original(self.chat))
+        self.assertTrue(b.sendq.empty())
+
+
+class WhiteAttachmentRepairTest(_MediaBase):
+    """12-07 之前两段式 wxgf 解成了纯白：反馈附件存的白图、看图记的「纯白」，换上原图后补救。"""
+
+    def test_stale_seen(self):
+        from fuxi_bridge.groupwork import stale_seen
+        self.assertTrue(stale_seen("[图片]（图片内容：图片为纯白色，没有任何可见内容。）"))
+        self.assertTrue(stale_seen("[图片]（图片内容：只收到缩略图，原图还没下载下来，看不清细节）"))
+        self.assertFalse(stale_seen("[图片]（图片内容：插件详情页，「受限运行」）"))
+        self.assertFalse(stale_seen("[图片] 截图是空白的"), "群友自己说的不算")
+
+    def test_backfill_replaces_white_attachment_and_looks_again(self):
+        from fuxi_bridge import settings
+        from .test_images import COLOR, MASK_OPAQUE, wxgf
+        b, f = self.b, self.f
+        b.cfg = settings.Settings(os.path.join(self.acct, "s.json"), {})
+        b.cfg.set("feedback_groups", self.chat)
+        name = "3" * 32
+        self.put(self.img_dir, f"{name}_t.dat", make_v2(jpeg(60, 45)))
+        self.put(self.img_dir, f"{name}.dat", make_v2(wxgf(MASK_OPAQUE, COLOR)))
+        m = self.msg(12, "image", name, "[图片]")
+        f.add(m.msg_id, time.time() - 600, self.chat, "wxid_l", "Yunjl", "[图片]")
+        f.annotate(m.msg_id, "[图片]（图片内容：图片为纯白色，没有任何可见的文字，无法辨认细节。）")
+        white = cv2.imencode(".jpg", np.full((48, 64, 3), 255, np.uint8))[1].tobytes()
+        fname = f.save_media(name, white)
+        f.annotate_media(m.msg_id, fname)
+        b.reader = mock.Mock()
+        b.reader.history.return_value = [m]
+        b._see = mock.Mock(return_value="深色窗口，左上一块亮色按钮")
+        b._backfill_feedback_media()
+        with open(f.media_path(fname), "rb") as fh:
+            self.assertFalse(images.is_flat(fh.read()), "白图换成了原图")
+        self.assertEqual(f._inbox(0)[0]["text"], "[图片]（图片内容：深色窗口，左上一块亮色按钮）")
+        b._backfill_feedback_media()
+        self.assertEqual(b._see.call_count, 1, "改过来之后不再重看")
+
+    def test_upgraded_thumbnail_looks_again(self):
+        name = "2" * 32
+        b, f = self.b, self.f
+        self.put(self.img_dir, f"{name}_t.dat", make_v2(jpeg(12, 8)))
+        m = self.msg(13, "image", name, "[图片]")
+        f.add(m.msg_id, time.time() - 60, self.chat, "wxid_l", "Lucifer", "[图片]")
+        fname = b._capture_feedback_media(m, wait=0, tries=1)
+        f.annotate(m.msg_id, "[图片]（图片内容：只收到缩略图，原图还没下载下来，看不清细节；别猜图里有什么）")
+        rng = np.random.default_rng(2)
+        big = cv2.imencode(".png", rng.integers(0, 255, (90, 120, 3), dtype=np.uint8))[1].tobytes()
+        self.put(self.img_dir, f"{name}.dat", make_v2(big))
+        b._see = mock.Mock(return_value="设置页截图")
+        b._upgrade_feedback_media(f.meta["media_pending"][fname]["since"] + 61)
+        self.assertNotIn(fname, f.meta["media_pending"])
+        self.assertEqual(f.records([m.msg_id])[0]["text"], "[图片]（图片内容：设置页截图）")
+        self.assertEqual(b._see.call_args.args[2], "full")

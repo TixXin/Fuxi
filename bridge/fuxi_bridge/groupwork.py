@@ -514,6 +514,11 @@ class GroupWorkMixin:
     def _fuyu_events(self, events: list[dict]) -> None:
         """浮屿仓库同步发现变化：发正式版时通知群里的反馈人（见 outreach.py）；按「浮屿动态」设置私聊主人（文件传输助手）。"""
         for e in events:
+            if e.get("type") == "new_release" and e.get("prerelease") and hasattr(self, "autopilot"):
+                try:
+                    self.autopilot.on_prerelease(e["tag"], e.get("at") or "")
+                except Exception:
+                    log.exception("手动测试版的修好通知出错")
             if e.get("type") == "new_release" and not e.get("prerelease"):
                 if self.cfg.get("outreach"):
                     threading.Thread(target=self.outreach.on_release, args=(e["tag"],), name="fix-notify", daemon=True).start()

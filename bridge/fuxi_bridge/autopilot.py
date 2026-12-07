@@ -980,6 +980,35 @@ class Autopilot:
         self.b.cfg.set("autopilot_mode", target)
         return f"已解除撤回冻结，自动驾驶模式恢复为：{MODES[target]}"
 
+    def on_prerelease(self, tag: str, at_iso: str = "", now: float | None = None, notify: bool = True) -> list[int]:
+        """手动发的测试版（main 上有非自动驾驶提交、主人自己发版）Mac 不会回写 released：按发版时间把之前已合并的
+        FB / GH 条目记成随这一版发出，并在群里 @ 原反馈人（12-06～12-07 的 beta.5～7 都是手动发的，修好的反馈没人通知）。
+        自动 beta 的条目 Mac 已回写成 released，不会再记；群通知也按 tag 去重。返回记上的 FB 编号。"""
+        now = now or time.time()
+        tag = (tag or "").strip()
+        if not tag or "-" not in tag:
+            return []
+        from .fuyu import _ts
+        cut = _ts(at_iso) or now
+
+        def due(it: dict) -> bool:
+            ap = self.ap(it)
+            return ap.get("stage") == "merged" and 0 < float(ap.get("merged_at") or 0) <= cut
+
+        ids = [it["id"] for it in self.b.feedback.items if due(it)]
+        gh_ids = [int(it["id"]) for it in self._all_gh_views() if due(it)]
+        for iid in ids:
+            self.record(iid, {"event": "released", "tag": tag}, now)
+        for num in gh_ids:
+            self.record_gh(num, {"event": "released", "tag": tag}, now)
+        if ids or gh_ids:
+            codes = "、".join([fb.fb_code(i) for i in ids] + [gh_code(i) for i in gh_ids])
+            log.info("测试版 %s（不是自动 beta 发的）带上了 %s", tag, codes)
+            self.notice(f"🤖 测试版 {tag} 不是自动驾驶发的，带上了 {codes}" + ("，已在群里通知原反馈人" if ids and notify else ""), now)
+        if ids and notify:
+            self._notify_beta_groups(tag, ids, now)
+        return ids
+
     def on_stable_release(self, stable_tag: str, now: float | None = None) -> int:
         """正式版发布毕业钩子：把此前在测试版修好且未重开的 FB-N 标 fixed_in，并把关联 GitHub Issue 排入毕业关单队列。"""
         now = now or time.time()

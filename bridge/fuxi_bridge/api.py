@@ -413,6 +413,17 @@ def serve(bridge: "Bridge") -> None:
                 except ValueError as e:
                     return self._json(404, {"ok": False, "error": str(e)})
                 return self._json(200, {"ok": True, "queued": n})
+            if path == "/autopilot/prerelease":
+                # 手动发的测试版补记：把发版前已合并的条目记成随这一版发出，notify=true 时在群里 @ 原反馈人（每群一条）
+                body = self._body()
+                if body is None:
+                    return
+                rel = bridge.fuyu.get_release(str(body.get("tag") or ""), fetch_missing=False)
+                if not rel or not rel.get("prerelease"):
+                    return self._json(404, {"ok": False, "error": "没找到这个测试版（先 /浮屿 同步一下）"})
+                ids = bridge.autopilot.on_prerelease(rel["tag_name"], rel.get("published_at") or "",
+                                                     notify=bool(body.get("notify")))
+                return self._json(200, {"ok": True, "tag": rel["tag_name"], "items": ids})
             if path == "/autopilot/beta":
                 body = self._body()
                 if body is None:

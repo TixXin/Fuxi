@@ -630,6 +630,25 @@ class GitHubIssueTest(unittest.TestCase):
         b2.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.3", "items": [51]}, now=NOW)
         self.assertEqual([j for j in b2.sent_jobs if j.chat == "g@chatroom"], [])
 
+    def test_hand_released_beta_notifies_merged_items_once(self):
+        # 12-06～12-07 beta.5～7 都是手动发的（main 上有非自动驾驶提交），修好的反馈没人回群通知
+        import datetime as dt
+        b = FakeBridge([item(51), item(52)], feedback_groups={"g@chatroom"})
+        b.autopilot.record(51, {"event": "merged", "sha": "s1"}, now=NOW)
+        b.autopilot.record(52, {"event": "merged", "sha": "s2"}, now=NOW + 7200)       # 发版之后才合并
+        at = dt.datetime.fromtimestamp(NOW + 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(b.autopilot.on_prerelease("v0.3.16-beta.6", at, now=NOW + 3700), [51])
+        self.assertEqual(b.feedback.get(51)["autopilot"]["released_in"], "v0.3.16-beta.6")
+        self.assertEqual(b.feedback.get(52)["autopilot"]["stage"], "merged", "发版后合并的等下一版")
+        group = [j for j in b.sent_jobs if j.chat == "g@chatroom"]
+        self.assertEqual(len(group), 1)
+        self.assertIn("v0.3.16-beta.6", group[0].text)
+        # 同一版 Mac 又回写 released（自动 beta 和同步撞上）：不重复通知
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.6", "items": [51]}, now=NOW + 3800)
+        self.assertEqual(len([j for j in b.sent_jobs if j.chat == "g@chatroom"]), 1)
+        self.assertEqual(b.autopilot.on_prerelease("v0.3.16", at, now=NOW + 3900), [], "正式版走毕业")
+        self.assertEqual(b.autopilot.on_prerelease("v0.3.16-beta.7", at, now=NOW + 4000), [], "没有新合并的")
+
     def test_reviewed_sha_exposed_and_updated_for_feedback_item(self):
         b = FakeBridge([item(51)])
         b.autopilot.record(51, {"event": "pr", "pr": 1440, "auto_merge": True, "reviewed_sha": "aaa111"}, now=NOW)

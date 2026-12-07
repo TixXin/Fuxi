@@ -1,7 +1,7 @@
 """长文本 → 仿浮屿版本更新分享图的卡片图：纯 Pillow 绘制，服务器上不需要浏览器。
 
-给私聊里主人助手（owner-agent）的长回复用：≥600 字或 ≥8 个列表/标题行时画成一张图，
-再配一句结论；画不出来（没字体、太长）就返回 None，调用方照旧发文字。
+给私聊里主人助手（owner-agent）和遥控指令（/fb 等）的长回复用：≥600 字或 ≥8 个列表/标题行时画成一张图，
+再配一句结论；画不出来（没字体、太长）就返回 None，调用方照旧发文字。胶囊上的标题跟内容走（「群反馈」「自动驾驶」…）。
 """
 
 from __future__ import annotations
@@ -66,8 +66,33 @@ def summary(text: str, limit: int = SUMMARY_LIMIT) -> str:
         m = re.search(r"[。！？!?]", line)
         if m and m.end() < len(line):
             line = line[:m.end()]
+        if line.endswith(("：", ":")):
+            # 「最近 7 天的反馈（/fb 编号 看详情…）：」这种引出列表的话：去掉用法括号和冒号，指向图
+            line = re.sub(r"[（(][^（()）]*/[^（()）]*[)）]", "", line).rstrip("：: ") + "，详见上图"
         return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
     return ""
+
+
+TITLE_MAX = 12
+GENERIC_TITLES = {"结论", "总结", "小结", "概述", "摘要", "说明", "详情", "背景", "细节", "接下来", "下一步"}
+
+
+def title(text: str, fallback: str = "浮汐") -> str:
+    """卡片胶囊上的标题（调用方没给时）：第一个不泛泛的 Markdown 标题，
+    或前几行里冒号 / 括号前那几个字（「最近 7 天的反馈（…）：」→「最近 7 天的反馈」）；都不像就用 fallback。"""
+    lines = [ln.strip() for ln in strip_marker(text).splitlines() if ln.strip()]
+    for ln in lines:
+        m = re.match(r"^#{1,6}\s+(.*)$", ln)
+        if m:
+            t = _plain(m.group(1))
+            if t and t not in GENERIC_TITLES and len(t) <= TITLE_MAX:
+                return t
+    for ln in lines[:3]:
+        first = _plain(re.sub(r"^(?:#{1,6}\s+|[-*•]\s+|\d+[.、)]\s*)", "", ln))
+        head = re.split(r"[：:（(，,。；;！!？?\[【]", first, maxsplit=1)[0].strip()
+        if 2 <= len(head) <= TITLE_MAX and head not in GENERIC_TITLES:
+            return head
+    return fallback
 
 
 def _plain(s: str) -> str:
@@ -231,7 +256,7 @@ def render(text: str, head: str, sub: str = "", foot_left: str = "", foot_right:
 
     t_w = _font(24).getlength(kicker) / SCALE
     v_w = _font(52).getlength(head) / SCALE
-    island_w = min(WIDTH - pad * 2, max(t_w, v_w) + 40 + 56 + 38)
+    island_w = min(WIDTH - pad * 2, max(t_w, v_w) + 40 + 56 + 60)
     island_h = 22 + 24 * 1.3 + 52 * 1.15 + 22
     y = 64 + island_h + 22 + 24 * 1.4 + 44
     tile_tops = []

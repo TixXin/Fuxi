@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from fuxi_bridge import cards
+from fuxi_bridge import cards, control
 from fuxi_bridge.app import Bridge
+from fuxi_bridge.owner_agent import TOOL_TITLES, TOOLS, OwnerAgent
 from fuxi_bridge.sending import SendJob
 
 LONG = "结论：可以合并。后面是细节。\n\n## 现在的情况\n" + "\n".join(f"- 第 {i} 条 `a.py` 的 **改动**" for i in range(12)) + "\n\n↩"
@@ -69,6 +70,59 @@ class CardsTest(unittest.TestCase):
         b = make_bridge(fail_image=True)
         with mock.patch.object(cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx"):
             self.assertEqual(b._card_reply("wxid_owner", LONG), LONG)
+
+    def test_title_follows_content(self):
+        self.assertEqual(cards.title(LONG), "现在的情况")
+        self.assertEqual(cards.title("## 结论\n- a\n## 待合并的 PR\n- b"), "待合并的 PR")
+        fb = "最近 7 天的反馈（/fb 编号 看详情，/fix 编号 [mac|win] [fg] 修复，/ignore 编号）：\nFB-61 [建议] x"
+        self.assertEqual(cards.title(fb), "最近 7 天的反馈")
+        self.assertEqual(cards.title("（你在「群」@ 我的，结果私聊给你）\n自动驾驶：在修 2 个"), "自动驾驶")
+        self.assertEqual(cards.title("这是一段特别特别长的第一句话没有任何标点所以不像标题"), "浮汐")
+        self.assertEqual(cards.summary(fb), "最近 7 天的反馈，详见上图")
+
+    def test_card_uses_given_title(self):
+        b = make_bridge()
+        with mock.patch.object(cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx") as r:
+            b._card_reply("wxid_owner", LONG, "群反馈")
+            self.assertEqual(r.call_args[0][1], "群反馈")
+            b._card_reply("wxid_owner", LONG)
+            self.assertEqual(r.call_args[0][1], "现在的情况")
+            self.assertNotIn("主人助手", [c[0][1] for c in r.call_args_list])
+
+    def test_command_titles(self):
+        self.assertEqual(control.title_of("/fb"), "群反馈")
+        self.assertEqual(control.title_of("/反馈 FB-61"), "FB-61")
+        self.assertEqual(control.title_of("/fb 61"), "FB-61")
+        self.assertEqual(control.title_of("/fb 摘要"), "反馈摘要")
+        self.assertEqual(control.title_of("/自动驾驶"), "自动驾驶")
+        self.assertEqual(control.title_of("/暂停"), "")
+        self.assertEqual(control.title_of(""), "")
+        self.assertTrue(set(control.TITLES) <= set(control.COMMANDS.values()))
+
+    def test_long_command_reply_goes_out_as_card(self):
+        b = make_bridge()
+        b._control_hashes = []
+        b.control = mock.Mock()
+        b.control.handle.return_value = LONG
+        with mock.patch.object(cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx") as r:
+            b._run_command("/fb", reply_to="wxid_owner")
+        self.assertEqual(r.call_args[0][1], "群反馈")
+        self.assertEqual([bool(j.image) for j in b.sent], [True, False])
+        self.assertEqual(b.sent[1].text, "结论：可以合并。")
+        b = make_bridge()
+        b._control_hashes = []
+        b.control = mock.Mock()
+        b.control.handle.return_value = "已暂停"
+        b._run_command("/暂停", reply_to="wxid_owner")
+        self.assertEqual([j.text for j in b.sent], ["已暂停"])
+
+    def test_owner_agent_tool_titles(self):
+        self.assertTrue(set(TOOL_TITLES) <= set(TOOLS))
+        a = object.__new__(OwnerAgent)
+        self.assertEqual(a.card_title("wxid_owner"), "")
+        a._card_titles = {"wxid_owner": "群反馈"}
+        self.assertEqual(a.card_title("wxid_owner"), "群反馈")
+        self.assertEqual(a.card_title("wxid_owner"), "")
 
     def test_save_keeps_recent(self):
         d = tempfile.mkdtemp()

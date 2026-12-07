@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from typing import TYPE_CHECKING
 
@@ -115,6 +116,36 @@ def sticker_ext(data: bytes) -> str:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ".webp"
     return ""
+
+
+# 长回报画成卡片时胶囊上的大字：跟着指令走（不写「主人助手」）；没列的从内容里取
+TITLES = {
+    "help": "指令帮助", "status": "运行状态", "list_allow": "白名单", "settings": "设置",
+    "announce_list": "待发公告", "knowledge": "资料库", "fuyu": "浮屿动态", "feedback": "群反馈",
+    "profiles": "用户档案", "testers": "测试员", "fieldtest": "真机实测", "fix": "派修", "open_issue": "开 issue",
+    "autopilot": "自动驾驶", "autopilot_why": "处理经过", "outreach": "营业", "scheduled": "定时消息",
+    "moderation": "群管", "selfcheck": "自检", "tips": "小贴士", "watch_report": "同类动态", "survey": "问卷",
+    "remote_agent": "远程会话", "tasks": "后台任务", "research": "联网调研",
+}
+
+
+FEEDBACK_TITLES = {"整理": "反馈整理", "sync": "反馈整理", "classify": "反馈整理",
+                   "摘要": "反馈摘要", "digest": "反馈摘要", "小结": "反馈小结", "summary": "反馈小结"}
+
+
+def title_of(text: str) -> str:
+    """遥控指令对应的卡片标题；「/fb 61」这种看单条的写成「FB-61」。不是指令返回空串。"""
+    if not (text or "").strip():
+        return ""
+    cmd, arg = parse(text)
+    name = COMMANDS.get(cmd, "")
+    if name == "feedback" and arg:
+        from . import feedback as fb_mod
+        iid = fb_mod.parse_fb_id(arg)
+        if iid is not None:
+            return f"FB-{iid}"
+        return FEEDBACK_TITLES.get(arg.strip().lower(), TITLES["feedback"])
+    return TITLES.get(name, "")
 
 
 class Control:

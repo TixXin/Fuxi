@@ -84,12 +84,14 @@ THUMB_ONLY = "只收到缩略图，原图还没下载下来，看不清细节；
 
 class ReplyMixin:
 
-    def _card_reply(self, chat: str, text: str) -> str:
-        """主人助手的长回复先发成分享图风格的卡片，返回还要发的那句结论；画不出、发不出图时原样返回。"""
+    def _card_reply(self, chat: str, text: str, title: str = "") -> str:
+        """主人助手和遥控指令的长回复先发成分享图风格的卡片，返回还要发的那句结论；画不出、发不出图时原样返回。
+        title 是胶囊上的大字（「群反馈」「自动驾驶」…），没给就从内容里取。"""
         if chat.endswith("@chatroom") or not cards.worthy(text):
             return text
         try:
-            png = cards.render(text, "主人助手", time.strftime("%Y-%m-%d %H:%M"), "浮汐 · 私聊", "fuxi-bridge")
+            png = cards.render(text, title or cards.title(text), time.strftime("%Y-%m-%d %H:%M"),
+                               "浮汐 · 私聊", "fuxi-bridge")
         except Exception as e:
             log.warning("主人助手长回复画卡片失败，改发文字：%s", e)
             return text

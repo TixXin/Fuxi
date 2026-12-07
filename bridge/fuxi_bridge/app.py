@@ -481,6 +481,13 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             owner = msg.sender if msg is not None and msg.sender in masters else self.owner_chat()
             reply = f"（你在「{self.name_of(reply_to)}」发的 {text.split()[0] if text.split() else '命令'}，结果私聊给你）\n{reply}"
             reply_to = owner
+        if reply:
+            # 私聊里的长回报（/fb 反馈列表、/自动驾驶……）和主人助手一样画成卡片，再跟一句结论
+            card_text = self._card_reply(reply_to, reply, control.title_of(text))
+            if card_text != reply:
+                reply = card_text
+                if ch is not None:
+                    ch.append(_h(reply))
         job = self.send(SendJob(chat=reply_to, text=reply, source="control"))
         if job.error:
             log.error("遥控回报发送失败（%s）：%s", reply_to, job.error)
@@ -493,7 +500,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         owner = sender if sender in masters else self.owner_chat()
         if not owner:
             return reply
-        text = self._card_reply(owner, f"（你在「{self.name_of(chat)}」@ 我的，结果私聊给你）\n{reply}")
+        agent = getattr(self, "owner_agent", None)
+        title = agent.card_title(chat) if agent is not None and hasattr(agent, "card_title") else ""
+        text = self._card_reply(owner, f"（你在「{self.name_of(chat)}」@ 我的，结果私聊给你）\n{reply}", title)
         job = self.send(SendJob(chat=owner, text=text, source="control"))
         if not job.ok:
             log.warning("主人在群里交代的事，结果私聊没发出去（%s），只在群里说一声", job.error)
@@ -873,7 +882,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 if agent_reply is not None and chat.endswith("@chatroom") and self._is_user_group(chat):
                     agent_reply = self._owner_agent_to_dm(chat, payload, agent_reply)
                 if agent_reply is not None:
-                    agent_reply = self._card_reply(chat, agent_reply)
+                    agent_reply = self._card_reply(chat, agent_reply,
+                                                   agent.card_title(chat) if hasattr(agent, "card_title") else "")
                     ch = getattr(self, "_control_hashes", None)
                     if ch is not None:
                         ch.append(_h(agent_reply))

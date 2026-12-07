@@ -177,6 +177,18 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 """
 # 白名单里的工具名（自身状态按它归纳「能直接做什么」）
 TOOLS = tuple(re.findall(r"^- (\w+): ", ROUTER_SYSTEM, re.M))
+# 长结果画成卡片时胶囊上的大字：按调了哪些工具定（不写「主人助手」）；没列的从内容里取
+TOOL_TITLES = {
+    "feedback_sync": "群反馈", "feedback_list": "群反馈", "feedback_detail": "反馈详情", "feedback_ignore": "群反馈",
+    "feedback_attach_images": "反馈截图", "issue_open": "开 issue", "issue_fix": "派修",
+    "persona_add_rule": "人设规则", "persona_undo_rule": "人设规则", "persona_list_rules": "人设规则",
+    "kb_faq_add": "常见问答", "kb_faq_del": "常见问答", "kb_faq_list": "常见问答", "kb_sync": "资料库",
+    "fuyu_sync": "浮屿仓库", "community_sync": "插件市场", "fuyu_status": "进度查询", "pr_merge": "合并 PR",
+    "remote_start": "远程会话", "remote_close": "远程会话", "system_status": "运行状态",
+    "setting_get": "设置", "setting_set": "设置", "pause_bot": "运行状态", "schedule_send": "定时消息",
+    "announce_status": "发版公告", "announce_resend": "发版公告", "autopilot_status": "自动驾驶",
+    "autopilot_why": "处理经过", "autopilot_beta": "发 beta", "research": "联网调研",
+}
 
 
 def _extract_json(raw: str) -> dict | None:
@@ -217,6 +229,11 @@ class OwnerAgent:
         self.undo_path = os.path.join(state_dir, "persona_undo.json")
         self.pending: dict[str, dict] = {}       # chat_id -> {at, desc, fn}
         self.owner_engaged: dict[str, float] = {}  # 群聊里主人刚与浮汐对话过的时间戳（monotonic）
+        self._card_titles: dict[str, str] = {}   # chat → 这一轮结果卡片的标题（按调的工具定）
+
+    def card_title(self, chat: str) -> str:
+        """取走这一轮给 chat 的结果卡片标题（按调的工具定）；没有返回空串，由卡片从内容里取。"""
+        return (getattr(self, "_card_titles", None) or {}).pop(chat, "")
 
     def note_owner_reply(self, chat: str) -> None:
         if chat.endswith("@chatroom"):
@@ -277,6 +294,7 @@ class OwnerAgent:
             return None
         clean = self._clean_text(payload)
         self._turn_text = clean          # 这一轮主人的原话：派 Mac 时看要不要读写
+        self.card_title(chat)            # 上一轮没取走的标题别带到这一轮
         remote = getattr(self.b, "remote", None)
         private = payload.get("chat_type") != "group"
         remote_on = remote is not None and payload.get("chat_type") == "private" and remote.has_active()
@@ -333,6 +351,7 @@ class OwnerAgent:
             return None
 
         outputs: list[str] = []
+        titles: list[str] = []
         for call in calls[:3]:
             if not isinstance(call, dict):
                 continue
@@ -341,8 +360,15 @@ class OwnerAgent:
             res = self._exec(chat, tool, args)
             if res:
                 outputs.append(res)
+                t = TOOL_TITLES.get(tool, "")
+                if t and t not in titles:
+                    titles.append(t)
         if not outputs:
             return None
+        if titles:
+            if not hasattr(self, "_card_titles"):
+                self._card_titles = {}
+            self._card_titles[chat] = " · ".join(titles[:2])
         self.note_owner_reply(chat)
         return "\n\n".join(outputs)
 

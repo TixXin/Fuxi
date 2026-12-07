@@ -83,6 +83,21 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.req("POST", "/catchup", {"chat_id": "g@chatroom", "msg_ids": "g@chatroom:m0:908"})[0], 400)
         self.assertEqual(self.req("POST", "/catchup", {"chat_id": "没这群", "msg_ids": ["a"]})[0], 409)
 
+    def test_autopilot_owner_commands(self):
+        ap = self.b.autopilot
+        ap.approve.return_value = "好，FB-72 排上了"
+        ap.hold_merge.return_value = "好，已拦下"
+        code, body = self.req("POST", "/autopilot/owner", {"action": "go", "ref": "72", "note": "只做平台这一步"})
+        self.assertEqual((code, body["reply"]), (200, "好，FB-72 排上了"))
+        ap.approve.assert_called_with("72 只做平台这一步", go=True)
+        self.req("POST", "/autopilot/owner", {"action": "no", "ref": "FB-71", "note": "忽略"})
+        ap.approve.assert_called_with("FB-71", go=False)
+        self.req("POST", "/autopilot/owner", {"action": "hold", "ref": "58"})
+        ap.hold_merge.assert_called_with("58")
+        self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "merge", "ref": "58"})[0], 400)
+        self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "no", "ref": "71 72"})[0], 400)
+        self.assertEqual(self.req("POST", "/autopilot/owner", {"action": "no"})[0], 400)
+
     def test_send_sync_with_template(self):
         self.b.templates.put("问候", "{who}，在吗")
         code, body = self.req("POST", "/send", {"to": "阿青", "template": "问候", "vars": {"who": "阿青"}})

@@ -424,6 +424,23 @@ def serve(bridge: "Bridge") -> None:
                 ids = bridge.autopilot.on_prerelease(rel["tag_name"], rel.get("published_at") or "",
                                                      notify=bool(body.get("notify")))
                 return self._json(200, {"ok": True, "tag": rel["tag_name"], "items": ids})
+            if path == "/autopilot/owner":
+                # 主人在电脑上交代的 /做 /别做 /别合，本机会话代他执行（微信里发的和这里走同一个函数）
+                body = self._body()
+                if body is None:
+                    return
+                act = str(body.get("action") or "")
+                ref = str(body.get("ref") or "").strip()
+                note = str(body.get("note") or "").strip()
+                ap = bridge.autopilot
+                run = {"go": lambda: ap.approve(f"{ref} {note}".strip(), go=True),
+                       "no": lambda: ap.approve(ref, go=False),
+                       "hold": lambda: ap.hold_merge(ref)}.get(act)
+                if run is None or not ref or len(ref.split()) != 1:
+                    return self._json(400, {"ok": False, "error": "action 要是 go / no / hold，ref 写一个条目（51、FB-51、GH-1234）"})
+                reply = run()
+                log.warning("API 代主人 %s %s：%s", act, ref, reply.splitlines()[0] if reply else "")
+                return self._json(200, {"ok": True, "reply": reply})
             if path == "/autopilot/beta":
                 body = self._body()
                 if body is None:

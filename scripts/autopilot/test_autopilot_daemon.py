@@ -22,6 +22,7 @@ def load_daemon_module():
 DAEMON = load_daemon_module()
 import beta_train  # noqa: E402
 import nightly  # noqa: E402
+import orca_route  # noqa: E402
 import visual_diff  # noqa: E402
 
 
@@ -728,6 +729,183 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
             DAEMON.run = orig_run
             DAEMON.post_event = orig_post
             DAEMON.DRY = orig_dry
+
+
+class OrcaRouteTest(unittest.TestCase):
+    """「交给 Orca」：开 issue → orca worktree create 交出去 → 按分支等 PR → 接回审查、合并（orca 调用全打桩）。"""
+
+    REPOS = {"ok": True, "result": {"repos": [
+        {"id": "home", "path": "/Users/x", "kind": "folder"},
+        {"id": "fuyu-id", "path": "/Users/x/Desktop/projects/Fuyu", "kind": "git"}]}}
+    AGENTS = {"ok": True, "result": {"agents": [{"id": "grok", "default": False}, {"id": "claude", "default": True}]}}
+    CREATED = {"ok": True, "result": {
+        "worktree": {"id": "fuyu-id::/w/fb-80-getwindowsubclass", "path": "/w/fb-80-getwindowsubclass",
+                     "displayName": "fb-80-getwindowsubclass", "branch": "refs/heads/TixXin/fb-80-getwindowsubclass"},
+        "launch": {"outcome": {"kind": "terminal", "handle": "term_9", "orcaSessionId": "sess-9"},
+                   "prompt": {"outcome": "journaled"}}}}
+
+    def setUp(self):
+        from unittest import mock
+        self.tmp = tempfile.mkdtemp()
+        self.events, self.calls, self.api_calls = [], [], []
+        self.worktrees = []
+        self.patches = [
+            mock.patch.object(DAEMON, "LOGS", self.tmp),
+            mock.patch.object(DAEMON, "log", lambda _m: None),
+            mock.patch.object(DAEMON, "save_state", lambda _st: None),
+            mock.patch.object(DAEMON, "post_event", lambda n, ev, source="feedback", **k: self.events.append((n, ev, k))),
+            mock.patch.object(DAEMON, "api", self.fake_api),
+            mock.patch.object(DAEMON, "run", self.fake_run),
+            mock.patch.object(orca_route, "ORCA_REPO", "/Users/x/Desktop/projects/Fuyu"),
+        ]
+        for pt in self.patches:
+            pt.start()
+        self.prs = []
+
+    def tearDown(self):
+        for pt in self.patches:
+            pt.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def fake_api(self, method, path, body=None, **_k):
+        self.api_calls.append((method, path))
+        return {"issue": 1623}
+
+    def fake_run(self, args, timeout=60, logf=None, **_k):
+        self.calls.append(args)
+        if args[0] == orca_route.ORCA:
+            sub = args[1:3]
+            if sub == ["repo", "list"]:
+                return 0, json.dumps(self.REPOS)
+            if sub == ["agent", "installed"]:
+                return 0, json.dumps(self.AGENTS)
+            if sub == ["worktree", "list"]:
+                return 0, json.dumps({"ok": True, "result": {"worktrees": self.worktrees}})
+            if sub == ["worktree", "create"]:
+                return 0, json.dumps(self.CREATED)
+        if args[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps(self.prs)
+        return 1, "unexpected"
+
+    @staticmethod
+    def row(**ap):
+        return {"id": 80, "source": "feedback", "title": "安装后启动报错无法定位程序输入点GetWindowSubclass",
+                "issue": None, "autopilot": {"impl_route": "orca", "stage": "approved", "go": True,
+                                             "triage": {"title_en": "fix: GetWindowSubclass entry point"}, **ap}}
+
+    def test_handoff_opens_issue_and_creates_orca_worktree_with_the_brief(self):
+        orca_route.handoff(DAEMON, self.row(note="主人说「交给 orca」"), {"deny_paths": [".github/"]})
+        self.assertEqual(self.api_calls, [("POST", "/feedback/80/issue")])
+        create = next(c for c in self.calls if c[1:3] == ["worktree", "create"])
+        opt = {create[i]: create[i + 1] for i in range(3, len(create) - 1) if create[i].startswith("--")}
+        self.assertEqual(opt["--repo"], "id:fuyu-id")
+        self.assertEqual(opt["--agent"], "claude")
+        self.assertEqual(opt["--name"], "fb-80-getwindowsubclass-entry-point")
+        self.assertEqual(opt["--reference"], f"https://github.com/{DAEMON.REPO}/issues/1623")
+        self.assertIn("--no-parent", create)
+        brief = opt["--prompt"]
+        for must in ("修复 #1623", "不要**写 Fixes / Closes", "不要合并 PR", "不要在 issue 下评论",
+                     "不要动浮汐（Fuxi）", "/Users/tixxin/Desktop/projects/Fuyu", ".github/", "主人说「交给 orca」"):
+            self.assertIn(must, brief)
+        self.assertNotIn("{", brief)
+        evs = [(e[1], e[2]) for e in self.events]
+        self.assertEqual(evs[0], ("issue", {"issue": 1623}))
+        self.assertEqual(evs[1][0], "orca_started")
+        self.assertEqual(evs[1][1]["branch"], "TixXin/fb-80-getwindowsubclass")
+        self.assertEqual((evs[1][1]["session"], evs[1][1]["handle"], evs[1][1]["agent"]), ("sess-9", "term_9", "claude"))
+
+    def test_existing_worktree_is_reused_not_created_twice(self):
+        self.worktrees = [{"id": "fuyu-id::/w/fb-80-x", "displayName": "fb-80-x", "branch": "refs/heads/TixXin/fb-80-x",
+                           "createdWithAgent": "claude", "createdAt": 1_800_000_100_000}]
+        orca_route.handoff(DAEMON, self.row(approved_at=1_800_000_000), {})
+        self.assertFalse([c for c in self.calls if c[1:3] == ["worktree", "create"]])
+        self.assertEqual(self.events[-1][1], "orca_started")
+        self.assertEqual(self.events[-1][2]["branch"], "TixXin/fb-80-x")
+        # 上一轮（这次批准之前）留下的旧工作区：重开一个
+        self.events.clear()
+        orca_route.handoff(DAEMON, self.row(approved_at=1_800_001_000), {})
+        self.assertTrue([c for c in self.calls if c[1:3] == ["worktree", "create"]])
+        self.assertEqual(self.events[-1][2]["branch"], "TixXin/fb-80-getwindowsubclass")
+
+    def test_orca_unavailable_falls_back_to_agy(self):
+        def no_orca(args, **_k):
+            if args[0] == orca_route.ORCA:
+                raise FileNotFoundError("orca")
+            return 0, ""
+        from unittest import mock
+        with mock.patch.object(DAEMON, "run", no_orca):
+            orca_route.handoff(DAEMON, self.row(), {})
+        self.assertEqual([e[1] for e in self.events], ["orca_fallback"])
+        self.assertIn("找不到 orca", self.events[0][2]["reason"])
+        self.events.clear()
+        self.REPOS = {"ok": True, "result": {"repos": []}}
+        orca_route.handoff(DAEMON, self.row(), {})
+        self.assertIn("没有添加浮屿仓库", self.events[-1][2]["reason"])
+        self.assertEqual(self.api_calls, [], "Orca 用不了就不先开 issue，agy 路线会自己开")
+
+    def test_ready_waits_for_a_settled_head_and_reports_timeouts(self):
+        now = 1_800_000_000.0
+        st = {}
+        q = {"orca": {"watch": [self.row(stage="running", started_at=now - 3600, branch="TixXin/fb-80-getwindowsubclass")]}}
+        old_closed = {"number": 1500, "headRefName": "TixXin/fb-80-old", "headRefOid": "o", "state": "CLOSED",
+                      "createdAt": "2020-01-01T00:00:00Z"}
+        self.prs = [old_closed, {"number": 77, "headRefName": "autopilot/fb-8", "state": "OPEN", "headRefOid": "z"}]
+        self.assertEqual(orca_route.ready(DAEMON, q, st, now), [])
+        self.assertEqual(self.events, [], "上一轮被关掉的旧 PR 不算")
+        self.prs.append({"number": 1630, "headRefName": "TixXin/fb-80-getwindowsubclass", "headRefOid": "a1",
+                         "state": "OPEN", "url": "https://x/1630"})
+        self.assertEqual(orca_route.ready(DAEMON, q, st, now), [])
+        self.assertEqual(orca_route.ready(DAEMON, q, st, now + 300), [])
+        self.prs[-1]["headRefOid"] = "a2"                       # agent 又推了一个提交：重新计时
+        self.assertEqual(orca_route.ready(DAEMON, q, st, now + 700), [])
+        got = orca_route.ready(DAEMON, q, st, now + 700 + orca_route.SETTLE_SEC)
+        self.assertEqual([(it["id"], pr["number"]) for it, pr in got], [(80, 1630)])
+        self.prs = []
+        orca_route.ready(DAEMON, q, st, now + orca_route.PR_TIMEOUT)
+        self.assertEqual(self.events[-1][1], "stuck")
+        self.assertIn("还没出 PR", self.events[-1][2]["reason"])
+
+    def test_adopt_reviews_and_hands_the_pr_to_the_normal_merge_flow(self):
+        from unittest import mock
+        os.makedirs(os.path.join(self.tmp, "clone", ".git"))
+        decided = []
+        pr = {"number": 1630, "url": "https://x/1630", "headRefName": "TixXin/fb-80-x", "headRefOid": "a2", "state": "OPEN"}
+        with mock.patch.object(DAEMON, "PUSH_CLONE", os.path.join(self.tmp, "clone")), \
+                mock.patch.object(DAEMON, "git", lambda *a, **k: (0, "")), \
+                mock.patch.object(DAEMON, "branch_head_sha", lambda b: "a2"), \
+                mock.patch.object(DAEMON, "diff_facts", lambda b: (["src/a.ts"], 20, "diff")), \
+                mock.patch.object(DAEMON, "review", lambda *a, **k: {"verdict": "approve", "summary": "改得对"}), \
+                mock.patch.object(DAEMON, "extract_release_notes", lambda b, t: ("修好启动报错", "Fix startup error", "")), \
+                mock.patch.object(DAEMON, "prod_diff_stats", lambda b: (["src/a.ts"], 20)), \
+                mock.patch.object(DAEMON, "save_squash_meta", lambda *a: None), \
+                mock.patch.object(DAEMON, "build_squash_commit", lambda *a, **k: ("s", "b")), \
+                mock.patch.object(DAEMON, "decide", lambda kind, m, logf: decided.append(m) or {"verdict": "merge", "reason": "小改动"}), \
+                mock.patch.object(DAEMON, "auto_merge_blocked", lambda *a, **k: ""), \
+                mock.patch.object(DAEMON, "enable_auto_merge", lambda pr, logf, head_sha="", **k: ("", head_sha)):
+            orca_route.adopt(DAEMON, self.row(stage="running", issue=1623), pr, {"mode": "beta", "deny_paths": []}, {})
+        self.assertIn("Orca", decided[0]["implemented_by"])
+        ev = self.events[-1]
+        self.assertEqual((ev[0], ev[1]), (80, "pr"))
+        self.assertEqual((ev[2]["pr"], ev[2]["reviewed_sha"], ev[2]["auto_merge"]), (1630, "a2", True))
+        self.assertEqual(ev[2]["decided_merge"], "merge")
+
+        self.events.clear()
+        with mock.patch.object(DAEMON, "PUSH_CLONE", os.path.join(self.tmp, "clone")), \
+                mock.patch.object(DAEMON, "git", lambda *a, **k: (0, "")), \
+                mock.patch.object(DAEMON, "branch_head_sha", lambda b: "a2"), \
+                mock.patch.object(DAEMON, "diff_facts", lambda b: (["src/a.ts"], 20, "diff")), \
+                mock.patch.object(DAEMON, "review", lambda *a, **k: {"verdict": "request_changes", "summary": "漏了 mac"}), \
+                mock.patch.object(DAEMON, "extract_release_notes", lambda b, t: ("", "", "缺 Release note")), \
+                mock.patch.object(DAEMON, "prod_diff_stats", lambda b: (["src/a.ts"], 20)), \
+                mock.patch.object(DAEMON, "decide", lambda *a: self.fail("硬条件不满足不该问决策 agent")):
+            orca_route.adopt(DAEMON, self.row(stage="running", issue=1623), pr, {"mode": "beta", "deny_paths": []}, {})
+        ev = self.events[-1][2]
+        self.assertFalse(ev["auto_merge"])
+        self.assertEqual(ev["decided_merge"], "hold", "审查没过：合并保持，等主人看")
+
+    def test_ci_fix_and_rebase_follow_the_orca_branch(self):
+        self.assertEqual(DAEMON.item_branch(self.row(branch="TixXin/fb-80-x")), "TixXin/fb-80-x")
+        self.assertEqual(DAEMON.item_branch({"id": 80, "autopilot": {"branch": "x"}}), "autopilot/fb-80")
 
 
 if __name__ == "__main__":

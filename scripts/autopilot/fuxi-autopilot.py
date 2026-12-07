@@ -253,6 +253,9 @@ def item_slug(it: dict) -> str:
 
 
 def item_branch(it: dict) -> str:
+    ap = it.get("autopilot") or {}
+    if ap.get("impl_route") == "orca" and ap.get("branch"):   # 交给 Orca 的：修 CI、解冲突接着 Orca 开的分支做
+        return ap["branch"]
     return f"autopilot/{item_slug(it)}"
 
 
@@ -2981,6 +2984,22 @@ def select_dual_lane_work(candidates: list[dict], fast_busy: bool, heavy_busy: b
     return picked
 
 
+def orca_tick(q: dict, st: dict, async_lanes: bool = False) -> None:
+    """「交给 Orca」的条目：交出去（开 issue、起 Orca 工作区和 agent），等 PR 出来接回审查、合并（见 orca_route.py）。"""
+    import orca_route
+    me = sys.modules[__name__]
+    if DRY:
+        return
+    for it in (q.get("orca") or {}).get("handoff") or []:
+        if not LANE_POOL.is_slug_active(item_slug(it)):
+            orca_route.handoff(me, it, q)
+    for it, pr in orca_route.ready(me, q, st):
+        if not async_lanes:
+            orca_route.adopt(me, it, pr, q, st)
+        elif not LANE_POOL.is_busy("aux") and not LANE_POOL.is_slug_active(item_slug(it)):
+            LANE_POOL.dispatch("aux", item_slug(it), orca_route.adopt, me, it, pr, q, st)
+
+
 def tick(st: dict, async_lanes: bool = False) -> None:
     global REPO
     LANE_POOL.reap()
@@ -2996,6 +3015,12 @@ def tick(st: dict, async_lanes: bool = False) -> None:
     if q.get("gh_followup") and q["mode"] != "off":
         for fu in q["gh_followup"]:
             handle_gh_followup(fu, q)
+    orca = q.get("orca") or {}
+    if q.get("mode") != "off" and (orca.get("handoff") or orca.get("watch")):
+        try:
+            orca_tick(q, st, async_lanes)
+        except Exception as e:
+            log(f"交给 Orca 这一段出错：{e}")
     if q.get("beta_due"):
         b_force = bool(q.get("beta_force"))
         if async_lanes:

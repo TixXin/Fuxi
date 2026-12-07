@@ -76,6 +76,15 @@ CARD_GO_RE = re.compile(
 )
 # 回【浮屿群求助】「建任务」：不调模型，直接把那条求助交给自动驾驶
 HANDOFF_RE = re.compile(r"^(?:那就|就|好[，,]?\s*|可以[，,]?\s*)?(?:建|开|记)(?:个|一?下)?任务(?:吧|呗)?\s*[。！!~～]*$")
+# 「建任务 让 orca 做」「交给 orca」「FB-80 交给 orca」「把 80 派给 Orca 修」：不调模型，把那条反馈交给本机 Orca 里的 agent
+_ORCA_REF = r"(?:fb-?|gh-?|#)?\d+"
+ORCA_RE = re.compile(
+    r"^(?:那就|就|好[，,]?\s*|可以[，,]?\s*)?(?:把\s*)?(?P<ref1>" + _ORCA_REF + r")?\s*(?:这条|这个)?\s*"
+    r"(?:(?:建|开|记)(?:个|一?下)?任务\s*[，,、]?\s*)?"
+    r"(?:让|叫|交给|派给|丢给|给)\s*orca\s*(?:来)?(?:做|修|处理|干|弄|搞|跟进)?(?:一下)?(?:吧|呗)?"
+    r"\s*(?P<ref2>" + _ORCA_REF + r")?\s*[。！!~～]*$",
+    re.I,
+)
 CARD_NO_RE = re.compile(
     r"^(?:别做|不做|先别做|不用做|跳过)(?:了|吧)?" + _CARD_REF + r"\s*[。！!~～]*$",
     re.I,
@@ -136,6 +145,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 
 可用工具白名单：
 - feedback_sync: {} — 立刻把反馈群新消息和刚收到的截图归类成反馈条目
+- handoff_orca: {"ref":""} — 主人说「交给 orca / 让 orca 做 / 派给 orca 修」某条反馈时：交给 Mac 上 Orca 里的 agent 写代码，后面审查、合并、发版照常；ref 填编号（FB-80 / 80 / GH-1623），没说编号留空（对上最近的群求助或最新反馈）
 - handoff_task: {} — 主人回【浮屿群求助】说「建任务 / 开干 / 做这个 / 记个任务」时：把那条求助对上（或当场整理出）反馈条目，直接交给自动驾驶开工（它会开 issue、写代码、出 PR）
 - feedback_list: {"days":7} — 列出最近 N 天群反馈
 - feedback_detail: {"fb_id":0,"query":""} — 查看某条反馈详情（知道编号填 fb_id；只提主题词如「日历」时 fb_id=0 且填 query）
@@ -188,6 +198,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 - 主人说「你分析下这个问题什么原因导致的 怎么解决」→ {"mode":"chat"}
 - 主人说「0.3.15-beta.4 的更新公告怎么没发到群里」→ {"mode":"act","calls":[{"tool":"announce_status","args":{"query":"0.3.15-beta.4"}}]}
 - 最近消息里浮汐刚发了「【浮屿群求助】小李 在「浮屿用户交流群」问：…回「建任务」」，主人说「建任务」→ {"mode":"act","calls":[{"tool":"handoff_task","args":{}}]}
+- 主人说「FB-80 那个启动报错交给 orca 去修吧」→ {"mode":"act","calls":[{"tool":"handoff_orca","args":{"ref":"80"}}]}
 - 主人说「把 beta.4 那条发版公告补发一下」→ {"mode":"act","calls":[{"tool":"announce_resend","args":{"query":"beta.4"}}]}
 - 主人说「群里插话概率调成 3」→ {"mode":"act","calls":[{"tool":"setting_set","args":{"key":"free_chat_pct","value":"3"}}]}
 - 最近通知里有「【代理出 PR 了】… PR #1371」，主人说「看过了 没问题 合进去」→ {"mode":"act","calls":[{"tool":"pr_merge","args":{"repo":"TixXin/Fuyu","number":1371}}]}
@@ -206,7 +217,7 @@ ROUTER_SYSTEM = """你是「浮汐」（Fuxi，一个微信 AI 助手）的【�
 TOOLS = tuple(re.findall(r"^- (\w+): ", ROUTER_SYSTEM, re.M))
 # 长结果画成卡片时胶囊上的大字：按调了哪些工具定（不写「主人助手」）；没列的从内容里取
 TOOL_TITLES = {
-    "feedback_sync": "群反馈", "handoff_task": "建任务", "feedback_list": "群反馈", "feedback_detail": "反馈详情", "feedback_ignore": "群反馈",
+    "feedback_sync": "群反馈", "handoff_task": "建任务", "handoff_orca": "交给 Orca", "feedback_list": "群反馈", "feedback_detail": "反馈详情", "feedback_ignore": "群反馈",
     "feedback_attach_images": "反馈截图", "issue_open": "开 issue", "issue_fix": "派修",
     "persona_add_rule": "人设规则", "persona_undo_rule": "人设规则", "persona_list_rules": "人设规则",
     "kb_faq_add": "常见问答", "kb_faq_del": "常见问答", "kb_faq_list": "常见问答", "kb_sync": "资料库",
@@ -555,6 +566,12 @@ class OwnerAgent:
             if h and time.time() - float(h.get("at") or 0) <= 6 * 3600 and float(h.get("at") or 0) >= since:
                 self.note_owner_reply(chat)
                 return self._handoff_task()
+        # 「交给 orca」：群里 @ 浮汐说也接（能走到这里的都是主人）
+        if single:
+            m = ORCA_RE.match(strip_vocative(clean).strip())
+            if m:
+                self.note_owner_reply(chat)
+                return self._handoff_orca((m.group("ref1") or m.group("ref2") or "").strip())
         # 回分诊卡：「做」「按你推荐来」「别做」对应最近等你回的那张卡
         if private and single:
             res = self._card_shortcut(clean, since)
@@ -787,9 +804,31 @@ class OwnerAgent:
                 pass
         return list(reversed(found))
 
-    def _handoff_task(self, now: float | None = None) -> str:
+    def _handoff_orca(self, ref: str = "", now: float | None = None) -> str:
+        """主人说「交给 orca」：这条反馈改由 Mac 上 Orca 里的 agent 写代码（12-07 FB-80 是手工这么交的）。
+        带编号就是那条；不带编号先对最近 6 小时的群求助，没有就取最近 3 天里最新的一条新反馈。"""
+        b = self.b
+        now = now or time.time()
+        ap = getattr(b, "autopilot", None)
+        if ap is None:
+            return "自动驾驶没开，没法交给 Orca。"
+        if ref:
+            return ap.approve(ref, go=True, note="主人说「交给 orca」", route="orca")
+        h = getattr(b, "last_handoff", None) or {}
+        if h and now - float(h.get("at") or 0) <= 6 * 3600:
+            return self._handoff_task(now, route="orca")
+        fresh = [it for it in b.feedback.items
+                 if it.get("status") == "new" and now - float(it.get("first_seen") or 0) <= 3 * 86400]
+        if not fresh:
+            return "最近没有新的群反馈可以交给 Orca。要交哪条，说编号（如「交给 orca 80」）。"
+        it = max(fresh, key=lambda x: float(x.get("first_seen") or 0))
+        res = ap.approve(str(it["id"]), go=True, note="主人说「交给 orca」：最新这条群反馈", route="orca")
+        return f"{fb_mod.fb_code(it['id'])}「{it['title']}」：{res}"
+
+    def _handoff_task(self, now: float | None = None, route: str = "") -> str:
         """主人回「建任务」：最近一条群求助对上反馈条目（还没整理就当场整理），交给自动驾驶开工。
-        12-07 20:34 主人回「建任务」，路由只能调 issue_open 又没有编号，最后只回了一张卡片。"""
+        12-07 20:34 主人回「建任务」，路由只能调 issue_open 又没有编号，最后只回了一张卡片。
+        route="orca" 时交给 Orca 里的 agent（主人说「建任务 让 orca 做」）。"""
         b = self.b
         now = now or time.time()
         h = getattr(b, "last_handoff", None) or {}
@@ -818,7 +857,10 @@ class OwnerAgent:
         ap = getattr(b, "autopilot", None)
         if ap is None:
             return f"{code}「{it['title']}」已经在反馈里了，但自动驾驶没开，没法直接开工。"
-        res = ap.approve(str(it["id"]), go=True, note="主人回「建任务」：群求助里这条直接开干")
+        if route == "orca":
+            res = ap.approve(str(it["id"]), go=True, note="主人说「建任务 让 orca 做」：群求助里这条交给 Orca", route="orca")
+        else:
+            res = ap.approve(str(it["id"]), go=True, note="主人回「建任务」：群求助里这条直接开干")
         return f"{code}「{it['title']}」：{res}"
 
     def _exec(self, chat: str, tool: str, args: dict) -> str:
@@ -828,6 +870,9 @@ class OwnerAgent:
         # ---- Group A: 群反馈 / 补图 / Issue / 修复 ----
         if tool == "handoff_task":
             return self._handoff_task()
+
+        if tool == "handoff_orca":
+            return self._handoff_orca(str(args.get("ref") or "").strip())
 
         if tool == "feedback_sync":
             try:

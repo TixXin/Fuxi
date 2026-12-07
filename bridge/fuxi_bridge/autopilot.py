@@ -565,9 +565,21 @@ class Autopilot:
             "cooled_modules": cooled,
         }
 
+    def orca_on(self) -> bool:
+        """「交给 Orca」路由开着没（设置 autopilot_orca，默认开）。"""
+        return bool(self.b.cfg.get("autopilot_orca"))
+
+    @staticmethod
+    def is_orca(ap: dict) -> bool:
+        return (ap or {}).get("impl_route") == "orca"
+
     def _wants_work(self, it: dict, now: float) -> bool:
         ap = self.ap(it)
         if it.get("status") == "ignored" or ap.get("rejected"):
+            return False
+        # 交给 Orca 的：开工、等 PR 都走 queue 里的 orca 段，不进 agy 的 work；
+        # 还没交出去时路由被关了，就按普通的 /做 走 agy
+        if self.is_orca(ap) and (ap.get("stage") == "running" or (ap.get("stage") == "approved" and self.orca_on())):
             return False
         if ap.get("stage") not in ("running", "pr") and self._dup_busy(it):
             return False
@@ -653,6 +665,7 @@ class Autopilot:
             if ap.get("stage") == "merged":
                 merged.append({"source": "github", "id": it["id"], "issue": it["id"],
                                "pr": ap.get("pr"), "sha": ap.get("merge_sha", ""), "title": it.get("title", "")})
+        orca = self._orca_rows(now) if mode != "off" else {"enabled": self.orca_on(), "handoff": [], "watch": []}
         health = self.health_metrics(now)
         manual_beta = bool(self.meta.get("manual_beta_due"))
         idle_ok = bool(
@@ -676,7 +689,24 @@ class Autopilot:
                 "yank_due": self._check_auto_yank_due(now),
                 "graduate_due": self._graduate_due(),
                 "nightly_due": self.nightly_due(now),
-                "watch": watch, "merged": merged}
+                "watch": watch, "merged": merged, "orca": orca}
+
+    def _orca_rows(self, now: float) -> dict:
+        """交给 Orca 的条目：handoff = 等 Mac 开 issue、在 Orca 起 worktree 交出去；watch = 已交出去、等 agent 出 PR。"""
+        from .handlers import _feedback_row
+        f = self.b.feedback
+        on = self.orca_on()
+        handoff, watch = [], []
+        for it in self._all_items():
+            ap = self.ap(it)
+            if not self.is_orca(ap) or it.get("status") == "ignored" or ap.get("rejected"):
+                continue
+            row = it if it.get("source") == "github" else (_feedback_row(f, it, quote_limit=12) | {"source": "feedback"})
+            if ap.get("stage") == "approved" and ap.get("go") and on and float(ap.get("retry_after") or 0) <= now:
+                handoff.append(row)
+            elif ap.get("stage") == "running" and ap.get("orca"):
+                watch.append(row)
+        return {"enabled": on, "handoff": handoff[:3], "watch": watch[:10]}
 
     # ---- beta 车次、加急止血、秒级撤回与正式版毕业 ----
     def _has_urgent_merged(self, now: float) -> bool:
@@ -1406,6 +1436,27 @@ class Autopilot:
                     self.b.feedback.claim(iid, by="autopilot", branch=ap["branch"], note="自动驾驶在修")
             elif ev == "issue":
                 ap = self._set(it, **base_extra, issue=int(body.get("issue") or 0) or None)
+            elif ev == "orca_started":
+                # Mac 开好 issue、在 Orca 起了 worktree 和 agent：算开工，等 agent 出 PR（守护进程按分支轮询）
+                cur = self.ap(it)
+                src = approval_source(cur)
+                keep = ({"approved_by": src, "approved_at": cur.get("approved_at") or now}
+                        if src and cur.get("approved_by") != src else {})
+                orca = {k: _clip(body.get(k), 240) for k in ("worktree", "session", "handle", "agent", "name", "path")
+                        if body.get(k)}
+                ap = self._set(it, **base_extra, stage="running", started_at=now, go=False, fresh_start=None,
+                               branch=_clip(body.get("branch"), 120), orca=orca,
+                               issue=int(body.get("issue") or 0) or cur.get("issue"), **keep)
+                if not is_gh:
+                    self.b.feedback.claim(iid, by="orca", branch=ap.get("branch") or "", note="交给 Orca 在修")
+                self._notify(it, f"🛠 {code} 交给 Orca 了（{orca.get('agent') or 'agent'}，工作区 {orca.get('name') or '?'}）："
+                                 f"issue #{ap.get('issue') or '?'}，出了 PR 照常审查、合并、发 beta 回群。", now, kind="info")
+            elif ev == "orca_fallback":
+                # Orca 不可用（没开、CLI 报错、找不到浮屿仓库）：退回普通的 agy 路线，私聊主人说一声
+                reason = _clip(plain_reason(body.get("reason")), 300)
+                ap = self._set(it, **base_extra, impl_route=None, orca_fallback=reason, stage="approved", go=True,
+                               started_at=None, stuck=None)
+                self._notify(it, f"🛠 {code} 没交给 Orca：{reason}\n已改走自动驾驶自己的 agy 路线，出了 PR 照常告诉你。", now)
             elif ev == "pr":
                 pr = int(body.get("pr") or 0)
                 vis_url = _clip(body.get("visual_url"), 240)
@@ -1415,6 +1466,8 @@ class Autopilot:
                     for mk in ("total_sec", "code_sec", "gate_sec", "visual_sec", "review_sec", "rounds", "prod_lines"):
                         if str(raw_m.get(mk, "")).lstrip("-").isdigit():
                             clean_m[mk] = max(0, int(raw_m[mk]))
+                if body.get("branch"):
+                    base_extra = {**base_extra, "branch": _clip(body.get("branch"), 120)}
                 ap = self._set(it, **base_extra, stage="pr", pr=pr, pr_url=_clip(body.get("url"), 200), finished_at=now,
                                reviewed_sha=_clip(body.get("reviewed_sha"), 64),
                                visual_url=vis_url,
@@ -2346,20 +2399,23 @@ class Autopilot:
             return ""
         return f"{who}：{GO_NOTE}" + (f"；{PLUGIN_NOTE}" if plugin else "")
 
-    def approve(self, arg: str, go: bool = True, note: str | None = None) -> str:
-        """/做 /别做，可以一次带几条（/做 72 和 71）；note 不为 None 时 arg 只有编号（电脑上代主人执行时用）。"""
+    def approve(self, arg: str, go: bool = True, note: str | None = None, route: str = "") -> str:
+        """/做 /别做，可以一次带几条（/做 72 和 71）；note 不为 None 时 arg 只有编号（电脑上代主人执行时用）。
+        route="orca"：主人说「交给 orca」，改由本机 Orca 里的 agent 写代码（见 docs/feedback-autopilot.md）。"""
+        if route == "orca" and go and not self.orca_on():
+            return "「交给 Orca」关着（设置「交给Orca」）。要自动驾驶自己修就回「做 编号」。"
         refs, rest = self._split_refs(arg)
         cmd = "/做" if go else "/别做"
         if not refs:
             return (f"用法：{cmd} 51（或 FB-51、#1234、GH-1234；几条一起：{cmd} 71 72）"
                     + ("，后面可以带补充说明" if go else ""))
         raw_note = (rest if note is None else note).strip()
-        out = [self._approve_one(r, go, raw_note) for r in dict.fromkeys(refs)]
+        out = [self._approve_one(r, go, raw_note, route) for r in dict.fromkeys(refs)]
         if len(out) == 1:
             return out[0]
         return f"{cmd} {len(out)} 条：\n" + "\n".join(f"{i}. {x}" for i, x in enumerate(out, 1))
 
-    def _approve_one(self, token: str, go: bool, raw_note: str) -> str:
+    def _approve_one(self, token: str, go: bool, raw_note: str, route: str = "") -> str:
         it, label = self._resolve_target(token)
         if not it:
             return f"没有 {label}"
@@ -2373,7 +2429,7 @@ class Autopilot:
         if it.get("status") == "ignored":
             return f"{code} 已忽略，先 fuxi-fb unignore {it['id']}。"
         if ap.get("stage") == "running":
-            return f"{code} 已经在修了。"
+            return f"{code} 已经在修了" + ("（在 Orca 里）。" if self.is_orca(ap) else "。")
         if ap.get("stage") == "pr":
             if ap.get("rebase_error") and not ap.get("rebasing") and not ap.get("rebase_due") and self.mode() != "off":
                 return self._retry_rebase(it, raw_note, now)
@@ -2390,7 +2446,12 @@ class Autopilot:
             started_at=None, stuck=None, auto_retries=0, retry_after=None,
             note=self._go_note({**ap, "note": ""} if redo else ap, raw_note, "主人回了 /做，没带说明"), stage="approved",
             approved_by="owner_command", approved_at=now, **({"fresh_start": True} if redo else {}),
+            # 「交给 orca」走 Orca；普通的 /做 回到自动驾驶自己的 agy（Orca 那边卡住后主人改口「做 N」）
+            impl_route="orca" if route == "orca" else None, orca=None, orca_fallback=None,
         )
+        if route == "orca":
+            return (f"好，{code} 交给 Orca：Mac 几分钟内开 issue、在 Orca 里起 agent 修，"
+                    f"出了 PR 照常审查、合并、发 beta 回群 @ 反馈人。")
         return f"好，{code} 排上了，Mac 几分钟内开工，出了 draft PR 告诉你。"
 
     def _retry_rebase(self, it: dict, raw_note: str, now: float) -> str:

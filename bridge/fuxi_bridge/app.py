@@ -943,6 +943,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
             sticker = resp.get("sticker") or None   # 内核已为这次回复预留的表情包任务
             resp = self._guard_promise(chat, payload, resp, turn_at)
             resp = self._guard_unsolicited(chat, payload, resp)   # 用户群里不是对她说的话，没料不插嘴
+            resp = self._guard_defer(chat, payload, resp)          # 用户群里不说「转给煜哥 / 等煜哥看」
             delivered = False
             try:
                 delivered = self._deliver(chat, batch, resp, tr, k0)

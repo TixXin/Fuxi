@@ -259,6 +259,48 @@ class UnpromptedTest(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class NoDeferTest(unittest.TestCase):
+    """12-07 21:30 李斯文 @ 浮汐问 GetWindowSubclass 安装报错：浮汐回「记下了，转给煜哥看」「得煜哥对着代码和打包清单看」
+    「等他那边有结论再说」。那句话没碰上带规则的关键词，内核记忆里又有以前的说法。"""
+
+    REPLY = ["这个报错我记下了，转给煜哥看",
+             "GetWindowSubclass 是 ComCtl32 v6 里的函数，清单里没声明依赖 v6 就会弹「无法找到入口」。"
+             "浮屿是不是同一个原因我没法确认，得煜哥对着代码和打包清单看。\n先别急着反复重装，等他那边有结论再说"]
+
+    def test_strip_defer_keeps_content_and_says_queued(self):
+        out, changed = grouptalk.strip_defer(self.REPLY)
+        self.assertTrue(changed)
+        self.assertEqual(out[0], "这个报错我记下了，会自动排进处理")
+        self.assertTrue(out[1].endswith("我没法确认。\n先别急着反复重装"))
+        self.assertNotIn("煜哥", "".join(out))
+        out, _ = grouptalk.strip_defer(["菜单那个我一并记下转给煜哥看。循环滚动我也记上了，但不替煜哥答应——得他自己掂量"])
+        self.assertEqual(out, ["菜单那个我一并记下，会自动排进处理。循环滚动我也记上了"])
+        self.assertEqual(grouptalk.strip_defer(["转给煜哥看看"])[0], ["已经记下了，会自动排进处理"])
+        for keep in (["商务合作的事我会转告开发者"], ["这个功能还得开发一阵"], ["开发者已经修好了，下个版本发布"]):
+            self.assertEqual(grouptalk.strip_defer(keep), (keep, False))
+
+    def test_guard_applies_to_addressed_replies_in_user_group(self):
+        b = bridge()
+        p = payload("@浮汐 已经出现了2次安装报错了，是什么原因？", at=True)
+        b._note_turn(p, "addressed")
+        resp = {"action": "reply", "bubbles": list(self.REPLY)}
+        out = b._guard_defer(G, p, resp)
+        self.assertEqual(out["bubbles"][0], "这个报错我记下了，会自动排进处理")
+        self.assertNotIn("煜哥", out["reply"])
+        b.cfg.set("no_defer_guard", False)
+        self.assertIs(b._guard_defer(G, p, resp), resp)
+        b.cfg.set("no_defer_guard", True)
+        self.assertIs(b._guard_defer("other@chatroom", p, resp), resp, "不是产品助手群不管")
+
+    def test_rule_rides_on_every_user_group_turn(self):
+        q = "已经出现了2次安装报错了，是什么原因？"
+        self.assertNotRegex(q, assist.GROUP_CAP_TRIGGER_RE, "以前只有碰上这些词才带规则")
+        b = bridge()
+        b.kernel.complete.side_effect = Exception("模型不可用")
+        p = payload(q, at=True)
+        b._assist(G, p)
+        self.assertIn("【群里不推给开发者】", p.get("fuxi_context") or "")
+
 class ReleaseTimeTest(unittest.TestCase):
     """16:17 小俊问 beta.7 是不是凌晨 1 点发的：浮汐说只有日期，16:20 又编「仓库 11 月中有更新」。"""
 

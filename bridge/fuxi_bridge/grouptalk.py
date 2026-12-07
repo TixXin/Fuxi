@@ -132,6 +132,72 @@ def strip_unsure(bubbles: list[str]) -> list[str]:
     return out
 
 
+# 群里把问题推给开发者的说法（12-07 21:30 李斯文报 GetWindowSubclass，浮汐回「记下了，转给煜哥看」「得煜哥对着代码和
+# 打包清单看」「等他那边有结论再说」；那条消息没碰上带「别推给煜哥」规则的关键词，内核记忆里又有以前的说法）
+_C = r"[^，,。；;！!？?\n]*"
+DEFER_RE = re.compile(
+    r"(?:转给|转交|转告|交给|报给|反馈给|等|得|要|让|请|由)\s*(?:一下)?\s*(?:煜哥|开发者)" + _C
+    + r"|不替(?:煜哥|开发者)答应" + _C
+    + r"|(?:得|要|等)(?:他|煜哥|开发者)(?:那边|来|自己)" + _C
+    + r"|等(?:他|煜哥|开发者)" + _C + r"(?:结论|回复|消息|确认|看完|拍板)" + _C
+)
+# 这些事确实要开发者本人回，照说不删
+DEFER_KEEP_RE = re.compile(r"账号|合作|商务|投诉|退款|赞助")
+_CLAUSE_RE = re.compile(r"([，,。；;！!？?\n])")
+_STRONG = "。；;！!？?\n"
+_TAIL_JUNK = " \t，,、—-–:：但而且并然后所以"
+_QUEUED_RE = re.compile(r"排进处理|自动排|自动处理|自动整理")
+_LOGGED_RE = re.compile(r"记下|记上|记进|记录|记着")
+
+
+def _merge_delim(prev: str, d: str) -> str:
+    """删掉一句后把它的标点并给前一句：句号、问号压过逗号，换行保留。"""
+    newline = "\n" in prev or d == "\n"
+    punct = next((c for c in prev + d if c in _STRONG and c != "\n"), "")
+    if not punct and not newline:
+        return prev or d
+    return punct + ("\n" if newline else "")
+
+
+def strip_defer(bubbles: list[str]) -> tuple[list[str], bool]:
+    """去掉群里回复中「转给煜哥 / 得煜哥看 / 等他那边有结论」这种从句（只砍从这几个字到这一小句末尾，前面
+    「我记下了」这种留着）；删过的话补一句「会自动排进处理」，补在第一个被砍、前面说了「记下」的地方。
+    账号、合作、商务这类照旧可以说转告开发者。"""
+    out: list[str] = []
+    changed, noted = False, any(_QUEUED_RE.search(b) for b in bubbles)
+    for b in bubbles:
+        if DEFER_KEEP_RE.search(b) or not DEFER_RE.search(b):
+            out.append(b)
+            continue
+        parts = _CLAUSE_RE.split(b)
+        items = [[parts[i], parts[i + 1] if i + 1 < len(parts) else ""] for i in range(0, len(parts), 2)]
+        kept: list[list[str]] = []
+        for clause, delim in items:
+            m = DEFER_RE.search(clause)
+            if m:
+                clause = clause[:m.start()].rstrip(_TAIL_JUNK)
+                if len(re.sub(r"\W", "", clause)) < 3:    # 只剩「我也」「那」这种半截
+                    clause = ""
+                changed = True
+                if clause.strip() and not noted and _LOGGED_RE.search(clause):
+                    clause += "，会自动排进处理"
+                    noted = True
+            if clause.strip():
+                kept.append([clause, delim])
+            elif kept and delim:
+                kept[-1][1] = _merge_delim(kept[-1][1], delim)
+        text = "".join(c + d for c, d in kept).strip().rstrip("，,、")
+        if text:
+            out.append(text)
+    if changed and not noted and not any(_QUEUED_RE.search(b) for b in out):
+        if out:
+            first = out[0].rstrip("。.！!～~ ")
+            out[0] = first + ("，会自动排进处理" if _LOGGED_RE.search(first) else "，已经记下，会自动排进处理")
+        else:
+            out = ["已经记下了，会自动排进处理"]
+    return out, changed
+
+
 class GroupTalkMixin:
     # ---------- 这一轮是怎么开口的 ----------
     def _note_turn(self, payload: dict, kind: str) -> None:
@@ -207,6 +273,23 @@ class GroupTalkMixin:
                      " / ".join(kept)[:80])
             return {**resp, "bubbles": kept, "reply": "\n".join(kept)}
         return resp
+
+    def _guard_defer(self, chat: str, payload: dict, resp: dict) -> dict:
+        """用户群里的回复（被 @ 的也算）不把问题推给开发者：去掉「转给煜哥 / 等煜哥看」，补「会自动排进处理」。"""
+        if resp.get("action") != "reply" or payload.get("chat_type") != "group" or resp.get("commandType"):
+            return resp
+        try:
+            if not self.is_assistant_group(chat) or not self.cfg.get("no_defer_guard"):
+                return resp
+        except (AttributeError, KeyError):
+            return resp
+        bubbles = [b for b in (resp.get("bubbles") or [resp.get("reply") or ""]) if b and b.strip()]
+        kept, changed = strip_defer(bubbles)
+        if not changed:
+            return resp
+        log.info("产品助手 %s：回复里去掉推给开发者的话：%s → %s", self.name_of(chat), " / ".join(bubbles)[:80],
+                 " / ".join(kept)[:80])
+        return {**resp, "bubbles": kept, "reply": "\n".join(kept)}
 
     @staticmethod
     def _names_bot(payload: dict) -> bool:

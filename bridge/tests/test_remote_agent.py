@@ -138,6 +138,51 @@ class RemoteAgentTest(unittest.TestCase):
         cmds = r.poll("mac", wait=0.1)
         self.assertTrue(any(c["op"] == "close" for c in cmds))
 
+    def test_session_survives_bridge_redeploy_so_reply_and_idle_close_still_work(self):
+        # 12-06 23:49、12-07 01:42 两次部署后桥接忘了 #R5、#R6：结果被丢、2 小时空闲不关，Ghostty 窗一直留着
+        b = make_bridge()
+        root = b.remote.root
+        b.remote.start_session("mac", "TixXin/Fuyu", "看下 PR", readonly=True)
+        b.remote.poll("mac", wait=0.1)
+
+        r = ra.RemoteAgent(b, root)
+        b.remote = r
+        self.assertTrue(r.has_active())
+        res = r.deliver_reply("R1", 1, True, "看完了，可以合", claude_session_id="c1")
+        self.assertNotIn("ignored", res)
+        self.assertIn("看完了", wait_sent(b, 1)[0][1])
+
+        r.active["last_at"] = time.time() - ra.IDLE_TIMEOUT - 10
+        r.tick()
+        self.assertFalse(r.has_active())
+        self.assertIn({"op": "close", "sid": "R1"}, r.poll("mac", wait=0.1))
+        self.assertFalse(ra.RemoteAgent(b, root).has_active())
+
+    def test_new_session_after_redeploy_closes_the_old_window(self):
+        b = make_bridge()
+        root = b.remote.root
+        b.remote.start_session("mac", "TixXin/Fuyu", "改设置页", readonly=False)
+        b.remote.poll("mac", wait=0.1)
+
+        r = ra.RemoteAgent(b, root)
+        sess, _ = r.start_session("mac", "TixXin/Fuyu", "审 PR", readonly=True)
+        self.assertEqual(sess["id"], "R2")
+        cmds = r.poll("mac", wait=0.1)
+        self.assertEqual(cmds[0], {"op": "close", "sid": "R1"})
+        self.assertEqual((cmds[1]["op"], cmds[1]["sid"], cmds[1]["seq"]), ("run", "R2", 2))
+
+    def test_turn_lost_on_the_computer_closes_the_session_after_six_hours(self):
+        b = make_bridge()
+        r = b.remote
+        r.start_session("mac", "TixXin/Fuyu", "跑一下", readonly=True)
+        r.poll("mac", wait=0.1)
+        r.active["running_since"] = time.time() - ra.STUCK_TURN_SEC - 10
+        r.active["warned_long"] = True
+        r.tick()
+        self.assertFalse(r.has_active())
+        self.assertIn({"op": "close", "sid": "R1"}, r.poll("mac", wait=0.1))
+        self.assertIn("还没回音", wait_sent(b, 1)[0][1])
+
     def test_chunk_splitting_preserves_readability(self):
         long_text = "\n\n".join([f"第{i}段：" + "测试内容" * 120 for i in range(6)])
         chunks = ra.split_chunks(long_text, limit=600)

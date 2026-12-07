@@ -37,6 +37,7 @@ def wechat_plain(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", t).strip()
 
 IDLE_TIMEOUT = 2 * 3600        # 2 小时无互动自动关闭，防忘关影响正常聊天
+STUCK_TURN_SEC = 6 * 3600      # 一轮 6 小时还没回音：电脑端多半重启丢了这轮，当空闲关掉，免得会话和窗口一直挂着
 TURN_WARN_SEC = 15 * 60        # 单轮跑超 15 分钟提醒一次
 NODE_ONLINE_SEC = 45           # 45 秒内有长轮询/心跳视为在线
 CHUNK_LIMIT = 1200             # 微信单条舒适分段上限
@@ -176,9 +177,42 @@ class RemoteAgent:
         self._next_id = self._load_next_id()
         self._seq = 0
         self._said: deque[tuple[str, str]] = deque(maxlen=60)   # (会话编号, 发出去的话去空白)：认主人引用的是不是会话的回复
+        self._load_active()
 
     def _meta_path(self) -> str:
         return os.path.join(self.root, "meta.json")
+
+    def _active_path(self) -> str:
+        return os.path.join(self.root, "active.json")
+
+    def _load_active(self) -> None:
+        # 会话只放在内存里时，桥接一重新部署就把它忘了：开新会话不给旧会话发关窗，2 小时空闲也不自动关，
+        # 电脑端回传的结果也被丢掉。12-06 23:49、12-07 01:42 两次部署后 #R5、#R6 的 Ghostty 窗就一直留着。
+        try:
+            with open(self._active_path(), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        sess = data.get("active")
+        if isinstance(sess, dict) and sess.get("id") and sess.get("target"):
+            if not isinstance(sess.get("queue"), list):
+                sess["queue"] = []
+            self.active = sess
+        try:
+            self._seq = max(self._seq, int(data.get("seq") or 0))
+        except (TypeError, ValueError):
+            pass
+
+    def _save_active(self) -> None:
+        try:
+            tmp = self._active_path() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"active": self.active, "seq": self._seq}, f, ensure_ascii=False)
+            os.replace(tmp, self._active_path())
+        except (OSError, TypeError, ValueError) as e:
+            log.warning("远程会话状态没存下：%s", e)
 
     def _load_next_id(self) -> int:
         try:
@@ -352,6 +386,7 @@ class RemoteAgent:
             }
             self.active = sess
             self.commands.setdefault(target, []).append(self._run_cmd(sess, seq, prompt, images))
+            self._save_active()
             self._cond.notify_all()
 
         mode_label = "只读审查模式" if readonly else "读写协作模式"
@@ -405,6 +440,7 @@ class RemoteAgent:
             item = {"prompt": prompt, "images": images or []}
             if s.get("in_flight"):
                 s["queue"].append(item)
+                self._save_active()
                 elapsed = max(1, int(now - float(s.get("running_since") or now)))
                 return f"上一轮还在跑（已运行 {elapsed}s），这句已排进 #{sid} 队列（待执行 {len(s['queue'])} 条），跑完自动接着做；要立刻打断回「停一下」。"
             seq = self._next_seq()
@@ -412,6 +448,7 @@ class RemoteAgent:
             s["running_since"] = now
             s["warned_long"] = False
             self.commands.setdefault(target, []).append(self._run_cmd(s, seq, prompt, images))
+            self._save_active()
             self._cond.notify_all()
         offline = self._offline_note(target, now)
         img_tip = f"（附 {len(images)} 张图）" if images else ""
@@ -427,6 +464,7 @@ class RemoteAgent:
             s["queue"].clear()
             s["last_at"] = time.time()
             self.commands.setdefault(target, []).append({"op": "cancel", "sid": sid})
+            self._save_active()
             self._cond.notify_all()
         return f"已向 {target.upper()}（#{sid}）发送打断信号并清空排队任务。你可以发新指令继续，或回「退出 agent」结束。"
 
@@ -440,6 +478,7 @@ class RemoteAgent:
             s["in_flight"] = False
             s["queue"].clear()
             self.commands.setdefault(target, []).append({"op": "close", "sid": sid})
+            self._save_active()
             self._cond.notify_all()
         why = f"（{reason}）" if reason else ""
         return f"已退出 {target.upper()} 远程会话 #{sid}{why}并通知关闭终端窗口，私聊已恢复和浮汐正常聊天。"
@@ -500,6 +539,7 @@ class RemoteAgent:
                 next_cmd = self._run_cmd(s, self._next_seq(), nxt["prompt"], nxt.get("images"))
                 self.commands.setdefault(target, []).append(next_cmd)
                 self._cond.notify_all()
+            self._save_active()
 
         body = (text or "").strip() if ok else f"执行出错：{error or text or '未知错误'}"
         meta_bits = [f"{target.upper()} #{sid}"]
@@ -543,14 +583,25 @@ class RemoteAgent:
             s = self.active
             if not s or s.get("status") != "active":
                 return
-            if s.get("in_flight") and not s.get("warned_long") and now - float(s.get("running_since") or now) >= TURN_WARN_SEC:
+            running = now - float(s.get("running_since") or now)
+            if s.get("in_flight") and not s.get("warned_long") and running >= TURN_WARN_SEC:
                 s["warned_long"] = True
-                mins = int((now - float(s["running_since"])) // 60)
-                notify.append(f"【远程 Agent 提示】{s['target'].upper()} 会话 #{s['id']} 当前这轮已运行 {mins} 分钟，如需打断请回「停一下」或「退出 agent」。")
+                self._save_active()
+                notify.append(f"【远程 Agent 提示】{s['target'].upper()} 会话 #{s['id']} 当前这轮已运行 {int(running // 60)} 分钟，如需打断请回「停一下」或「退出 agent」。")
+            elif s.get("in_flight") and running >= STUCK_TURN_SEC:
+                sid, target = s["id"], s["target"]
+                s["status"] = "closed"
+                s["in_flight"] = False
+                s["queue"].clear()
+                self.commands.setdefault(target, []).append({"op": "close", "sid": sid})
+                self._save_active()
+                self._cond.notify_all()
+                notify.append(f"{target.upper()} 远程会话 #{sid} 这一轮跑了 {int(running // 3600)} 小时还没回音，电脑端多半已经断了，已自动关闭并通知关窗，私聊恢复和浮汐正常聊天。")
             elif not s.get("in_flight") and now - float(s.get("last_at") or now) >= IDLE_TIMEOUT:
                 sid, target = s["id"], s["target"]
                 s["status"] = "closed"
                 self.commands.setdefault(target, []).append({"op": "close", "sid": sid})
+                self._save_active()
                 self._cond.notify_all()
                 notify.append(f"{target.upper()} 远程会话 #{sid} 已 2 小时无互动，已自动关闭并通知关窗，私聊恢复和浮汐正常聊天。")
         if notify:

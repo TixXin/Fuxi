@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -266,6 +267,42 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
         evil_merge_sha = git_cmd(self.wt, "rev-parse", "HEAD")
         git_cmd(self.wt, "push", "-f", "origin", "autopilot/gh-77")
         self.assertFalse(DAEMON.verify_clean_main_sync("autopilot/gh-77", reviewed_sha, evil_merge_sha, logf))
+
+    def test_beta_release_comments_then_closes_issues(self):
+        # 2026-12-07 主人定的规则：发 beta 就关，不再开着等确认
+        calls = []
+        state = {"201": ("OPEN", []), "202": ("OPEN", [{"body": "已在测试版 **v0.3.16-beta.8** 中修复"}]),
+                 "203": ("OPEN", []), "204": ("CLOSED", [])}
+
+        class FakeM:
+            REPO = "TixXin/Fuyu"
+
+            @staticmethod
+            def log(_msg):
+                pass
+
+            @staticmethod
+            def run(args, timeout=60, logf=None):
+                calls.append(args)
+                if args[:3] == ["gh", "issue", "view"]:
+                    st, cmts = state[args[3]]
+                    return 0, json.dumps({"state": st, "comments": cmts})
+                if args[:3] == ["gh", "issue", "comment"] and args[3] == "203":
+                    return 1, "HTTP 502"
+                return 0, ""
+
+        recs = [{"issue": 201, "pr": 1600}, {"issue": 202}, {"issue": 203}, {"issue": 204}, {"issue": 201}]
+        beta_train.comment_issues_released(FakeM, "v0.3.16-beta.8", "https://example.invalid/rel", recs,
+                                           os.path.join(self.logs, "rel.log"))
+        acts = [(a[2], a[3]) for a in calls if a[:2] == ["gh", "issue"] and a[2] in ("comment", "close")]
+        self.assertEqual(acts, [("comment", "201"), ("close", "201"), ("close", "202"), ("comment", "203"),
+                                ("comment", "204")], "留过言的只补关；留言失败不关；已关的不再关；同一 issue 只处理一次")
+        body = next(a[a.index("--body") + 1] for a in calls if a[:4] == ["gh", "issue", "comment", "201"])
+        self.assertTrue(body.startswith("已在测试版 **v0.3.16-beta.8** 中修复（PR #1600）"))
+        self.assertIn("这个 Issue 先关闭了", body)
+        self.assertNotIn("保持开启", body)
+        close = next(a for a in calls if a[:4] == ["gh", "issue", "close", "201"])
+        self.assertIn("completed", close)
 
     def test_beta_train_pause_and_restore_preserves_squash_metadata_and_head_sha(self):
         DAEMON.save_squash_meta(1600, "fix(ui): dark border (#1600)", "Body\n\nRelease note: 修边框\n")

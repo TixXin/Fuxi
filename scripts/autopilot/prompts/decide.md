@@ -23,7 +23,7 @@
 - fix：失败是这次改动造成的（断言、快照、类型、lint、编译），交给实现 agent 按日志修。
 - give_up：已经修过两轮还不行、或者失败说明方案本身不对。
 
-## followup：已发布测试版（带 fixed-in-beta 标签）的 GitHub Issue 收到了新评论，怎么处理
+## followup：已发布测试版（带 fixed-in-beta 标签，发版时已关闭）的 GitHub Issue 收到了新评论，怎么处理
 
 - resolved：提单人明确确认更新测试版后问题已修复、已解决。
 - reopen：提单人或其他用户反馈更新测试版后问题仍在、没修干净、或引发了新的异常。

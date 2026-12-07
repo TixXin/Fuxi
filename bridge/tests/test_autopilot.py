@@ -734,6 +734,22 @@ class GitHubIssueTest(unittest.TestCase):
         self.assertEqual(b2.autopilot.get_gh(1306)["autopilot"]["stage"], "closed")
         self.assertIn("自动关闭 Issue", b2.sent[-1])
 
+    def test_gh_issue_closed_at_beta_still_gets_followup_and_reopen(self):
+        # 2026-12-07 起发 beta 就关 issue：关着的收到「还是不行」也要接住，重开后缓存还没同步成 open 也照样分诊
+        gh = gh_issue(1307, labels=["bug", "fixed-in-beta"], comments=2, state="closed")
+        b = FakeBridge([], gh_issues=[gh])
+        b.autopilot.record_gh(1307, {"event": "released", "tag": "v0.3.16-beta.8", "comments": 2}, now=NOW)
+        self.assertEqual(b.autopilot.queue(NOW + 10)["gh_followup"], [])
+        b.fuyu.issues[1307]["comments"] = 3
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 20)["gh_followup"]], [1307])
+        b.autopilot.record_gh(1307, {"event": "reopened", "comments": 4, "reason": "还是会收起"}, now=NOW + 30)
+        b.fuyu.issues[1307]["labels"] = ["bug"]
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 40)["triage"]], [1307])
+        # 别的原因关掉的 issue 不接
+        other = FakeBridge([], gh_issues=[gh_issue(1308, labels=["bug"], comments=5, state="closed")])
+        q = other.autopilot.queue(NOW)
+        self.assertEqual((q["gh_followup"], q["triage"]), ([], []))
+
     def test_gh_external_author_daily_cap_downgrades_second_issue_until_owner_approves(self):
         b = FakeBridge([], gh_issues=[
             gh_issue(1310, user="spammer", title="第一个问题"),

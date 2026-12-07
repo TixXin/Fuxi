@@ -1227,7 +1227,8 @@ def fallback_followup_verdict(comments: list[dict], reporter: str) -> tuple[str,
 
 
 def handle_gh_followup(it: dict, q: dict) -> None:
-    """跟进带 fixed-in-beta 的开启态 GitHub Issue 新评论：确认修好则关单致谢，反馈未好则移除标签并重开复诊。"""
+    """跟进带 fixed-in-beta 的 GitHub Issue 新评论（发 beta 时已关闭；旧的可能还开着）：确认修好则致谢（还开着就关），
+    反馈未好则移除标签、关着的重新打开，并重开复诊。"""
     n = int(it["id"])
     code = f"GH-{n}"
     logf = os.path.join(LOGS, f"gh-{n}-followup-{time.strftime('%m%d%H%M')}.log")
@@ -1266,19 +1267,26 @@ def handle_gh_followup(it: dict, q: dict) -> None:
     authors_lower = {str((c.get("author") or {}).get("login") or "").lower() for c in after}
     if verdict == "resolved" and reporter and reporter.lower() not in authors_lower and owner_login not in authors_lower:
         verdict = "ignore"
+    closed = str(live.get("state") or "").upper() == "CLOSED"   # 发 beta 时已经关了（2026-12-07 起的规则）
     if verdict == "resolved":
-        log(f"{code} 提单人确认测试版修复有效，礼貌回复并关闭 Issue")
+        log(f"{code} 提单人确认测试版修复有效，礼貌回复" + ("" if closed else "并关闭 Issue"))
         if not DRY:
-            thanks = "感谢确认反馈！既然测试版中问题已经解决，这个 Issue 先关闭了，该修复也会随下个正式版一并发布。后续如有其他问题欢迎随时留言或新开 Issue。"
+            thanks = ("感谢确认反馈！该修复也会随下个正式版一并发布。后续如有其他问题欢迎随时留言或新开 Issue。" if closed else
+                      "感谢确认反馈！既然测试版中问题已经解决，这个 Issue 先关闭了，该修复也会随下个正式版一并发布。后续如有其他问题欢迎随时留言或新开 Issue。")
             run(["gh", "issue", "comment", str(n), "-R", q["repo"], "--body", thanks], timeout=60, logf=logf)
             run(["gh", "issue", "edit", str(n), "-R", q["repo"], "--remove-label", "fixed-in-beta"], timeout=60, logf=logf)
-            run(["gh", "issue", "close", str(n), "-R", q["repo"]], timeout=60, logf=logf)
+            if not closed:
+                run(["gh", "issue", "close", str(n), "-R", q["repo"]], timeout=60, logf=logf)
         post_event(n, "gh_closed_resolved", source="github", comments=len(all_cmts) + 1)
     elif verdict == "reopen":
-        log(f"{code} 反馈测试版仍未修好（{reason}），移除 fixed-in-beta 并重开调查")
+        log(f"{code} 反馈测试版仍未修好（{reason}），移除 fixed-in-beta" + ("、重新打开 Issue" if closed else "") + "并重开调查")
         if not DRY:
             run(["gh", "issue", "edit", str(n), "-R", q["repo"], "--remove-label", "fixed-in-beta"], timeout=60, logf=logf)
-        post_event(n, "reopened", source="github", comments=len(all_cmts), reason=reason)
+            if closed:
+                run(["gh", "issue", "reopen", str(n), "-R", q["repo"]], timeout=60, logf=logf)
+                run(["gh", "issue", "comment", str(n), "-R", q["repo"], "--body",
+                     "收到，更新后问题还在，这个 Issue 重新打开继续查。"], timeout=60, logf=logf)
+        post_event(n, "reopened", source="github", comments=len(all_cmts) + (1 if closed else 0), reason=reason)
     else:
         post_event(n, "gh_comments_synced", source="github", comments=len(all_cmts))
 

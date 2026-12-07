@@ -529,12 +529,25 @@ def verify_release_assets(m, tag: str, logf: str) -> str:
         time.sleep(ASSET_VERIFY_POLL_SEC)
 
 
+def released_comment(tag: str, release_url: str, rec: dict) -> str:
+    """发 beta 时留在 Issue 下的话（开头「已在测试版 **」是守护进程找这条留言的记号，别改）。"""
+    pr_part = f"（PR #{rec['pr']}）" if rec.get("pr") else ""
+    note_part = f"\n\n修复说明：{rec['note']}" if rec.get("note") else ""
+    return (
+        f"已在测试版 **{tag}** 中修复{pr_part}。{note_part}\n\n"
+        f"- 更新方式：在浮屿「设置 → 关于 → 版本」切到测试版即可检查更新，或直接查看发布页：{release_url}\n"
+        f"- 这个 Issue 先关闭了。更新后还有问题，直接在这里回复（会重新打开继续查），或者新开一个 Issue。"
+    )
+
+
 def comment_issues_released(m, tag: str, release_url: str, issue_records: list[dict], logf: str) -> None:
-    """在本次 beta 包含的所有关联 Issue 下回复版本与下载链接，打 fixed-in-beta 标签，保持 open 等反馈人确认。"""
+    """在本次 beta 包含的所有关联 Issue 下回复版本与更新方式，打 fixed-in-beta 标签，然后直接关闭
+    （2026-12-07 主人定的规则：发 beta 就关，不再开着等确认；没修好回复会重开，或者另提）。
+    关闭后的新评论照样由守护进程跟进（handle_gh_followup）。"""
     if not issue_records:
         return
     m.run(["gh", "label", "create", "fixed-in-beta", "-R", m.REPO,
-           "--color", "0e8a16", "--description", "已在测试版中修复，待反馈人确认"],
+           "--color", "0e8a16", "--description", "已在测试版中修复（Issue 已关闭，没修好回复会重开）"],
           timeout=30, logf=logf)
     seen: set[int] = set()
     for rec in issue_records:
@@ -543,30 +556,28 @@ def comment_issues_released(m, tag: str, release_url: str, issue_records: list[d
             continue
         seen.add(issue)
         try:
-            rc, out = m.run(["gh", "issue", "view", str(issue), "-R", m.REPO, "--json", "comments"],
+            rc, out = m.run(["gh", "issue", "view", str(issue), "-R", m.REPO, "--json", "comments,state"],
                             timeout=30, logf=logf)
+            info: dict = {}
             if rc == 0:
                 try:
-                    comments = (json.loads(out or "{}")).get("comments") or []
+                    info = json.loads(out or "{}") or {}
                 except ValueError:
-                    comments = []
-                if any(tag in (c.get("body") or "") for c in comments):
-                    continue
-            m.run(["gh", "issue", "edit", str(issue), "-R", m.REPO, "--add-label", "fixed-in-beta"],
-                  timeout=30, logf=logf)
-            pr_part = f"（PR #{rec['pr']}）" if rec.get("pr") else ""
-            note_part = f"\n\n修复说明：{rec['note']}" if rec.get("note") else ""
-            body = (
-                f"已在测试版 **{tag}** 中修复{pr_part}。{note_part}\n\n"
-                f"- 更新方式：在浮屿「设置 → 关于 → 版本」切到测试版即可检查更新，或直接查看发布页：{release_url}\n"
-                f"- 这个 Issue 会暂时保持开启，更新后如果确认已解决或还有问题，欢迎直接在这里回复。"
-            )
-            rc, out = m.run(["gh", "issue", "comment", str(issue), "-R", m.REPO, "--body", body],
-                            timeout=30, logf=logf)
-            if rc == 0:
-                m.log(f"已在 Issue #{issue} 回复测试版 {tag} 并打上 fixed-in-beta")
-            else:
-                m.log(f"Issue #{issue} 回复失败：{out.strip()[-150:]}")
+                    info = {}
+            commented = any(tag in (c.get("body") or "") for c in info.get("comments") or [])
+            if not commented:
+                m.run(["gh", "issue", "edit", str(issue), "-R", m.REPO, "--add-label", "fixed-in-beta"],
+                      timeout=30, logf=logf)
+                rc, out = m.run(["gh", "issue", "comment", str(issue), "-R", m.REPO,
+                                 "--body", released_comment(tag, release_url, rec)], timeout=30, logf=logf)
+                if rc != 0:
+                    m.log(f"Issue #{issue} 回复失败：{out.strip()[-150:]}")
+                    continue   # 没留言就不关：关了用户也不知道为什么
+            if info.get("state") != "CLOSED":
+                rc, out = m.run(["gh", "issue", "close", str(issue), "-R", m.REPO, "--reason", "completed"],
+                                timeout=30, logf=logf)
+                m.log(f"已在 Issue #{issue} 回复测试版 {tag} 并关闭" if rc == 0
+                      else f"Issue #{issue} 已回复，关闭失败：{out.strip()[-150:]}")
         except Exception as e:
             m.log(f"Issue #{issue} 通知异常：{e}")
 

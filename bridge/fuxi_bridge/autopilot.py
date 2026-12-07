@@ -318,17 +318,19 @@ class Autopilot:
             if not isinstance(raw, dict) or num in linked:
                 continue
             ap = tracked.get(str(num)) or {}
-            if raw.get("state") != "open":
+            labels = {str(lb).lower() for lb in raw.get("labels") or []}
+            # 发 beta 后 issue 直接关（留言写明随哪个测试版发出）：关着的也要接新评论（「还是不行」重开再查）；
+            # 守护进程刚重开、缓存还没同步成 open 的也照接
+            allow_beta_followup = (
+                bool(ap) and ap.get("stage") == "released" and "fixed-in-beta" in labels
+                and not ((labels - {"fixed-in-beta"}) & GH_SKIP_LABELS)
+            )
+            if raw.get("state") != "open" and not (allow_beta_followup or ap.get("stage") == "reopened"):
                 # 已跟踪且在 watch/merged 中的仍保留视图给 queue 的 watch/merged 用；不新领活
                 continue
             user = str(raw.get("user") or "")
             if user.endswith("[bot]") or (owner and user.lower() == owner):
                 continue
-            labels = {str(lb).lower() for lb in raw.get("labels") or []}
-            allow_beta_followup = (
-                bool(ap) and ap.get("stage") == "released" and "fixed-in-beta" in labels
-                and not ((labels - {"fixed-in-beta"}) & GH_SKIP_LABELS)
-            )
             if (labels & GH_SKIP_LABELS) and not allow_beta_followup:
                 continue
             if not ap:
@@ -431,8 +433,8 @@ class Autopilot:
         return not done_at or (it.get("status") == "reopened" and (it.get("reopened_at") or 0) > done_at)
 
     def _needs_gh_followup(self, it: dict) -> bool:
-        """已发 beta（带 fixed-in-beta）且保持开启的 GitHub Issue 收到新评论时，排入跟进核验。"""
-        if it.get("source") != "github" or it.get("status") != "new":
+        """已发 beta（带 fixed-in-beta，发版时已关闭）的 GitHub Issue 收到新评论时，排入跟进核验。"""
+        if it.get("source") != "github":
             return False
         ap = self.ap(it)
         if ap.get("stage") != "released" or int(ap.get("wakeup_count") or 0) >= MAX_GH_WAKEUPS:

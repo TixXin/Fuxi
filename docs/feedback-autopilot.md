@@ -178,7 +178,7 @@ X / Discord 上的反馈进 issue 由 agent 修，每个 tag 等 CI 全绿才发
 - **不提前关 Issue + 产物校验 + 双通道通知**：
   - PR 正文使用 `修复 #N`（供 `fuyu.py` 关联，但不触发 GitHub 在合入 `main` 时提前关掉 Issue）；
   - `beta_train.py` 在 `pnpm release` 后通过 `gh release view` 轮询校验 `isDraft == false` 且 macOS/Windows 安装包与 `latest.json` 齐全（**Tag ≠ Release**）；
-  - 校验通过后自动在所有关联 Issue 下回复 beta 版本与更新方式并打 `fixed-in-beta` 标签（保持开启等反馈人确认），同时由 bridge 在微信群 `@` 反馈人（受 `autopilot_beta_notify` 开关控制）。
+  - 校验通过后自动在所有关联 Issue 下回复 beta 版本与更新方式、打 `fixed-in-beta` 标签，**然后直接关闭**（2026-12-07 起：发 beta 就关，不再开着等确认；留言写明随哪个测试版发出、没修好回复会重开或另提），同时由 bridge 在微信群 `@` 反馈人（受 `autopilot_beta_notify` 开关控制）。关闭后有新评论照样跟进：提单人说修好了就致谢，说还有问题就重新打开、移除标签、重新分诊。
 - **质量护栏**：分诊/实现/审查模板接入 **物理证伪（Red Check，守护进程机械验证测试在旧代码上必红）**、**查同胞（Sibling Check）**、**完整读完 Issue 所有评论**、**先找害处（Look for harm first）**、**调用点与 `contracts.md` 契约切片注入**、**UI 前后回归截图拼图与私聊预览** 以及读取仓库 `LESSONS.md`。
 - **v2.0–v5.0 24 小时全自动软件工厂增强**（详见 [autopilot-prd.md](autopilot-prd.md)）：
   - **零漏检输入与跨渠道自动并轨**：15 分钟动态归类与原图等待、`FB↔GH` 同故障自动绑定与分诊同源识别并轨（一方已在修或已合并时自动并轨，避免重复开 PR，发 beta 时双端 Issue 与微信群同步回帖通知）、`needs-info` / `fixed-in-beta` 新评论自动唤醒（≤ 2 次）、不可信文本确定性清洗、兼容 `updateBehind.mjs` 纯主干同步刷新 `reviewed_sha`、`CONFLICTING` 分支单轮沙盒自动 Rebase；

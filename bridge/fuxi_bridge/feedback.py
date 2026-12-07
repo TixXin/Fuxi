@@ -448,6 +448,8 @@ class Feedback:
         if not self.complete:
             return "没有可用的模型"
         now = now or time.time()
+        if self.fuyu:
+            self._unlink_fixed_before()   # 没有新消息也要摘：以前挂错的
         with self._lock:
             since = float(self.meta.get("classified_until") or 0)
             # 同一秒发的图片常比文字晚几秒到几分钟才入库，create_time 却和文字一样：按 mid 记住整理过的，
@@ -484,8 +486,6 @@ class Feedback:
                 self.meta["classified_mids"] = done
                 self.meta["last_error"] = ""
                 self._save()
-            if self.fuyu:
-                self._unlink_fixed_before()
             self._match(fresh)
             self.meta["classified_at"] = now
             self._save()

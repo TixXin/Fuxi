@@ -158,9 +158,11 @@ class FixedBeforeTest(unittest.TestCase):
                    self.item(self.AT + 60, id=64, status="known", issue=1524, issue_score=0.7,
                              autopilot={"stage": "triaged"}),                                       # 自动驾驶在管
                    self.item(self.AT - 60, id=65, status="known", issue=1524, issue_score=0.7)]     # 修好前报的
-        self.assertEqual(f._unlink_fixed_before(), 1)
-        self.assertEqual((f.items[0]["issue"], f.items[0]["status"], f.items[0]["unlinked_from"]), (None, "new", 1524))
+        self.assertEqual(f.classify(), "没有新消息")
+        self.assertEqual((f.items[0]["issue"], f.items[0]["status"], f.items[0]["unlinked_from"]), (None, "new", 1524),
+                         "没有新消息的那一轮也要摘")
         self.assertEqual([i["issue"] for i in f.items[1:]], [1524, 1524, 1524])
+        self.assertEqual(f._unlink_fixed_before(), 0)
 
 
 class ReportTest(unittest.TestCase):

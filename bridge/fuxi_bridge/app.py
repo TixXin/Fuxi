@@ -26,7 +26,7 @@ import time
 
 from . import messages, store
 from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
-from . import allow, autopilot, outage, relogin
+from . import allow, autopilot, cards, outage, relogin
 from . import replying
 from . import faqgrow, jobs, moderation, owneranswers, profiles, research, selfcheck, sending, survey, testers, tips, watch
 from .allow import AllowList
@@ -486,6 +486,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             # 私聊里的长回报（/fb 反馈列表、/自动驾驶……）和主人助手一样画成卡片，再跟一句结论
             card_text = self._card_reply(reply_to, reply, control.title_of(text))
             if card_text != reply:
+                if cards.nothing_more(card_text):   # 卡片就是全部：别再单发「详见上图」或表头
+                    return
                 reply = card_text
                 if ch is not None:
                     ch.append(_h(reply))
@@ -885,6 +887,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 if agent_reply is not None:
                     agent_reply = self._card_reply(chat, agent_reply,
                                                    agent.card_title(chat) if hasattr(agent, "card_title") else "")
+                    if cards.nothing_more(agent_reply):   # 发了卡片、剩下的只是表头或「详见上图」：不再单发
+                        agent_reply = ""
                     ch = getattr(self, "_control_hashes", None)
                     if ch is not None:
                         ch.append(_h(agent_reply))

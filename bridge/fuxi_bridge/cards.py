@@ -53,8 +53,19 @@ def worthy(text: str) -> bool:
     return len(s) >= MIN_CHARS or lines >= MIN_LINES
 
 
+POINTER = "（详见上图）"   # replying._card_reply 在 summary 为空时的兜底；只剩这句就不用再发了
+
+
+def nothing_more(text: str) -> bool:
+    """发完卡片后剩下要发的那句是不是空的或只有「（详见上图）」——是就别再单发一条。"""
+    s = (text or "").strip()
+    return not s or s == POINTER
+
+
 def summary(text: str, limit: int = SUMMARY_LIMIT) -> str:
-    """配图的那句文字：第一句像结论的话，去掉 Markdown 记号。"""
+    """配图的那句文字：第一句像结论的话，去掉 Markdown 记号。
+    第一句只是引出列表的表头（以冒号结尾，如「最近 7 天的反馈（/fb 编号 看详情…）：」）就返回空串：
+    卡片里已经有它了，单发出去就是一行孤零零的表头（12-07 13:22「看看群反馈」发完卡片又单发了这一行）。"""
     for raw in (text or "").splitlines():
         line = raw.strip()
         if not line or MARKER_LINE_RE.match(line) or line.startswith(("```", "|")) or re.match(r"^:?-{3,}", line):
@@ -67,8 +78,7 @@ def summary(text: str, limit: int = SUMMARY_LIMIT) -> str:
         if m and m.end() < len(line):
             line = line[:m.end()]
         if line.endswith(("：", ":")):
-            # 「最近 7 天的反馈（/fb 编号 看详情…）：」这种引出列表的话：去掉用法括号和冒号，指向图
-            line = re.sub(r"[（(][^（()）]*/[^（()）]*[)）]", "", line).rstrip("：: ") + "，详见上图"
+            return ""
         return line if len(line) <= limit else line[:limit - 1].rstrip() + "…"
     return ""
 

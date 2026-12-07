@@ -216,7 +216,10 @@ class AdminServerTest(unittest.TestCase):
         k.faq_save("支持 Linux 吗", "暂不支持 Linux")
         self.b.knowledge = k
         code, body, _ = self.req("GET", "/api/knowledge/docs")
-        self.assertEqual((code, len(body["items"]), body["items"][0]["source"]), (200, 1, "local/faq"))
+        self.assertEqual(code, 200)
+        # 跟着代码走的内置问答（builtin/faq）也列出来，管理台看得到浮汐照着答的是什么
+        self.assertEqual([(i["source"], i["kind"]) for i in body["items"]],
+                         [("builtin/faq", "常见问答"), ("local/faq", "常见问答")])
         code, body, _ = self.req("GET", "/api/knowledge/doc?source=local/faq")
         self.assertEqual((code, len(body["chunks"])), (200, 1))
         self.assertEqual(self.req("GET", "/api/knowledge/doc?source=nope")[0], 404)

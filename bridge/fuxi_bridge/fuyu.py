@@ -33,9 +33,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger("fuxi.fuyu")
+BEIJING = timezone(timedelta(hours=8))   # 群友都按北京时间说「凌晨 1 点发的」，不跟容器时区走
 
 API = "https://api.github.com/repos/{repo}"
 SYNC_EVERY = 10 * 60
@@ -60,6 +61,13 @@ def _ts(iso: str | None) -> float:
 def _day(iso: str | None) -> str:
     t = _ts(iso)
     return time.strftime("%Y-%m-%d", time.localtime(t)) if t else ""
+
+
+def when(iso: str | None) -> str:
+    """发布时刻，北京时间到分钟：「2026-12-07 01:00」。
+    12-07 俊问 beta.7 是不是凌晨 1 点发的，浮汐只拿到日期，先说「只有日期记录」，又编了「仓库 11 月中有更新」。"""
+    t = _ts(iso)
+    return datetime.fromtimestamp(t, BEIJING).strftime("%Y-%m-%d %H:%M") if t else ""
 
 
 def _release(r: dict) -> dict:
@@ -377,8 +385,8 @@ class Fuyu:
         if not rel:
             return f"仓库里暂未找到 {tag} 的发布记录" if tag else "还没有同步到浮屿的版本更新说明"
         kind = "测试版" if rel.get("prerelease") else "正式版"
-        day = _day(rel.get("published_at"))
-        head = f"【浮屿 {rel['tag_name']}（{kind}，{day} 发布）】\n链接：{rel.get('html_url') or ''}"
+        at = when(rel.get("published_at"))
+        head = f"【浮屿 {rel['tag_name']}（{kind}，北京时间 {at} 发布）】\n链接：{rel.get('html_url') or ''}"
         body = _clean_release_body(rel.get("body") or "", limit=limit)
         if not body:
             return head + "\n（该版本在 GitHub Release 上没有填写文字说明）"
@@ -465,10 +473,16 @@ class Fuyu:
             return "还没有同步到浮屿的版本信息"
         parts = []
         if stable:
-            parts.append(f"浮屿最新正式版 {stable['tag_name']}（{_day(stable['published_at'])} 发布，{stable['html_url']}）")
+            parts.append(f"浮屿最新正式版 {stable['tag_name']}（北京时间 {when(stable['published_at'])} 发布，{stable['html_url']}）")
         if beta and (not stable or _ts(beta["published_at"]) > _ts(stable["published_at"])):
-            parts.append(f"最新测试版 {beta['tag_name']}（{_day(beta['published_at'])}）")
+            parts.append(f"最新测试版 {beta['tag_name']}（北京时间 {when(beta['published_at'])} 发布）")
         return "；".join(parts)
+
+    def release_times(self, n: int = 5) -> str:
+        """最近 n 个版本的发布时刻（北京时间），群里有人问「几点发的」时附给内核照着说。"""
+        rows = [f"- {r['tag_name']}（{'测试版' if r.get('prerelease') else '正式版'}）：{when(r.get('published_at'))}"
+                for r in self.releases[:n] if r.get("tag_name") and r.get("published_at")]
+        return "\n".join(rows)
 
     def brief(self) -> str:
         at = self.meta.get("synced_at")

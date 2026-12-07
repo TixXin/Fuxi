@@ -90,7 +90,8 @@ TRIAGE_SYSTEM = """你是「浮屿（Fuyu，桌面效率悬浮岛软件）」用
    - 开发者（煜哥）刚刚正在群里和这位群友直接互动，或者已经回复了这条话题。
    - 这位群友刚刚报过 bug/建议且浮汐已经回过「记下了」，现在对方只是顺着补充细节/发截图/闲聊几句（后台反馈库会自动静默收集，不要每条都重复回「收到我记下了」）。
    - 明确在跟别的普通群友说话，与浮屿用法或新反馈无关。
-2. action="answer"：
+   - 问的是别的软件（Pulse、Fences、uTools 之类，不是浮屿）怎么用、怎么设置，或者在问群里某个人他那边的情况：即使是问句也 ignore。
+2. action="answer"（只限浮屿本身的问题）：
    - 群友在请教浮屿怎么用、有没有某个功能/快捷键/设置、为什么某功能没反应、插件怎么开发调试等【真实产品问题】（即使没写出「浮屿」二字），且群里还没人回答。
    - 同时给出精炼的检索关键词 query（去掉寒暄和无关词，如「全局快捷键 打开 面板」「微信 通知 显示内容」「插件 开发者调试」）。
 3. action="ack_feedback"：
@@ -129,6 +130,9 @@ RESEARCH_SYSTEM = """你是「浮汐」（浮屿 / Fuyu 桌面悬浮岛软件的
 NO_PROMISE_RULE = (
     "【回复硬约束】只根据上面工具查到的真实内容回答；查不到的就坦诚直说目前没有资料，严禁编造。"
     "涉及版本、功能是否已上线、bug 是否已修复或排期时，以本轮工具查到的最新资料为准，不要采信可能已过时的历史聊天记忆。"
+    "查不到就说查不到，别编出处（「我查了一下」「仓库记录显示…」），联网搜到的网页也不是浮屿仓库的记录。"
+    "资料（文档、版本说明、常见问答）里写着已经有的功能就按已经有答；聊天里开发者说「要做 / 在调研」的是还没有的新东西，"
+    "两者别混为一谈。"
     "绝对不要答应「我去 release 页翻齐再写给你」「我一会儿查完再发给你」这类无法兑现的后续承诺。"
 )
 
@@ -463,7 +467,10 @@ class AssistMixin:
             items.sort(key=lambda it: float(it.get("last_seen") or 0), reverse=True)
             if query:
                 filtered = [it for it in items if query in (it.get("title") or "").lower() or query in (it.get("detail") or "").lower()]
-                items = filtered or items[:5]
+                if not filtered:
+                    # 以前没对上也拿最近 5 条凑数、算「查到了」，没 @ 时主动答疑就带着不相干的反馈开口
+                    return (f"近期群反馈里没有和「{query}」相关的", False)
+                items = filtered
             lines = []
             for it in items[:8]:
                 st = fb.progress(it) if hasattr(fb, "progress") else (it.get("status") or "")
@@ -621,7 +628,29 @@ class AssistMixin:
             if round_found:
                 break
 
+        docs = self._docs_backstop(q, {s.split(":", 1)[0] for s in seen_calls})
+        if docs:
+            evidence.insert(0, docs)
+            any_found = True
         return (evidence, any_found, need_handoff)
+
+    def _docs_backstop(self, q: str, called: set[str]) -> str:
+        """调研器没翻文档时（问「能不能 / 支不支持」常被当成提需求，只查 issue 和反馈），自己按关键词补查一次文档，
+        让模型筛过能答的才附上。12-07 16:11 Cloud 问自选股能不能加首页组件，调研器只调了 search_issues、list_feedback，
+        浮汐把早就有的首页组件答成「还在调研」。"""
+        kb = getattr(self, "knowledge", None)
+        if kb is None or called & {"search_docs", "read_doc"} or not (knowledge.is_question(q) or RESEARCH_Q.search(q)):
+            return ""
+        try:
+            hits = kb.search(q, k=2, budget=900)
+        except Exception as e:
+            log.debug("补查文档出错：%s", e)
+            return ""
+        hits = self._judge(q, hits) if hits else []
+        if not hits:
+            return ""
+        log.info("产品助手补查文档：%s → %s", q[:24], "、".join(h.title[:20] for h in hits))
+        return "【工具查询：search_docs（补查文档）】\n" + knowledge.render(hits)
 
     def _assist(self, chat: str, payload: dict) -> None:
         """产品助手处理（所有参考资料与行为提示只写入 payload['fuxi_context']，绝不污染 payload['text']）：
@@ -644,11 +673,21 @@ class AssistMixin:
         self._update_group_silence(chat, payload, q)
         if GROUP_CAP_TRIGGER_RE.search(q):
             append_context(payload, GROUP_CAPABILITY_GUARD)
-        if payload.get("at_me") or payload.get("reply_to_bot"):
+        facts = self._release_time_facts(payload)   # 内核自己接话（接话窗口）时也要有，所以不看走哪条路
+        if facts:
+            append_context(payload, facts)
+        takeover = self._take_takeover(payload)
+        if takeover:
+            self._assist_takeover(chat, payload, q, takeover)
+            kind = "takeover"
+        elif payload.get("at_me") or payload.get("reply_to_bot"):
             self._assist_addressed(chat, payload, q)
+            kind = "addressed"
         else:
             self._assist_proactive(chat, payload, q, seq_before, boot_catchup=boot_catchup,
                                    msg_ts=msg_ts, followup_img=followup_img)
+            kind = "continue" if payload.get("_followup_turn") else ("proactive" if payload.get("at_me") else "quiet")
+        self._note_turn(payload, kind)
         # 要开口（带了资料 / 被 @ 说了句正经话）才附上群里的规矩；「谢谢」「哈哈」不加料
         if payload.get("fuxi_context") or ((payload.get("at_me") or payload.get("reply_to_bot")) and len(q) >= 4):
             append_context(payload, self._group_manners())
@@ -663,7 +702,9 @@ class AssistMixin:
         owner = owner if owner and not owner.startswith("wxid_") else "开发者"
         return (f"【群里说话的规矩】这是公开的用户群：称呼开发者用「{owner}」，绝不叫「主人」；群友看不到也用不了管理和遥控命令"
                 "（/ 开头的命令、换码、白名单、设置、自动驾驶指令），别跟群友讲这些；一两句话说完，颜文字写在句子里，别单独发一条。"
-                f"反馈和 issue 的状态你在群里改不了，别说「我划掉了」「我关了」「标成已解决」，说「我跟{owner}说一声」。")
+                f"反馈和 issue 的状态你在群里改不了，别说「我划掉了」「我关了」「标成已解决」，说「我跟{owner}说一声」。"
+                "群友之间聊的、不是问你的，没有确定有用的信息就别插嘴；查不到就说查不到，别编「我查了一下」这类出处；"
+                f"{owner}说「要做」的是还没有的东西，别和资料里已经有的功能混为一谈。")
 
     def _talk_budget_ok(self, chat: str) -> bool:
         """没被 @ 时主动开口的额度：最近一小时浮汐在这个群发的话不超过群友的 group_talk_ratio%（至少留 TALK_MIN 句）。
@@ -827,6 +868,7 @@ class AssistMixin:
         if not self.is_assistant_group(chat):
             return
         sender = payload.get("sender_id") or payload.get("user_id") or ""
+        self._mark_replied(chat, sender, payload)   # 主人也记：「正在和谁聊」给插话把关用
         masters = set(getattr(self, "masters", None) or [])
         if not sender or sender in masters:
             return
@@ -939,7 +981,8 @@ class AssistMixin:
             "群友在反馈一个新问题或建议，没直接 @ 你，开发者暂时没回复；"
             f"请像群里熟人一样简短自然地接一句（一句话，别用「记下了转给开发者」这类机械套话，{ask}，别用客服腔）。"
             "只回应对方刚才这条新反馈本身，不要主动翻旧账提对方以前问过的其他问题，"
-            "也严禁凭历史记忆复述「还没修 / 下个版本会做 / 还没定」等未经本轮核实的版本或排期结论。"
+            "也严禁凭历史记忆复述「还没修 / 下个版本会做 / 还没定」等未经本轮核实的版本或排期结论；"
+            "别说「手头没资料 / 不确定 / 不敢瞎猜」，也别猜原因（他没问你，这种话说了没用，发之前会被删掉）。"
         )
         append_context(payload, *blocks)
         payload["at_me"] = True
@@ -1106,6 +1149,13 @@ class AssistMixin:
     def _emit_proactive_qa(self, chat: str, payload: dict, q: str, hits: list, notes: list[str],
                            seq_before: int | None, boot_catchup: bool, msg_ts: float | None,
                            allow_unknown: bool = False) -> bool:
+        if not (hits or notes):
+            # 资料里没有：没人问浮汐就不开口说「没资料 / 转给开发者」（12-07 15:17 李斯文问 Lucifer 的 Pulse 能不能接管
+            # Win+E，分诊当成产品问题，浮汐插了句「手头没资料，不敢乱说」）。分诊认定是浮屿的问题时私聊转给主人。
+            if allow_unknown:
+                self._handoff(chat, payload, q)
+                log.info("产品助手 %s：资料里没答案，不主动接话", self.name_of(chat))
+            return False
         qa_pct = self.cfg.get("fuyu_qa_pct")
         if qa_pct <= 0:
             return False
@@ -1122,13 +1172,8 @@ class AssistMixin:
             blocks.append("以下是浮屿的说明资料，回答浮屿用法问题时以它为准；资料里没写的不要编：\n" + knowledge.render(hits))
         if notes:
             blocks.append("浮屿仓库的最新情况，回答版本、修没修时参考；开发记录未必就是对方说的问题，对不上就别提：\n" + "\n".join(notes))
-        if hits or notes:
-            blocks.append("群里没直接 @ 你，但这个问题资料里有答案；自然顺手帮答一句即可，别用客服腔。")
-        elif allow_unknown:
-            blocks.append(self._unknown_note(payload, "群友问了一个浮屿产品问题，但文档里暂时没写答案。严禁编造，简短自然地说文档里没找到、会转给开发者确认即可，别用客服腔。"))
-            self._handoff(chat, payload, q)
-        else:
-            return False
+        blocks.append("群里没直接 @ 你，但这个问题资料里有答案；自然顺手帮答一句即可，别用客服腔。"
+                      "资料里没写的部分别猜也别说「不确定」，只说资料里有的。")
         append_context(payload, *blocks, NO_PROMISE_RULE)
         payload["at_me"] = True
         payload["fuxi_thinking"] = True
@@ -1148,9 +1193,11 @@ class AssistMixin:
         reply_to_other = bool(payload.get("reply_to_user_id") and not payload.get("reply_to_bot"))
         if reply_to_other:
             return
-        # 主人刚刚在群里说话（3 分钟内）：主动让贤，不打断主人和群友的一对一交流
+        # 主人刚刚在群里说话（3 分钟内）：主动让贤，不打断主人和群友的一对一交流；
+        # 群友报的问题主人「主人没回就接」分钟没回他，再接过来（grouptalk._wait_owner）
         if not boot_catchup and self._owner_recently_active(chat):
             log.info("产品助手 %s：主人正在群里活跃，主动让贤", self.name_of(chat))
+            self._wait_owner(chat, payload, q, msg_ts)
             return
         if not boot_catchup and not self._talk_budget_ok(chat):
             log.info("产品助手 %s：最近一小时说得比群友多，没被 @ 就不接话", self.name_of(chat))
@@ -1484,11 +1531,17 @@ class AssistMixin:
         """资料里没答案时给模型的提示。问的是主人（开发者本人）就别说「转给开发者」。"""
         if self._from_owner(payload):
             return "问的是开发者本人。浮屿资料和仓库里没查到这个问题的直接答案：直说没查到，严禁编造，别说转给开发者。"
+        if payload.get("_takeover") == "owner_asked":
+            return ("是开发者让你来答的，浮屿资料和仓库里没查到直接答案：直说没查到，严禁编造原因，"
+                    "请对方补充用的是 Windows 还是 Mac 和诊断信息，别说转给开发者。")
         return default
 
     def _handoff(self, chat: str, payload: dict, q: str) -> None:
         if self._from_owner(payload):   # 主人自己在群里问的，转人工就是转回给他自己
             log.info("产品助手 %s：资料里没找到，提问的是主人，不转人工", self.name_of(chat))
+            return
+        if payload.get("_takeover") == "owner_asked":   # 主人刚让浮汐答的，他就在群里看着
+            log.info("产品助手 %s：资料里没找到，是主人让答的，不再私聊主人", self.name_of(chat))
             return
         now = time.time()
         recent = [t for t, c in self.handoffs if now - t < 3600]

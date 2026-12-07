@@ -203,7 +203,7 @@ def knowledge_docs(b: "Bridge", q: str = "") -> list[dict]:
     for c in b.knowledge.index.chunks:
         g = grouped.get(c.source)
         if not g:
-            kind = ("常见问答" if c.source == "local/faq" or c.source.lower() == "docs/faq.md" else
+            kind = ("常见问答" if c.source in ("local/faq", "builtin/faq") or c.source.lower() == "docs/faq.md" else
                     "版本说明" if c.source.startswith("docs/releases/") else
                     "功能说明" if c.source.startswith("docs/features/") else "其他")
             g = {"source": c.source, "kind": kind, "chunks": 0, "chars": 0, "titles": []}

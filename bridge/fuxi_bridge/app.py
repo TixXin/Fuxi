@@ -32,6 +32,7 @@ from . import faqgrow, jobs, moderation, owneranswers, profiles, research, selfc
 from .allow import AllowList
 from .assist import AssistMixin
 from .groupwork import GroupWorkMixin
+from .grouptalk import GroupTalkMixin
 from .kernel import Kernel, KernelError
 from .messages import Message
 from .replying import ReplyMixin
@@ -57,9 +58,9 @@ def _brief(text: str) -> str:
     return f"<{len(text)}字 #{_h(text)[:8]}>"
 
 
-class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
+class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMixin):
     """桥接主体。按职责拆在几个 mixin 里：发送（sending.py）、回复后半段（replying.py）、
-    产品助手（assist.py）、浮屿用户群的后台工作（groupwork.py）；这里是收消息、交给内核、设置和启动。"""
+    产品助手（assist.py）、用户群里什么时候开口（grouptalk.py）、浮屿用户群的后台工作（groupwork.py）；这里是收消息、交给内核、设置和启动。"""
 
     def __init__(self) -> None:
         env = os.environ
@@ -881,6 +882,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 log.info("%s 问源码，回仓库地址", self.name_of(chat))
                 self._deliver(chat, batch, {"action": "reply", "reply": f"我是开源的：{url}\n（AGPL-3.0，对话内核来自 whale_girl）"}, tr, k0)
                 return
+            if not boot_catchup and self._owner_delegates(chat, payload, batch):   # 主人「问问 ai」：转去答那位群友
+                tr.reason = "主人让浮汐答群友，转去答那位群友"
+                return
             agent = getattr(self, "owner_agent", None)
             if agent is not None and not boot_catchup:
                 agent_reply = agent.maybe_handle(chat, payload, batch=batch)
@@ -938,6 +942,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 resp = replying.strip_ack_echo(resp)
             sticker = resp.get("sticker") or None   # 内核已为这次回复预留的表情包任务
             resp = self._guard_promise(chat, payload, resp, turn_at)
+            resp = self._guard_unsolicited(chat, payload, resp)   # 用户群里不是对她说的话，没料不插嘴
             delivered = False
             try:
                 delivered = self._deliver(chat, batch, resp, tr, k0)

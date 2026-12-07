@@ -795,7 +795,7 @@ class BootCatchupTest(unittest.TestCase):
         self.assertFalse(b._accept(chat))
         self.assertIn(at.msg_id, b.stale_skipped)
         hist = [at, chat,
-                self._msg("g@chatroom", 910, "@Cloud 欢迎新朋友！", sender="wxid_bot", is_self=True, age=60),
+                self._msg("g@chatroom", 910, "@小新 欢迎新朋友！", sender="wxid_bot", is_self=True, age=60),
                 self._msg("g@chatroom", 911, "@浮汐 插件能加到首页吗", sender="wxid_u3",
                           source="<atuserlist>wxid_bot</atuserlist>", age=30),
                 self._msg("g@chatroom", 912, "插件开独立窗口的接口有", sender="wxid_bot", is_self=True, age=20)]

@@ -32,7 +32,7 @@ def bridge():
     b.cfg.set("fuyu_qa_delay", 0)
     b.self_wxid = "wxid_bot"
     b.masters = [OWNER]
-    b.names_cache = {G: "浮屿用户交流群", OWNER: "煜哥 - tixxin", YUN: "Yunjl", LI: "李斯文", LU: "Lucifer", JUN: "俊"}
+    b.names_cache = {G: "浮屿用户交流群", OWNER: "煜哥 - tixxin", YUN: "小云", LI: "小李", LU: "小路", JUN: "小俊"}
     b.self_names = lambda chat: ["浮汐 - Fuxi", "浮汐"]
     k = object.__new__(kn.Knowledge)
     k.index = kn.Index([kn.Chunk("x", f"其他{i}", f"待办日历音乐歌词第{i}条") for i in range(20)] + kn.builtin_chunks())
@@ -54,7 +54,7 @@ def bridge():
 
 def payload(text, sender=YUN, at=False, msg_id="g:m0:9", mids=None, **kw):
     return {"chat_type": "group", "text": text, "at_me": at, "reply_to_bot": False, "self_names": ["浮汐 - Fuxi", "浮汐"],
-            "senderName": {YUN: "Yunjl", LI: "李斯文", LU: "Lucifer", JUN: "俊", OWNER: "煜哥"}.get(sender, "群友"),
+            "senderName": {YUN: "小云", LI: "小李", LU: "小路", JUN: "小俊", OWNER: "煜哥"}.get(sender, "群友"),
             "sender_id": sender, "user_id": sender, "msg_id": msg_id, "_mids": mids or [], **kw}
 
 
@@ -63,7 +63,7 @@ YUN_IMG = msg("[图片]", t=NOW - 60, n=2, mtype="image", media="a" * 32)
 
 
 class OwnerDelegatesTest(unittest.TestCase):
-    """12-07 15:28 Yunjl 问插件不能运行，主人 15:36 回「问问 ai」，浮汐一直让贤到 15:55。"""
+    """12-07 15:28 小云 问插件不能运行，主人 15:36 回「问问 ai」，浮汐一直让贤到 15:55。"""
 
     def test_ask_ai_takes_over_the_users_question(self):
         b = bridge()
@@ -84,7 +84,7 @@ class OwnerDelegatesTest(unittest.TestCase):
                     mids=[YUN_ASK.msg_id, YUN_IMG.msg_id])
         b._assist(G, p)
         self.assertTrue(p["at_me"])
-        self.assertIn("煜哥在群里让你来回答Yunjl刚才的问题", p["fuxi_context"])
+        self.assertIn("煜哥在群里让你来回答小云刚才的问题", p["fuxi_context"])
         self.assertNotIn("_takeover", p)
         self.assertEqual(b._turn_kind(p), "takeover")
         b.send.assert_not_called()
@@ -93,11 +93,11 @@ class OwnerDelegatesTest(unittest.TestCase):
         b = bridge()
         b.reader.history.return_value = [msg("回退3.15了", t=NOW - 1000, n=0), YUN_ASK, YUN_IMG,
                                          msg("这个桌面管理软件还可以", sender=LU, t=NOW - 30, n=4)]
-        q = {"sender": YUN, "name": "Yunjl", "text": "本地装的插件咋不能运行了？"}
+        q = {"sender": YUN, "name": "小云", "text": "本地装的插件咋不能运行了？"}
         mine = msg("@浮汐 - Fuxi ", sender=OWNER, n=5, mtype="quote", quote=q)
         self.assertTrue(b._owner_delegates(G, payload("@浮汐 - Fuxi ", sender=OWNER, at=True), [mine]))
         sent = b.pool.submit.call_args.args[2]
-        self.assertEqual([m.msg_id for m in sent], [YUN_ASK.msg_id, YUN_IMG.msg_id], "从被引用的那条起，不拉 Lucifer")
+        self.assertEqual([m.msg_id for m in sent], [YUN_ASK.msg_id, YUN_IMG.msg_id], "从被引用的那条起，不拉 小路")
 
     def test_not_a_delegation(self):
         b = bridge()
@@ -140,7 +140,7 @@ class OwnerLateTest(unittest.TestCase):
         timer.assert_called_once()
         self.assertAlmostEqual(timer.call_args.args[0], YUN_IMG.create_time + 8 * 60 - time.time(), delta=5)
         b.reader.history.return_value = [YUN_ASK, YUN_IMG, msg("这个桌面管理软件还可以", sender=LU, t=NOW - 30, n=3),
-                                         msg("开源的", sender=OWNER, t=NOW - 20, n=4)]   # 主人在跟 Lucifer 聊
+                                         msg("开源的", sender=OWNER, t=NOW - 20, n=4)]   # 主人在跟 小路 聊
         b.kernel.complete.return_value = '{"action":"answer","query":"本地插件 不能运行","reason":"浮屿插件问题"}'
         self.assertTrue(b._owner_wait_fire(G, YUN))
         self.assertEqual([m.msg_id for m in b.pool.submit.call_args.args[2]], [YUN_ASK.msg_id, YUN_IMG.msg_id])
@@ -152,7 +152,7 @@ class OwnerLateTest(unittest.TestCase):
 
     def test_no_takeover_when_owner_answered(self):
         for reply in (msg("我让排查下看看", sender=OWNER, t=NOW - 10, n=5, mtype="quote", quote={"sender": YUN}),
-                      msg("@Yunjl 你用的哪个版本", sender=OWNER, t=NOW - 10, n=5),
+                      msg("@小云 你用的哪个版本", sender=OWNER, t=NOW - 10, n=5),
                       msg("这个是已知问题，下个 beta 修", sender=OWNER, t=NOW - 10, n=5)):   # 紧接着他说的
             b = bridge()
             self._yield(b)
@@ -179,13 +179,13 @@ class UnpromptedTest(unittest.TestCase):
     """不是对浮汐说的话：内核自己起意的不发，主动接话去掉没把握的句子。"""
 
     def test_kernel_followup_on_side_chat_is_dropped(self):
-        # 15:01 主人指挥刚回过一句，Lucifer 对李斯文说「你说的是哪个时钟」，内核按「你」字接了话
+        # 15:01 主人指挥刚回过一句，小路 对小李说「你说的是哪个时钟」，内核按「你」字接了话
         b = bridge()
         b.kernel.complete.return_value = '{"action":"ignore","query":"","reason":"群友闲聊"}'
         p = payload("你说的是哪个时钟\n这个桌面管理软件的时钟吗", sender=LU)
         b._assist(G, p)
         self.assertEqual(b._turn_kind(p), "quiet")
-        resp = {"action": "reply", "bubbles": ["你问的是李斯文说的那个桌面时钟吧。我刚才查了下，没找到他说的具体是哪款"]}
+        resp = {"action": "reply", "bubbles": ["你问的是小李说的那个桌面时钟吧。我刚才查了下，没找到他说的具体是哪款"]}
         self.assertEqual(b._guard_unsolicited(G, p, resp)["action"], "ignore")
 
     def test_same_user_continuing_or_naming_her_is_kept(self):
@@ -205,13 +205,13 @@ class UnpromptedTest(unittest.TestCase):
         self.assertIs(b._guard_unsolicited(G, p3, resp), resp)
 
     def test_proactive_reply_without_sure_info_is_dropped(self):
-        # 15:17 李斯文问 Lucifer 的 Pulse 能不能接管 Win+E，浮汐插话
+        # 15:17 小李问 小路 的 Pulse 能不能接管 Win+E，浮汐插话
         b = bridge()
         p = payload("设置了没生效", sender=LI)
         b._note_turn(p, "proactive")
         resp = {"action": "reply", "bubbles": [
-            "Pulse 接管 Win+E 这块我手头确实没资料，不敢乱说。@Lucifer 你说的设置是在哪一项，快捷键接管那栏？"
-            "李斯文按你路径设了没生效，可能是被系统或其他软件占了 Win+E"]}
+            "Pulse 接管 Win+E 这块我手头确实没资料，不敢乱说。@小路 你说的设置是在哪一项，快捷键接管那栏？"
+            "小李按你路径设了没生效，可能是被系统或其他软件占了 Win+E"]}
         self.assertEqual(b._guard_unsolicited(G, p, resp)["action"], "ignore")
         resp2 = {"action": "reply", "bubbles": ["这张图我这边只收到缩略图，看不清里面是啥。你再说下截图里是什么，或者重发一次原图？"]}
         self.assertEqual(b._guard_unsolicited(G, p, resp2)["action"], "ignore")
@@ -243,7 +243,7 @@ class UnpromptedTest(unittest.TestCase):
 
 
 class ReleaseTimeTest(unittest.TestCase):
-    """16:17 俊问 beta.7 是不是凌晨 1 点发的：浮汐说只有日期，16:20 又编「仓库 11 月中有更新」。"""
+    """16:17 小俊问 beta.7 是不是凌晨 1 点发的：浮汐说只有日期，16:20 又编「仓库 11 月中有更新」。"""
 
     def setUp(self):
         self.fy = Fuyu(tempfile.mkdtemp(), repo="TixXin/Fuyu", token="", http=lambda u, e="": (404, {}, b"{}"))
@@ -282,7 +282,7 @@ class ReleaseTimeTest(unittest.TestCase):
 
 
 class HomeWidgetTest(unittest.TestCase):
-    """16:11 Cloud 问自选股能不能加首页组件，浮汐答成「煜哥刚提过还在调研」。"""
+    """16:11 小新问自选股能不能加首页组件，浮汐答成「煜哥刚提过还在调研」。"""
 
     def test_builtin_answer_is_retrievable(self):
         k = kn.Knowledge(tempfile.mkdtemp())

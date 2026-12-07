@@ -636,7 +636,7 @@ class AssistMixin:
 
     def _docs_backstop(self, q: str, called: set[str]) -> str:
         """调研器没翻文档时（问「能不能 / 支不支持」常被当成提需求，只查 issue 和反馈），自己按关键词补查一次文档，
-        让模型筛过能答的才附上。12-07 16:11 Cloud 问自选股能不能加首页组件，调研器只调了 search_issues、list_feedback，
+        让模型筛过能答的才附上。12-07 16:11 小新问自选股能不能加首页组件，调研器只调了 search_issues、list_feedback，
         浮汐把早就有的首页组件答成「还在调研」。"""
         kb = getattr(self, "knowledge", None)
         if kb is None or called & {"search_docs", "read_doc"} or not (knowledge.is_question(q) or RESEARCH_Q.search(q)):
@@ -1150,7 +1150,7 @@ class AssistMixin:
                            seq_before: int | None, boot_catchup: bool, msg_ts: float | None,
                            allow_unknown: bool = False) -> bool:
         if not (hits or notes):
-            # 资料里没有：没人问浮汐就不开口说「没资料 / 转给开发者」（12-07 15:17 李斯文问 Lucifer 的 Pulse 能不能接管
+            # 资料里没有：没人问浮汐就不开口说「没资料 / 转给开发者」（12-07 15:17 小李问 小路 的 Pulse 能不能接管
             # Win+E，分诊当成产品问题，浮汐插了句「手头没资料，不敢乱说」）。分诊认定是浮屿的问题时私聊转给主人。
             if allow_unknown:
                 self._handoff(chat, payload, q)

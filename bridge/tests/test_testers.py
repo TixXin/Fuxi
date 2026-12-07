@@ -77,13 +77,13 @@ class FlowTest(unittest.TestCase):
         self.t.observe(msg("报名测试员", sender=wxid), name, "报名测试员")
 
     def test_join_and_leave(self):
-        self.t.observe(msg("报名测试员"), "俊", "报名测试员")
+        self.t.observe(msg("报名测试员"), "小俊", "报名测试员")
         self.assertEqual(len(self.b.profiles.testers()), 1)
         self.assertIn("Windows 还是 Mac", self.t._reply.call_args[0][2])
         self.b.notify_owner.assert_called_once()
-        self.t.observe(msg("报名测试员", n=2), "俊", "报名测试员")   # 已经是了：不重复回
+        self.t.observe(msg("报名测试员", n=2), "小俊", "报名测试员")   # 已经是了：不重复回
         self.assertEqual(self.t._reply.call_count, 1)
-        self.t.observe(msg("退出测试员", n=3), "俊", "退出测试员")
+        self.t.observe(msg("退出测试员", n=3), "小俊", "退出测试员")
         self.assertEqual(self.b.profiles.testers(), [])
         self.t.observe(msg("报名测试员", sender="wxid_me"), "煜", "报名测试员")   # 主人不算
         self.assertEqual(self.b.profiles.testers(), [])

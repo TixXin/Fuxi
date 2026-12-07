@@ -65,7 +65,7 @@ def _day(iso: str | None) -> str:
 
 def when(iso: str | None) -> str:
     """发布时刻，北京时间到分钟：「2026-12-07 01:00」。
-    12-07 俊问 beta.7 是不是凌晨 1 点发的，浮汐只拿到日期，先说「只有日期记录」，又编了「仓库 11 月中有更新」。"""
+    12-07 小俊问 beta.7 是不是凌晨 1 点发的，浮汐只拿到日期，先说「只有日期记录」，又编了「仓库 11 月中有更新」。"""
     t = _ts(iso)
     return datetime.fromtimestamp(t, BEIJING).strftime("%Y-%m-%d %H:%M") if t else ""
 

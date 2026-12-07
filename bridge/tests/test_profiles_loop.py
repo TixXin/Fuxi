@@ -33,17 +33,17 @@ class ProfilesTest(unittest.TestCase):
         self.p = pf.Profiles(os.path.join(tempfile.mkdtemp(), "profiles.json"))
 
     def test_learn_persist_and_env(self):
-        self.assertEqual(self.p.learn("wxid_a", "俊", "win10 双屏"), ["platform", "os", "display"])
-        self.assertEqual(self.p.learn("wxid_a", "俊", "win10"), [])
-        self.p.learn("wxid_a", "俊", "现在是 0.3.15")
+        self.assertEqual(self.p.learn("wxid_a", "小俊", "win10 双屏"), ["platform", "os", "display"])
+        self.assertEqual(self.p.learn("wxid_a", "小俊", "win10"), [])
+        self.p.learn("wxid_a", "小俊", "现在是 0.3.15")
         again = pf.Profiles(self.p.path)
         self.assertEqual(again.env("wxid_a"), "Windows 10 · 浮屿 0.3.15 · 多显示器")
         self.assertEqual(again.stats()["windows"], 1)
 
     def test_source_rank_and_platform_switch(self):
-        self.p.update("wxid_a", "俊", {"platform": "macOS", "os": "macOS 15"}, "diag")
-        self.assertEqual(self.p.learn("wxid_a", "俊", "win11"), [])          # 聊天不覆盖诊断码
-        self.p.owner_set("wxid_a", "俊", "win11")
+        self.p.update("wxid_a", "小俊", {"platform": "macOS", "os": "macOS 15"}, "diag")
+        self.assertEqual(self.p.learn("wxid_a", "小俊", "win11"), [])          # 聊天不覆盖诊断码
+        self.p.owner_set("wxid_a", "小俊", "win11")
         self.assertEqual(self.p.get("wxid_a")["os"], "Windows 11")
 
     def test_ask_once_and_no_empty_entries(self):

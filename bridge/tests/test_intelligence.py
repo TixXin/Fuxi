@@ -71,7 +71,7 @@ class SelfMentionAndPayloadTest(unittest.TestCase):
         b.self_wxid = "wxid_bot"
         b.extra_names = ["浮汐", "fuxi"]
         b.masters = ["wxid_owner"]
-        b.names_cache = {"g@chatroom": "浮屿用户交流群", "wxid_owner": "煜哥", "wxid_u1": "Lucifer"}
+        b.names_cache = {"g@chatroom": "浮屿用户交流群", "wxid_owner": "煜哥", "wxid_u1": "小路"}
         b.reader = mock.Mock()
         b.reader.self_names.return_value = ["浮汐 - Fuxi"]
         b.reader.member_name.return_value = "浮汐 - Fuxi"
@@ -142,7 +142,7 @@ class SmartAssistTriageTest(unittest.TestCase):
         b = self._bridge()
         b.kernel.complete.return_value = '{"action":"ignore","query":"","reason":"群友闲聊"}'
         p = {"text": "我觉得这个界面风格挺好看的", "at_me": False, "reply_to_bot": False,
-             "self_names": ["浮汐"], "senderName": "Lucifer", "sender_id": "wxid_u1"}
+             "self_names": ["浮汐"], "senderName": "小路", "sender_id": "wxid_u1"}
         b._assist("g@chatroom", p)
         self.assertFalse(p["at_me"])
         self.assertTrue(p.get("fuxi_assistant"))

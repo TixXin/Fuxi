@@ -671,7 +671,7 @@ class BootCatchupTest(unittest.TestCase):
         b.catchup_path = os.path.join(tmp, "boot_catchup.json")
         b.pending_boot = ["g@chatroom", "wxid_p1"]
         b._chat_msg_seq = {}
-        b.names_cache.update({"wxid_p1": "小王", "wxid_owner": "煜哥", "wxid_u1": "Lucifer", "wxid_u2": "路人"})
+        b.names_cache.update({"wxid_p1": "小王", "wxid_owner": "煜哥", "wxid_u1": "小路", "wxid_u2": "路人"})
         b.allowlist = AllowList(os.path.join(tmp, "allow.txt"), "g@chatroom, wxid_p1, wxid_p2")
         b.reader = mock.Mock()
         b.reader.watermarks = {}
@@ -699,7 +699,7 @@ class BootCatchupTest(unittest.TestCase):
             {"username": "wxid_p2", "last_timestamp": now - 300},
             {"username": "filehelper", "last_timestamp": now - 60},
         ]
-        # 群里：Lucifer 报 bug + @主人（无人回复），路人发了句闲聊「哈哈哈」
+        # 群里：小路 报 bug + @主人（无人回复），路人发了句闲聊「哈哈哈」
         g_hist = [
             self._msg("g@chatroom", 10, "早上的公告", sender="wxid_bot", is_self=True, age=3000),
             self._msg("g@chatroom", 11, "哈哈哈", sender="wxid_u2", age=1500),
@@ -722,7 +722,7 @@ class BootCatchupTest(unittest.TestCase):
         dispatched = [(call.args[1], [m.sort_seq for m in call.args[2]], call.args[5])
                       for call in b.pool.submit.call_args_list]
         self.assertEqual(dispatched, [
-            ("g@chatroom", [12, 13, 14], True),   # 路人闲聊不补回，Lucifer 反馈补回
+            ("g@chatroom", [12, 13, 14], True),   # 路人闲聊不补回，小路 反馈补回
             ("wxid_p1", [20], True),              # 未回私聊补回，已回私聊 p2 跳过
         ])
         self.assertEqual(b.pending_boot, [])      # 已从 pending_boot 移出防重复

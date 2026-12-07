@@ -71,7 +71,7 @@ class WxgfTest(unittest.TestCase):
         self.assertEqual(images.wxgf_parts(b"wxgf\x12junk"), [])
 
     def test_mask_then_color_is_not_white(self):
-        """12-07 漫天星河 / Yunjl（FB-75）的图：以前解出第一段蒙版，整张纯白。"""
+        """12-07 小星 / 小云（FB-75）的图：以前解出第一段蒙版，整张纯白。"""
         out = gray(images.to_jpeg(wxgf(MASK_OPAQUE, COLOR)))
         self.assertEqual(out.shape, (48, 64))
         self.assertLess(out.mean(), 120)

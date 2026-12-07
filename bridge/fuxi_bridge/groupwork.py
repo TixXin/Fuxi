@@ -203,7 +203,7 @@ class GroupWorkMixin:
 
     def fetch_original(self, chat: str):
         """要看的图只有缩略图：排个界面任务在微信里打开这个会话，让微信去下原图（只打开，不发东西）。
-        Linux 微信只给打开着的会话自动下原图：12-07 Lucifer 14:58、15:14 两张图，原图都是 50 多秒后浮汐回群里
+        Linux 微信只给打开着的会话自动下原图：12-07 小路 14:58、15:14 两张图，原图都是 50 多秒后浮汐回群里
         说话、打开了那个群才下下来；17:01 主人在群里发的图，浮汐一直待在私聊，原图就一直没有。
         images.Images.load 等原图时调这里；同一会话 FETCH_GAP 秒内只开一次。返回 SendJob（已入队）或 None。"""
         if not self.cfg.get("fetch_original") or getattr(self, "paused", False) or getattr(self, "halted", ""):

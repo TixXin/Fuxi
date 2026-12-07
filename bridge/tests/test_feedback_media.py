@@ -27,7 +27,7 @@ def make(model=None):
     return fb.Feedback(tempfile.mkdtemp(), complete=model, fuyu=FakeFuyu())
 
 
-def add(f, n, text, sender="wxid_l", name="Lucifer", ts=None, media="", chat="g@chatroom"):
+def add(f, n, text, sender="wxid_l", name="小路", ts=None, media="", chat="g@chatroom"):
     f.add(f"g:{n}", ts if ts is not None else T0 + n * 60, chat, sender, name, text, "", media=media)
 
 
@@ -126,7 +126,7 @@ class AttachNearbyTest(unittest.TestCase):
         add(f, 2, "[视频8秒]", media="v_vcover.jpg")
         f.items.append({"id": 30, "category": "bug", "title": "闪", "status": "new", "first_seen": T0 + 60,
                         "last_seen": T0 + 60, "count": 1, "reporters": [], "issue": None, "chats": ["g@chatroom"],
-                        "quotes": [f"{fb._hm(T0 + 60)} Lucifer：灵动岛一直闪"]})
+                        "quotes": [f"{fb._hm(T0 + 60)} 小路：灵动岛一直闪"]})
         self.assertEqual(f.attach_nearby(now=T0 + 3600), 1)
         self.assertEqual(f.items[0]["images"], ["v_vcover.jpg"])
 
@@ -183,7 +183,7 @@ class CaptureTest(_MediaBase):
         name = "f" * 32
         self.put(self.vid_dir, f"{name}_thumb.jpg", jpeg(20, 30))
         m = self.msg(1, "video", name, "[视频12秒]")
-        self.f.add(m.msg_id, T0 + 1, self.chat, "wxid_l", "Lucifer", "[视频12秒]")
+        self.f.add(m.msg_id, T0 + 1, self.chat, "wxid_l", "小路", "[视频12秒]")
         fname = self.b._capture_feedback_media(m, wait=0, tries=1)
         self.assertEqual(fname, f"{name}_vcover.jpg")
         self.assertIn(fname, self.f.meta["media_pending"])
@@ -254,7 +254,7 @@ class CaptureTest(_MediaBase):
         vid = self.msg(7, "video", name, "[视频20秒]")
         now = time.time()
         for m in (text, vid):
-            f.add(m.msg_id, now - 600 + m.local_id, self.chat, "wxid_l", "Lucifer", m.text)
+            f.add(m.msg_id, now - 600 + m.local_id, self.chat, "wxid_l", "小路", m.text)
         f.items.append({"id": 32, "category": "bug", "title": "x", "status": "new", "last_seen": now - 590,
                         "refs": [{"mid": text.msg_id, "ts": now - 594, "chat": self.chat, "sender": "wxid_l"}]})
         b.reader = mock.Mock()
@@ -271,7 +271,7 @@ class CaptureTest(_MediaBase):
         b.cfg = settings.Settings(os.path.join(self.acct, "s.json"), {})
         b.cfg.set("feedback_groups", self.chat)
         m = self.msg(8, "image", name, "[图片]")
-        f.add(m.msg_id, time.time() - 600, self.chat, "wxid_l", "Lucifer", "[图片]")
+        f.add(m.msg_id, time.time() - 600, self.chat, "wxid_l", "小路", "[图片]")
         fname = f.save_media(name, b"\xff\xd8\xff" + b"0" * 500)   # 旧版存的小缩略图
         f.annotate_media(m.msg_id, fname)
         b.reader = mock.Mock()
@@ -412,7 +412,7 @@ class FetchVideoTest(_MediaBase):
         b.sender = mock.Mock()
         b.sender.open_media.side_effect = open_media
         m = self.msg(9, "video", name, "[视频 5秒]")
-        f.add(m.msg_id, T0 + 9, self.chat, "wxid_l", "Lucifer", m.text)
+        f.add(m.msg_id, T0 + 9, self.chat, "wxid_l", "小路", m.text)
         cover = b._capture_feedback_media(m, wait=3.5, tries=1)
         f.items.append({"id": 1, "images": [cover], "status": "new", "last_seen": T0})
         job = b.sendq.get_nowait()
@@ -445,7 +445,7 @@ class FetchVideoTest(_MediaBase):
         name = "4" * 32
         self.put(self.vid_dir, f"{name}_thumb.jpg", cv2.imencode(".jpg", _cover())[1].tobytes())
         cover = f.save_media(name, b"x", suffix=fb.COVER_SUFFIX)
-        f.add("g:1", T0, self.chat, "wxid_l", "Lucifer", "[视频]")
+        f.add("g:1", T0, self.chat, "wxid_l", "小路", "[视频]")
         f.annotate_media("g:1", cover)
         f.items.append({"id": 30, "images": [cover, "p.jpg"], "status": "new", "last_seen": T0})
         b.sender = mock.Mock()
@@ -528,7 +528,7 @@ class WhiteAttachmentRepairTest(_MediaBase):
         self.put(self.img_dir, f"{name}_t.dat", make_v2(jpeg(60, 45)))
         self.put(self.img_dir, f"{name}.dat", make_v2(wxgf(MASK_OPAQUE, COLOR)))
         m = self.msg(12, "image", name, "[图片]")
-        f.add(m.msg_id, time.time() - 600, self.chat, "wxid_l", "Yunjl", "[图片]")
+        f.add(m.msg_id, time.time() - 600, self.chat, "wxid_l", "小云", "[图片]")
         f.annotate(m.msg_id, "[图片]（图片内容：图片为纯白色，没有任何可见的文字，无法辨认细节。）")
         white = cv2.imencode(".jpg", np.full((48, 64, 3), 255, np.uint8))[1].tobytes()
         fname = f.save_media(name, white)
@@ -548,7 +548,7 @@ class WhiteAttachmentRepairTest(_MediaBase):
         b, f = self.b, self.f
         self.put(self.img_dir, f"{name}_t.dat", make_v2(jpeg(12, 8)))
         m = self.msg(13, "image", name, "[图片]")
-        f.add(m.msg_id, time.time() - 60, self.chat, "wxid_l", "Lucifer", "[图片]")
+        f.add(m.msg_id, time.time() - 60, self.chat, "wxid_l", "小路", "[图片]")
         fname = b._capture_feedback_media(m, wait=0, tries=1)
         f.annotate(m.msg_id, "[图片]（图片内容：只收到缩略图，原图还没下载下来，看不清细节；别猜图里有什么）")
         rng = np.random.default_rng(2)

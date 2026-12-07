@@ -98,11 +98,11 @@ class AnnotateTest(unittest.TestCase):
     def test_late_annotation_refreshes_item_quote(self):
         f = fb.Feedback(tempfile.mkdtemp())
         ts = time.time() - 300
-        f.add(f"{CHAT}:m0:1", ts, CHAT, "wxid_a", "俊", "[文件] fly-island.log（12 KB）")
+        f.add(f"{CHAT}:m0:1", ts, CHAT, "wxid_a", "小俊", "[文件] fly-island.log（12 KB）")
         f.items.append({"id": 1, "category": "bug", "title": "岛贴不到顶", "detail": "", "platform": "未知",
                         "status": "new", "first_seen": ts, "last_seen": ts, "count": 1,
-                        "reporters": [{"wxid": "wxid_a", "name": "俊"}],
-                        "quotes": [f"{fb._hm(ts)} 俊：[文件] fly-island.log（12 KB）"],
+                        "reporters": [{"wxid": "wxid_a", "name": "小俊"}],
+                        "quotes": [f"{fb._hm(ts)} 小俊：[文件] fly-island.log（12 KB）"],
                         "refs": [{"mid": f"{CHAT}:m0:1", "ts": ts, "chat": CHAT, "sender": "wxid_a"}],
                         "issue": None, "chats": [CHAT]})
         f.annotate(f"{CHAT}:m0:1", "[文件] fly-island.log（12 KB）（文件内容：窗口边界读取失败）")
@@ -126,7 +126,7 @@ class BridgeHookTest(unittest.TestCase):
         b.feedback = fb.Feedback(tempfile.mkdtemp())
         m = Message(chat=CHAT, local_id=1, sort_seq=1, type="file", sender="wxid_a", is_self=False,
                     create_time=int(ts), text="[文件] fly-island.log（1 KB）", source="", shard="m0")
-        b.feedback.add(m.msg_id, ts, CHAT, "wxid_a", "俊", m.text)
+        b.feedback.add(m.msg_id, ts, CHAT, "wxid_a", "小俊", m.text)
         self.assertIn("snap failed", b._read_feedback_file(m, waits=(0,)))
         rec = b.feedback.records([m.msg_id])[0]
         self.assertIn("（文件内容：贴顶时读窗口边界失败", rec["text"])

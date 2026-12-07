@@ -340,7 +340,7 @@ class ReplyMixin:
 
     def _drop_repeats(self, chat: str, bubbles: list[str], resp: dict) -> list[str]:
         """群里内核的回复：和浮汐自己 repeat_window_s 秒内说过的话基本一样的句子删掉，整条都重复就不发
-        （12-07 16:17 俊问 beta.7 几点发的，39 秒、47 秒、56 秒三条都在说「查不到几点发的」）。
+        （12-07 16:17 小俊问 beta.7 几点发的，39 秒、47 秒、56 秒三条都在说「查不到几点发的」）。
         主人助手、遥控指令的回执（「好，私聊你了」）不管；私聊不管：一分钟内再问一遍的人还是要得到回答。"""
         if not chat.endswith("@chatroom") or (resp.get("source") or "bot") != "bot":
             return bubbles

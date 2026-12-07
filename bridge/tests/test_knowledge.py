@@ -814,6 +814,17 @@ class BootCatchupTest(unittest.TestCase):
                                           hist[2]]
         self.assertEqual(b2._boot_catchup(minutes=60, label="异常补回"), 0)
 
+    def test_manual_replay_picks_given_messages(self):
+        # POST /catchup：主人点名补哪几条，不看浮汐后来说没说过话；自己的话、找不到的不补
+        b = self._bridge(tempfile.mkdtemp())
+        at = self._msg("g@chatroom", 908, "@浮汐 弹窗没跟着收起", sender="wxid_u1", age=3300)
+        bot = self._msg("g@chatroom", 910, "欢迎新朋友", sender="wxid_bot", is_self=True, age=60)
+        b.reader.history.return_value = [at, bot]
+        self.assertEqual(b.replay("g@chatroom", [at.msg_id, bot.msg_id, "nope"]), 1)
+        call = b.pool.submit.call_args
+        self.assertEqual(([m.sort_seq for m in call.args[2]], call.args[5]), ([908], True))
+        self.assertEqual(b.replay("g@chatroom", []), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

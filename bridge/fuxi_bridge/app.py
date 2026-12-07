@@ -706,6 +706,19 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             self._save_catchup(state)
         return dispatched
 
+    def replay(self, chat: str, msg_ids: list[str], hours: float = 12) -> int:
+        """主人手动补回（POST /catchup）：把指定的几条消息按补回的方式（消息编号带 :catchup）再交给浮汐处理一遍，
+        不管浮汐后来在群里说没说过话。只认最近 hours 小时内、不是浮汐自己发的。返回交出去几条。"""
+        want = {str(i) for i in msg_ids if i}
+        if not want:
+            return 0
+        batch = [m for m in self.reader.history(chat, int(time.time() - hours * 3600))
+                 if m.msg_id in want and not m.is_self]
+        if batch:
+            log.warning("手动补回 %s：%d 条", self.name_of(chat), len(batch))
+            self.pool.submit(self._dispatch, chat, batch, None, None, True)
+        return len(batch)
+
     def _check_account(self) -> str:
         """和上次运行时登录的微信号比（/state/account.json）。换了号（切到备用号）就清掉读消息的水位：
         新号库里的消息序号和旧号对不上，不清会漏掉新消息；清掉后每个会话从当前最新开始读，不回放历史。

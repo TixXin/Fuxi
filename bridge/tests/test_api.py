@@ -74,6 +74,15 @@ class ApiTest(unittest.TestCase):
     def test_auth(self):
         self.assertEqual(self.req("GET", "/schedule", token="bad")[0], 401)
 
+    def test_catchup_replays_given_messages(self):
+        self.b.resolve_chat.side_effect = lambda n: n if n.endswith("@chatroom") else (_ for _ in ()).throw(ValueError("找不到"))
+        self.b.replay.side_effect = lambda chat, ids: len([i for i in ids if i.startswith(chat)])
+        code, body = self.req("POST", "/catchup", {"chat_id": "g@chatroom", "msg_ids": ["g@chatroom:m0:908"]})
+        self.assertEqual((code, body["dispatched"]), (202, 1))
+        self.assertEqual(self.req("POST", "/catchup", {"chat_id": "g@chatroom", "msg_ids": ["x:m0:1"]})[0], 404)
+        self.assertEqual(self.req("POST", "/catchup", {"chat_id": "g@chatroom", "msg_ids": "g@chatroom:m0:908"})[0], 400)
+        self.assertEqual(self.req("POST", "/catchup", {"chat_id": "没这群", "msg_ids": ["a"]})[0], 409)
+
     def test_send_sync_with_template(self):
         self.b.templates.put("问候", "{who}，在吗")
         code, body = self.req("POST", "/send", {"to": "阿青", "template": "问候", "vars": {"who": "阿青"}})

@@ -326,6 +326,21 @@ def serve(bridge: "Bridge") -> None:
                 return self._json(200, {"ok": True, "created": created, "item": bridge.announcer.public(it)})
             if urlparse(self.path).path == "/resume":
                 return self._json(200, {"ok": True, "was": handlers.resume(bridge)})
+            if urlparse(self.path).path == "/catchup":
+                body = self._body()
+                if body is None:
+                    return
+                try:
+                    chat = bridge.resolve_chat(str(body.get("chat_id") or body.get("chat") or ""))
+                except ValueError as e:
+                    return self._json(409, {"ok": False, "error": str(e)})
+                ids = body.get("msg_ids") or []
+                if not isinstance(ids, list) or not ids:
+                    return self._json(400, {"ok": False, "error": "msg_ids 要写成非空列表"})
+                n = bridge.replay(chat, [str(i) for i in ids])
+                if not n:
+                    return self._json(404, {"ok": False, "error": "最近 12 小时里没找到这些消息（或都是浮汐自己发的）"})
+                return self._json(202, {"ok": True, "dispatched": n})
             if urlparse(self.path).path == "/relogin/cycle":
                 bridge.relogin_timer.start_now(bridge)
                 return self._json(202, {"ok": True, "queued": True})

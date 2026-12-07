@@ -59,6 +59,15 @@ class DraftTest(unittest.TestCase):
         self.assertIn("2 人提到", body)
         self.assertEqual(isu.draft(item(category="suggestion"), fix=False)[2], ["from-wechat", "enhancement"])
 
+    def test_bot_lines_are_not_user_quotes(self):
+        """12-07 #1623：浮汐的「这个报错我记下了，转给煜哥看」去掉昵称后列在「群友原话」里，像是群友说的。"""
+        it = item(quotes=["21:30 小明：已经出现了2次安装报错了", "21:30 浮汐：这个报错我记下了，转给煜哥看",
+                          "21:30 浮汐 - Fuxi：得煜哥对着代码和打包清单看"])
+        body = isu.draft(it)[1]
+        self.assertIn("21:30：已经出现了2次安装报错了", body)
+        self.assertNotIn("煜哥", body)
+        self.assertNotIn("煜哥", isu.followup(it))
+
 
 class FlowTest(unittest.TestCase):
     def test_preview_then_confirm_creates(self):

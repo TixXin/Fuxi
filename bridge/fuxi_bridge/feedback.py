@@ -131,6 +131,8 @@ SYSTEM = """你在帮「浮屿」（一款桌面灵动岛软件，支持 Windows
 - 同一个问题合并成一条；和已有条目是同一个问题时填 ref，不要重复新建。
 - title、detail 里不要出现任何人名、昵称、微信号、联系方式；不要编造聊天里没有的信息。
 - answered 只对 question 有意义：群里已经有人（主人、bot 或其他用户）给出了答案就填 true。
+- 标了（bot）的是浮汐自己的回复，只用来判断 answered：她的猜测、「已记下 / 转交作者 / 转给开发者」都不要写进 title、detail，
+  detail 只写群友说的现象。
 - 没有反馈就输出 {{"items":[]}}。"""
 
 MATCH_SYSTEM = """判断浮屿用户在群里的反馈，是不是 GitHub 上已有的某个 issue 说的同一件事（同一个故障，或同一个需求）。
@@ -593,6 +595,8 @@ class Feedback:
                 cur["reporters"].append({"wxid": m["sender"], "name": m.get("name") or ""})
                 known.add(m["sender"])
         for m in msgs:
+            if m.get("role") == "bot":
+                continue    # 浮汐自己的回复不当原话（12-07 #1623 里「转给煜哥看」去掉昵称后像是群友说的）
             q = f"{_hm(m['ts'])} {m.get('name') or ''}：{m['text'][:200]}"
             if q not in cur["quotes"]:
                 cur["quotes"].append(q)

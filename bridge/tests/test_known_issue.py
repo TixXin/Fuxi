@@ -88,6 +88,19 @@ class MountTest(unittest.TestCase):
         self.assertEqual(it["count"], 2)
         self.assertEqual(len(it["reporters"]), 2)
 
+    def test_bot_reply_is_not_kept_as_quote(self):
+        """12-07 FB-80：浮汐的「记下了，转给煜哥看」被存成原话，开 issue 时列成了群友原话。"""
+        f = store()
+        u = {"mid": f"{CHAT}:m0:70", "ts": NOW - 60, "chat": CHAT, "sender": "wxid_b", "name": "小林",
+             "text": "又报 GetWindowSubclass 了", "role": ""}
+        bot = {"mid": f"{CHAT}:m0:71", "ts": NOW - 50, "chat": CHAT, "sender": "wxid_bot", "name": "浮汐",
+               "text": "这个报错我记下了，转给煜哥看", "role": "bot"}
+        f._merge({"ref": 1, "category": "bug", "title": "岛贴不到顶", "_msgs": [u, bot]}, [u, bot])
+        quotes = f.get(1)["quotes"]
+        self.assertTrue(any("GetWindowSubclass" in q for q in quotes))
+        self.assertFalse(any("煜哥" in q for q in quotes))
+        self.assertIn("浮汐自己的回复", fb.SYSTEM)
+
 
 class AssistTest(unittest.TestCase):
     def bridge(self, complete_out='{"same": 1}', masters=()):

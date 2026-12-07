@@ -10,7 +10,7 @@ import re
 import threading
 import time
 
-from . import cards, promise, selfstate, timing
+from . import cards, grouptalk, promise, selfstate, timing
 from .kernel import KernelError
 from .messages import Message
 from .sending import SendJob
@@ -284,6 +284,10 @@ class ReplyMixin:
             return False
         bubbles = [b for b in (resp.get("bubbles") or [resp.get("reply") or ""]) if b and b.strip()]
         bubbles = tidy_bubbles(bubbles, chat.endswith("@chatroom"))
+        bubbles = self._drop_repeats(chat, bubbles, resp)
+        if not bubbles:
+            tr.reason = "和浮汐刚说过的话重复，不再发"
+            return False
         allowed, reason = self.kernel.send_permission(chat, self.name_of(chat))
         if not allowed:
             log.info("内核不允许在 %s 发言：%s", chat, reason)
@@ -318,6 +322,7 @@ class ReplyMixin:
                 tr.reason = f"发送失败：{job.error}"
                 return False
             tr.replies.append(text)
+            self._said().add(chat, text)
             if job.t_sent:
                 tr.add("queue", job.t_start - job.t_queued)
                 tr.add("open", job.open_s)
@@ -325,6 +330,30 @@ class ReplyMixin:
                 tr.add("verify", job.t_done - job.t_sent)
                 tr.bubble_sent(time.time() - (time.monotonic() - job.t_sent))
         return True
+
+    def _said(self) -> "grouptalk.SaidLog":
+        said = getattr(self, "said_log", None)
+        if said is None:
+            said = self.said_log = grouptalk.SaidLog()
+        return said
+
+    def _drop_repeats(self, chat: str, bubbles: list[str], resp: dict) -> list[str]:
+        """群里内核的回复：和浮汐自己 repeat_window_s 秒内说过的话基本一样的句子删掉，整条都重复就不发
+        （12-07 16:17 俊问 beta.7 几点发的，39 秒、47 秒、56 秒三条都在说「查不到几点发的」）。
+        主人助手、遥控指令的回执（「好，私聊你了」）不管；私聊不管：一分钟内再问一遍的人还是要得到回答。"""
+        if not chat.endswith("@chatroom") or (resp.get("source") or "bot") != "bot":
+            return bubbles
+        try:
+            window = int(self.cfg.get("repeat_window_s") or 0)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            window = 0
+        if window <= 0:
+            return bubbles
+        kept = grouptalk.drop_repeats(bubbles, self._said().recent(chat, window))
+        if kept != bubbles:
+            log.info("%s 和刚说过的话重复，%s：%s", self.name_of(chat), "整条不发" if not kept else "删掉重复的句子",
+                     " / ".join(bubbles)[:80])
+        return kept
 
     def _mention_name(self, chat: str, batch: list[Message], mention: str) -> str:
         """内核给的 @ 对象（名字）→ 该成员在群里的显示名（@ 弹窗按它过滤）。

@@ -161,10 +161,11 @@ class SmartAssistTriageTest(unittest.TestCase):
         self.assertIn("不要主动翻旧账", ctx)
         self.assertIn("下个版本会做", ctx)
 
-    def test_triage_answer_catches_unaddressed_question_even_without_fuyu_word(self):
+    def test_triage_answer_without_docs_stays_quiet_and_hands_off(self):
         b = self._bridge()
         b._handoff = mock.Mock()
-        # 第 1 次调分诊返回 answer，第 2 次调目录选文档返回 0（文档确实没写），依然主动接住并诚实转人工
+        # 第 1 次调分诊返回 answer，第 2 次调目录选文档返回 0（文档确实没写）：没人问浮汐就不开口说「没资料」
+        # （12-07 15:17 Pulse 那条），分诊认定是浮屿的问题就私聊转给主人
         b.kernel.complete.side_effect = [
             '{"action":"answer","query":"插件 开发者调试方式","reason":"产品技术提问"}',
             "0",
@@ -173,10 +174,9 @@ class SmartAssistTriageTest(unittest.TestCase):
              "self_names": ["浮汐"], "senderName": "zhanchen", "sender_id": "wxid_u1"}
         with mock.patch("fuxi_bridge.assist.random.random", return_value=0.0):
             b._assist("g@chatroom", p)
-        self.assertTrue(p["at_me"])
-        self.assertTrue(p.get("fuxi_thinking"))
+        self.assertFalse(p["at_me"])
         self.assertEqual(p["text"], "插件有什么 开发者调试方式吗")
-        self.assertIn("文档里暂时没写答案", p.get("fuxi_context", ""))
+        self.assertNotIn("文档里暂时没写答案", p.get("fuxi_context", ""))
         b._handoff.assert_called_once()
 
 

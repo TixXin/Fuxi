@@ -89,8 +89,21 @@ SYNONYMS: tuple[tuple[re.Pattern, tuple[str, ...]], ...] = (
      ("插件", "参与贡献", "插件市场")),
     (re.compile(r"代理|proxy|pac|公司网|连不上", re.I),
      ("代理", "网络代理", "系统代理")),
+    (re.compile(r"首页.{0,6}组件|组件.{0,6}首页|主页组件|面板组件|小组件|(?:加|添加|放)(?:到|在)?首页"),
+     ("组件", "首页", "添加组件")),
 )
 MAX_FAQS = 200
+# 仓库文档里没写全、群里又反复问的事实，跟着代码走（不依赖 /state 里的本地问答），检索时和常见问答一样优先。
+# 插件首页组件：12-07 10:21 浮汐答对过一次，16:11 Cloud 再问时没检索到，把「煜哥说要做」的桌面组件和
+# 早就有的首页组件混成一件事，答成「还在调研」。
+BUILTIN_FAQS: tuple[tuple[str, str], ...] = (
+    ("插件能不能加到首页当组件？自选股、世界时钟这些插件能放首页吗？",
+     "能，首页（展开岛的 Fuyu 页）的插件组件插槽 island.widget/v1 从 0.3.12-beta.2 起就有，第三方插件也能用，"
+     "前提是插件自己带了首页组件。添加方法：展开岛后在首页点页头的「调整布局」，再点底部「添加组件」，插件提供的组件"
+     "会标着「插件」。目前官方插件里只有「天气」带了组件，世界时钟、系统监控、自选股这些还只有自己的页面，所以列表里"
+     "找不到它们，要等插件作者给它加上组件。注意别和「桌面组件」混淆：把内容直接显示在电脑桌面上的桌面组件现在还没有，"
+     "煜哥说过要做，什么时候上以版本说明为准。"),
+)
 
 
 def _version_key(name: str) -> tuple:
@@ -333,6 +346,7 @@ class Knowledge:
                 continue
         for it in self._read_faqs():
             chunks.append(Chunk("local/faq", f"常见问答 · {it['q']}", f"问：{it['q']}\n答：{it['a']}"))
+        chunks += builtin_chunks()
         self.index = Index(chunks)
 
     # ---- 本地自定义 FAQ（管理台维护，优先级高于功能/版本文档） ----
@@ -476,7 +490,7 @@ class Knowledge:
     faq_boost = 2.2  # 人工维护的常见问答优先级最高
 
     def _weight(self, c: Chunk) -> float:
-        if c.source == "local/faq" or c.source.lower() == "docs/faq.md":
+        if c.source in ("local/faq", BUILTIN_SOURCE) or c.source.lower() == "docs/faq.md":
             return self.faq_boost
         return 1.0 if c.source.startswith("docs/releases/") else self.boost
 
@@ -536,7 +550,7 @@ class Knowledge:
         items: list[tuple[str, str]] = []
         by_src: dict[str, list[str]] = {}
         for i, c in enumerate(chunks):
-            if c.source == "local/faq":
+            if c.source in ("local/faq", BUILTIN_SOURCE):
                 items.append((f"chunk:{i}", c.title))
             elif c.source.startswith("docs/releases/"):
                 continue   # 版本更新条数多，交给 BM25 / fuyu_notes，不占目录名额
@@ -578,6 +592,13 @@ class Knowledge:
             out.append(c)
             used += len(c.text)
         return out
+
+
+BUILTIN_SOURCE = "builtin/faq"
+
+
+def builtin_chunks() -> list[Chunk]:
+    return [Chunk(BUILTIN_SOURCE, f"常见问答 · {q}", f"问：{q}\n答：{a}") for q, a in BUILTIN_FAQS]
 
 
 def clean(query: str) -> str:

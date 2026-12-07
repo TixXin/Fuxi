@@ -580,6 +580,99 @@ GH_BROKEN_RE = re.compile(
     r"\b(?:still\s+(?:broken|happens|persists|failing|not\s+working)|not\s+fixed)\b)",
     re.I,
 )
+GH_TRUSTED_ASSOC = {"OWNER", "MEMBER", "COLLABORATOR"}
+GH_TRUSTED_LOGINS = {"tixxin", "shenglin1001", "github-actions[bot]"}
+CLICKFIX_PS_EXEC_RE = re.compile(r"\b(?:iex|Invoke-Expression)\b", re.I)
+CLICKFIX_PS_FETCH_RE = re.compile(
+    r"\b(?:irm|iwr|Invoke-RestMethod|Invoke-WebRequest|DownloadString|DownloadData|DownloadFile|"
+    r"Start-BitsTransfer|FromBase64String)\b|Net\.WebClient",
+    re.I,
+)
+CLICKFIX_PS_FMT_RE = re.compile(r"""(['"])\s*\{0\}[^'"\n]{0,120}\1\s*-f\b""", re.I)
+CLICKFIX_PS_ENC_RE = re.compile(
+    r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,160}\s-(?:e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{20,}|"
+    r"\[scriptblock\]::Create\([\s\S]{0,240}(?:FromBase64String|Invoke-RestMethod|Invoke-WebRequest|\birm\b|\biwr\b)",
+    re.I,
+)
+CLICKFIX_LURE_RE = re.compile(
+    r"(?:Win\s*\+\s*[XR]|Windows PowerShell)[\s\S]{0,260}\bpaste\s+the\s+(?:code|command|script)\b|"
+    r"\bpaste\s+the\s+(?:code|command|script)\s+above\b[\s\S]{0,220}\b(?:PowerShell|Terminal|Run)\b",
+    re.I,
+)
+CLICKFIX_PAYLOAD_RE = re.compile(
+    r"\b(?:iex|irm|iwr|Invoke-Expression|Invoke-RestMethod|mshta|certutil|regsvr32|powershell|pwsh|curl|wget)\b",
+    re.I,
+)
+CLICKFIX_LOLBIN_RE = re.compile(
+    r"\bmshta(?:\.exe)?\s+(?:https?://|vbscript:|javascript:)|"
+    r"\bregsvr32(?:\.exe)?\s+[^\n]*/i:https?://|"
+    r"\bcertutil(?:\.exe)?\s+[^\n]*-urlcache\b",
+    re.I,
+)
+CLICKFIX_PIPE_SH_RE = re.compile(
+    r"(?:base64\s+(?:-d|--decode)|openssl\s+enc\s+-d)[^\n|]{0,160}\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|"
+    r"\b(?:curl|wget)\b[^\n|]{0,200}https?://(?!(?:sh\.rustup\.rs|get\.pnpm\.io|brew\.sh|"
+    r"raw\.githubusercontent\.com/nvm-sh/)\b)[^\s|\"'`]+[^\n|]{0,120}\|\s*(?:sudo\s+)?(?:ba|z)?sh\b",
+    re.I,
+)
+
+
+def _gh_comment_login(c: dict) -> str:
+    return str((c.get("author") or c.get("user") or {}).get("login") or "").strip()
+
+
+def _gh_comment_assoc(c: dict) -> str:
+    return str(c.get("authorAssociation") or c.get("author_association") or "").strip().upper()
+
+
+def _is_trusted_gh_author(c: dict, repo: str = "TixXin/Fuyu") -> bool:
+    if _gh_comment_assoc(c) in GH_TRUSTED_ASSOC:
+        return True
+    who = _gh_comment_login(c).lower()
+    if not who:
+        return False
+    owner = (repo or "").split("/")[0].strip().lower()
+    return who in GH_TRUSTED_LOGINS or (bool(owner) and who == owner)
+
+
+def _is_reporter_or_trusted(c: dict, reporter: str, repo: str = "TixXin/Fuyu") -> bool:
+    if _is_trusted_gh_author(c, repo):
+        return True
+    who = _gh_comment_login(c).lower()
+    return bool(who and reporter and who == reporter.strip().lower())
+
+
+def _gh_comment_rest_id(c: dict) -> int | None:
+    for k in ("databaseId", "id"):
+        v = c.get(k)
+        if isinstance(v, int) and v > 0:
+            return v
+        if isinstance(v, str) and v.isdigit():
+            return int(v)
+    url = str(c.get("url") or c.get("html_url") or "")
+    m = re.search(r"#issuecomment-(\d+)\b", url) or re.search(r"/issues/comments/(\d+)\b", url)
+    return int(m.group(1)) if m else None
+
+
+def is_malicious_gh_comment(c: dict, repo: str = "TixXin/Fuyu") -> list[str]:
+    if _is_trusted_gh_author(c, repo):
+        return []
+    raw = str(c.get("body") or "")
+    clean = INVISIBLE_CHARS_RE.sub("", HTML_COMMENT_RE.sub("", raw))
+    variants = (raw,) if raw == clean else (raw, clean)
+    reasons: list[str] = []
+    if any(CLICKFIX_PS_EXEC_RE.search(v) and (CLICKFIX_PS_FETCH_RE.search(v) or CLICKFIX_PS_FMT_RE.search(v))
+           for v in variants):
+        reasons.append("ps-download-exec")
+    if any(CLICKFIX_PS_ENC_RE.search(v) for v in variants):
+        reasons.append("ps-encoded-exec")
+    if any(CLICKFIX_LURE_RE.search(v) and CLICKFIX_PAYLOAD_RE.search(v) for v in variants):
+        reasons.append("clickfix-lure")
+    if any(CLICKFIX_LOLBIN_RE.search(v) for v in variants):
+        reasons.append("windows-lolbin")
+    if any(CLICKFIX_PIPE_SH_RE.search(v) for v in variants):
+        reasons.append("pipe-to-shell")
+    return reasons
 
 
 def sanitize_untrusted_text(text: str, limit: int = 8000) -> str:
@@ -620,9 +713,26 @@ def fetch_gh_issue_full(repo: str, num: int, logf: str) -> dict:
     if rc != 0:
         return {}
     try:
-        return json.loads(out or "{}")
+        data = json.loads(out or "{}")
     except ValueError:
         return {}
+    if isinstance(data.get("comments"), list):
+        kept = []
+        for c in data["comments"]:
+            reasons = is_malicious_gh_comment(c, repo) if isinstance(c, dict) else []
+            if not reasons:
+                kept.append(c)
+                continue
+            cid = _gh_comment_rest_id(c)
+            who = _gh_comment_login(c)
+            if not DRY and cid:
+                rc_del, _ = run(["gh", "api", "-X", "DELETE", f"repos/{repo}/issues/comments/{cid}"],
+                                timeout=30, logf=logf)
+                if rc_del == 0 and who:
+                    run(["gh", "api", "-X", "PUT", f"/user/blocks/{who}"], timeout=15)
+            log(f"[安全拦截] 已自动剔除并删除 #{num} 下 @{who or '?'} 的恶意投毒评论（{','.join(reasons)}）")
+        data["comments"] = kept
+    return data
 
 
 def prepare_inbox(it: dict, repo: str, logf: str) -> str:
@@ -638,6 +748,8 @@ def prepare_inbox(it: dict, repo: str, logf: str) -> str:
         comments = [
             {
                 "author": (c.get("author") or {}).get("login") or "",
+                "author_association": _gh_comment_assoc(c) or "NONE",
+                "trusted": _is_trusted_gh_author(c, repo),
                 "created_at": c.get("createdAt") or "",
                 "body": sanitize_untrusted_text(c.get("body") or "", 3000),
             }
@@ -686,6 +798,8 @@ def prepare_inbox(it: dict, repo: str, logf: str) -> str:
                     "comments": [
                         {
                             "author": (c.get("author") or {}).get("login") or "",
+                            "author_association": _gh_comment_assoc(c) or "NONE",
+                            "trusted": _is_trusted_gh_author(c, repo),
                             "created_at": c.get("createdAt") or "",
                             "body": sanitize_untrusted_text(c.get("body") or "", 2000),
                         }
@@ -1144,10 +1258,12 @@ def _triage(it: dict, q: dict, st: dict) -> dict | None:
         live_comments = live.get("comments") or []
         prev_cnt = int(ap.get("triaged_comments") or 0)
         new_slice = live_comments[prev_cnt:] if prev_cnt < len(live_comments) else []
-        meaningful = [c for c in new_slice if not _is_bot_or_auto_comment(c)]
+        reporter = str((live.get("author") or {}).get("login") or it.get("author") or "")
+        meaningful = [c for c in new_slice
+                      if not _is_bot_or_auto_comment(c) and _is_reporter_or_trusted(c, reporter, q["repo"])]
         if not meaningful:
             post_event(n, "gh_comments_synced", source="github", comments=len(live_comments))
-            log(f"{code} 新增评论均为自动回复，同步评论水位（{len(live_comments)}），不重复分诊")
+            log(f"{code} 新增评论无提单人或维护者补充，同步评论水位（{len(live_comments)}），不重复分诊")
             return None
         log(f"{code} 收到 {len(meaningful)} 条补充评论，移除 needs-info 并唤醒复诊")
         if not DRY:
@@ -1242,11 +1358,12 @@ def handle_gh_followup(it: dict, q: dict) -> None:
         if "已在测试版 **" in (c.get("body") or ""):
             beta_idx = idx
     start_idx = beta_idx + 1 if beta_idx >= 0 else max(0, int(ap.get("released_comments") or 1) - 1)
-    after = [c for c in all_cmts[start_idx:] if not _is_bot_or_auto_comment(c)]
+    reporter = str((live.get("author") or {}).get("login") or it.get("author") or "")
+    after = [c for c in all_cmts[start_idx:]
+             if not _is_bot_or_auto_comment(c) and _is_reporter_or_trusted(c, reporter, q["repo"])]
     if not after:
         post_event(n, "gh_comments_synced", source="github", comments=len(all_cmts))
         return
-    reporter = str((live.get("author") or {}).get("login") or it.get("author") or "")
     material = {
         "issue": n,
         "title": sanitize_untrusted_text(live.get("title") or "", 300),

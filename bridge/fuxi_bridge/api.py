@@ -367,6 +367,7 @@ def serve(bridge: "Bridge") -> None:
                     cost_usd=float(body.get("cost_usd") or 0),
                     error=str(body.get("error") or ""),
                     log_path=str(body.get("log_path") or ""),
+                    card_png_b64=str(body.get("card_png_b64") or ""),
                 )
                 return self._json(200, res)
             path = urlparse(self.path).path

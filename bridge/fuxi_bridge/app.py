@@ -158,6 +158,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.tasks = jobs.JobStore(os.path.join(state, "jobs"))
         self.research = research.Research(self, self.tasks)
         self.testers = testers.Testers(self, os.path.join(state, "testers"))
+        self.cards_dir = os.path.join(state, "cards")
         self.autopilot = autopilot.Autopilot(self, os.path.join(state, "autopilot.json"))
         self.fixflow = issues.FixFlow(self.feedback, issues.Issues(lambda: self.cfg.get("knowledge_repo") or self.fuyu.repo))
         self.handoffs: collections.deque[tuple[float, str]] = collections.deque(maxlen=50)
@@ -849,6 +850,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             if agent is not None and not boot_catchup:
                 agent_reply = agent.maybe_handle(chat, payload, batch=batch)
                 if agent_reply is not None:
+                    agent_reply = self._card_reply(chat, agent_reply)
                     ch = getattr(self, "_control_hashes", None)
                     if ch is not None:
                         ch.append(_h(agent_reply))

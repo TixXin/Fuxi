@@ -40,6 +40,7 @@ from .sending import SendingMixin, SendJob, _h, _squash  # noqa: F401  SendJob/_
 log = logging.getLogger("fuxi")
 GROUP_SETTLE_CAP = 45   # 群里有人连发：最多等这么久就处理，别让人等太久
 MISSED_RETRY_SEC = 120  # 群里 @ 浮汐因为出错没回上：过这么久补一次
+STALE_KEEP = 12 * 3600  # 当过期跳过的消息记多久（异常补回最多回看 12 小时）
 MISSED_RETRY_REASONS = ("内核出错", "发送失败", "超过发送频率上限", "发送途中被暂停")
 
 # 交给内核的消息类型：文本 + 解析过的 appmsg（引用、链接、文件、拍一拍…）
@@ -115,6 +116,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.paused = os.path.exists(self.paused_path)
         self.relogin_timer = relogin.ReloginCycle()   # 定时退出再登录（设置「定时重登」）
         self.outage = outage.OutageCatchup()          # 掉线恢复、解除熔断后补回没回的消息
+        # 正常轮询当过期跳过的消息（msg_id → 记下的时间）：异常补回时这些一定没回过，不因为浮汐后来在群里发了别的（欢迎新人、更新公告）就当成回过了
+        self.stale_skipped: dict[str, float] = {}
         self.night = relogin.NightOffline()           # 夜间下线（设置「夜间下线」）
         self.care = care.Care(self, os.path.join(state, "care.json"))
         self.kernel_data = env.get("FUXI_KERNEL_DATA", "/kernel-data")  # 内核 data 卷（只读）挂在这里
@@ -333,8 +336,18 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
             return False
         if m.create_time < time.time() - self.stale:
             log.info("跳过过期消息 %s", m.msg_id)
+            self._note_stale(m)
             return False
         return True
+
+    def _note_stale(self, m: Message) -> None:
+        skipped = getattr(self, "stale_skipped", None)
+        if skipped is None:
+            skipped = self.stale_skipped = {}
+        now = time.time()
+        for k in [k for k, t in skipped.items() if t < now - STALE_KEEP]:
+            del skipped[k]
+        skipped[m.msg_id] = now
 
     def poll_once(self) -> None:
         self.allowlist.reload()
@@ -600,7 +613,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         """重启后回看最近 boot_catchup_min 分钟（异常补回时是 minutes）内仍未回复的消息并补处理。
         - 私聊：bot 最后一条消息之后的对方发言；
         - 群聊：bot 与主人最后一条消息之后、且被 @ 或属于产品助手群提问/反馈的发言；
-        - 按 (sort_seq, FUXI_BUILD) 去重，防止同版本反复重启对同一条已跳过消息重复打扰。
+        - 按 (sort_seq, FUXI_BUILD) 去重，防止同版本反复重启对同一条已跳过消息重复打扰；
+        - 正常轮询当过期跳过的（stale_skipped，掉线期间收到的）一定没回过：浮汐后来在群里发了欢迎、公告也照补，
+          只有主人在它后面说过话才算有人回了。
         """
         mins = int(minutes if minutes is not None else getattr(self, "boot_catchup_min", 0) or 0)
         if mins <= 0 or self.paused or self.in_quiet_hours():
@@ -611,6 +626,9 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         masters = set(getattr(self, "masters", None) or [])
         state = self._load_catchup()
         boot_list = list(getattr(self, "pending_boot", []))
+        skipped = getattr(self, "stale_skipped", None)
+        if skipped is None:
+            skipped = self.stale_skipped = {}
         dispatched = 0
         state_dirty = False
         for s in self.reader.sessions(300):
@@ -640,7 +658,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 boot_list.remove(chat)
             gone = self._revoked(hist)
             is_group = chat.endswith("@chatroom")
-            last_reply_seq = 0
+            last_reply_seq = owner_seq = 0
             names = self.self_names(chat)
             for m in hist:
                 if m.msg_id in gone:
@@ -649,17 +667,21 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
                 owner_reply = (is_group and m.sender in masters
                                and self.self_wxid not in messages.at_users(m.source)
                                and not any(f"@{n}" in m.text for n in names))
+                if owner_reply:
+                    owner_seq = max(owner_seq, m.sort_seq)
                 if m.is_self or owner_reply:
                     last_reply_seq = max(last_reply_seq, m.sort_seq)
             trailing = [
                 m for m in hist
-                if m.sort_seq > last_reply_seq
+                if (m.sort_seq > last_reply_seq or (m.msg_id in skipped and m.sort_seq > owner_seq))
                 and m.msg_id not in gone
                 and not m.is_self
                 and not control.is_command(m, self.self_wxid, self.masters, names)
                 and m.type in ACCEPT_TYPES
                 and m.text.strip()
             ]
+            for m in trailing:
+                skipped.pop(m.msg_id, None)
             if not trailing:
                 continue
             last_seq = trailing[-1].sort_seq

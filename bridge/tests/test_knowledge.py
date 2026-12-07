@@ -779,6 +779,41 @@ class BootCatchupTest(unittest.TestCase):
         since = b.reader.history.call_args.args[1]
         self.assertAlmostEqual(since, now - 400 * 60, delta=5)
 
+    def test_outage_catchup_not_fooled_by_welcome(self):
+        # 12-07 复盘：掉线时群友 @ 浮汐，恢复后正常轮询当过期跳过；浮汐接着在群里欢迎了新人，
+        # 补回把欢迎当成「回过了」，那条 @ 一直没回。跳过过的消息只有主人后来说话才算有人回了。
+        tmp = tempfile.mkdtemp()
+        b = self._bridge(tmp)
+        b.stale = 120
+        b.sent_hashes, b.media_sent, b.reply_self = set(), {}, False
+        b.in_quiet_hours = lambda: False
+        now = int(time.time())
+        at = self._msg("g@chatroom", 908, "@浮汐 弹出的选项窗口没跟着收起，能修吗", sender="wxid_u1",
+                       source="<atuserlist>wxid_bot</atuserlist>", age=3300)
+        chat = self._msg("g@chatroom", 909, "蒸蒸日上啊", sender="wxid_u2", age=3250)
+        self.assertFalse(b._accept(at))
+        self.assertFalse(b._accept(chat))
+        self.assertIn(at.msg_id, b.stale_skipped)
+        hist = [at, chat,
+                self._msg("g@chatroom", 910, "@Cloud 欢迎新朋友！", sender="wxid_bot", is_self=True, age=60),
+                self._msg("g@chatroom", 911, "@浮汐 插件能加到首页吗", sender="wxid_u3",
+                          source="<atuserlist>wxid_bot</atuserlist>", age=30),
+                self._msg("g@chatroom", 912, "插件开独立窗口的接口有", sender="wxid_bot", is_self=True, age=20)]
+        b.reader.sessions.return_value = [{"username": "g@chatroom", "last_timestamp": now - 20}]
+        b.reader.history.return_value = hist
+        self.assertEqual(b._boot_catchup(minutes=60, label="异常补回"), 1)
+        self.assertEqual([[m.sort_seq for m in c.args[2]] for c in b.pool.submit.call_args_list], [[908]])
+        self.assertEqual(b.stale_skipped, {}, "补过的不再记着")
+        self.assertEqual(b._boot_catchup(minutes=60, label="异常补回"), 0)
+
+        # 主人在那条后面回过了：不补
+        b2 = self._bridge(tempfile.mkdtemp())
+        b2.stale_skipped = {at.msg_id: now}
+        b2.reader.sessions.return_value = [{"username": "g@chatroom", "last_timestamp": now - 20}]
+        b2.reader.history.return_value = [at, self._msg("g@chatroom", 913, "这个我看下", sender="wxid_owner", age=600),
+                                          hist[2]]
+        self.assertEqual(b2._boot_catchup(minutes=60, label="异常补回"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

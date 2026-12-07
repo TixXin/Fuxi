@@ -18,7 +18,8 @@ OWNER = "wxid_owner"
 MSG = "你全网调研 我想要你能全能 啥都能干 整理个分析报告和方案出来 私发给我"
 
 
-def make_bridge(notify_hours: str = ""):
+def make_bridge(notify_hours: str = "", cards: bool = False):
+    """cards=False：报告走老的分段文字（这些用例测的是任务流程）；卡片另见 CardDeliveryTest。"""
     d = tempfile.mkdtemp()
     b = object.__new__(Bridge)
     b.self_wxid = "wxid_bot"
@@ -28,6 +29,8 @@ def make_bridge(notify_hours: str = ""):
     b.cfg = settings.Settings(os.path.join(d, "settings.json"), {})
     b.cfg.set("owners", OWNER)
     b.cfg.set("owner_notify_hours", notify_hours)
+    b.cfg.set("research_cards", cards)
+    b.cards_dir = os.path.join(d, "cards")
     b.events = events.Events()
     b.names_cache = {"g@chatroom": "浮屿用户交流群", OWNER: "煜哥"}
     b.kernel = mock.Mock()
@@ -43,11 +46,13 @@ def make_bridge(notify_hours: str = ""):
     b._sent = []
     b._fail_send = False
 
+    b._fail_image = False
+
     def fake_send(job: SendJob):
-        job.ok = not b._fail_send
-        job.error = "微信没登录" if b._fail_send else ""
+        job.ok = not (b._fail_send or (b._fail_image and job.image))
+        job.error = "" if job.ok else "微信没登录"
         if job.ok:
-            b._sent.append((job.chat, job.text))
+            b._sent.append((job.chat, job.text if job.image is None else f"[图]{os.path.basename(job.image)}"))
         return job
 
     b.send = fake_send
@@ -259,6 +264,86 @@ class DeliveryTest(unittest.TestCase):
         chunks, dropped = research.split_report("\n\n".join("段" * 1000 for _ in range(30)))
         self.assertEqual(len(chunks), research.MAX_CHUNKS)
         self.assertGreater(dropped, 0)
+
+
+class CardDeliveryTest(unittest.TestCase):
+    """12-07 Pulse 调研：摘要后面跟了「【报告 #1 · 1/7】…7/7」七段长文。改成卡片图 + 一句摘要。"""
+
+    def _finished(self, b, report=REPORT, summary="能做，分三步。后面是细节。"):
+        b.research.start("AI 助手全能方案", chat=OWNER)
+        b.tasks.claim(["research"], host="mbp")
+        return b.tasks.finish(1, ok=True, summary=summary, report=report, meta={"engine": "claude", "duration_s": 420})
+
+    def test_cards_then_one_line_summary(self):
+        b = make_bridge(cards=True)
+        with mock.patch.object(research.cards, "paginate", return_value=(["## 背景\n正文", "## 来源\n[1]"], "")), \
+                mock.patch.object(research.cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx") as r:
+            self._finished(b)
+        texts = [t for _, t in b._sent]
+        self.assertEqual([t.startswith("[图]research-1-") for t in texts], [True, True, False])
+        self.assertEqual(texts[2], "【调研完成 #1】AI 助手全能方案\n能做，分三步。\n"
+                                   "（完整报告见上面 2 张图 · Claude（WebSearch） · 7 分钟）")
+        self.assertNotIn("【报告 #1", "".join(texts))
+        self.assertEqual(r.call_args_list[0].args[1], "调研 #1")
+        self.assertEqual([c.args[3] for c in r.call_args_list], ["浮汐 · 联网调研 · 1/2", "浮汐 · 联网调研 · 2/2"])
+        self.assertTrue(b.tasks.get(1)["delivered"])
+
+    def test_too_long_says_where_the_full_text_is(self):
+        b = make_bridge(cards=True)
+        with mock.patch.object(research.cards, "paginate", return_value=(["a", "b", "c"], "后" * 900)), \
+                mock.patch.object(research.cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx"):
+            self._finished(b)
+        cap = b._sent[-1][1]
+        self.assertEqual(len(b._sent), 4)
+        self.assertIn("报告前面部分见上面 3 张图，后面约 900 字放不下", cap)
+        self.assertIn("~/.fuxi-agent/research/1/report.md", cap)
+        self.assertIn("jobs/files/1.md", cap)
+
+    def test_render_or_send_failure_falls_back_to_text(self):
+        b = make_bridge(cards=True)
+        with mock.patch.object(research.cards, "render", return_value=None):
+            self._finished(b)
+        self.assertTrue(b._sent[1][1].startswith("【报告 #1 · 1/"), "画不出：照旧分段文字")
+        b = make_bridge(cards=True)
+        b._fail_image = True
+        with mock.patch.object(research.cards, "render", return_value=b"\x89PNG\r\n\x1a\nxx"):
+            self._finished(b)
+        self.assertIn("【调研完成 #1】", b._sent[0][1])
+        self.assertTrue(b._sent[1][1].startswith("【报告 #1 · 1/"), "图发不出去：照旧分段文字")
+        b = make_bridge(cards=False)
+        with mock.patch.object(research.cards, "render") as r:
+            self._finished(b)
+        r.assert_not_called()
+
+    def test_failed_job_stays_text(self):
+        b = make_bridge(cards=True)
+        b.research.start("x", chat=OWNER)
+        b.tasks.claim(["research"], host="mbp")
+        b.tasks.finish(1, ok=False, error="超时")
+        self.assertEqual(len(b._sent), 1)
+        self.assertIn("【调研失败 #1】", b._sent[0][1])
+
+    @unittest.skipUnless(research.cards._font_path(), "没有中文字体")
+    def test_paginate_real_layout(self):
+        long = "摘要：结论一句。\n\n" + "\n\n".join(
+            f"## 第 {k} 节\n" + "\n".join(f"- 第 {i} 条：" + "内容" * 40 for i in range(12)) for k in range(20))
+        pages, rest = research.cards.paginate(long, max_pages=3)
+        self.assertEqual(len(pages), 3)
+        self.assertTrue(rest.strip())
+        self.assertTrue(all(research.cards.height(p) <= research.cards.MAX_HEIGHT for p in pages))
+        joined = "\n".join(pages)
+        self.assertIn("第 0 节", joined)
+        self.assertNotIn("第 19 节", joined)
+        self.assertIn("第 19 节", rest)
+        # 一节跨两张：第二张开头补「小节标题（续）」
+        one = "## 唯一一节\n\n" + "\n\n".join("内容" * 300 for _ in range(14))
+        pages, rest = research.cards.paginate(one, max_pages=3)
+        self.assertGreater(len(pages), 1)
+        self.assertEqual(rest, "")
+        self.assertTrue(pages[1].startswith("## 唯一一节（续）"))
+        short_pages, short_rest = research.cards.paginate(REPORT)
+        self.assertEqual((len(short_pages), short_rest), (1, ""))
+        self.assertIn("来源", short_pages[0])
 
 
 def free_port() -> int:

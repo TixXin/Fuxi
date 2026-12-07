@@ -3,18 +3,22 @@
   - 主人工具 research / 遥控 /调研 主题：检查开关和每日上限，建任务（jobs.py），回任务编号——任务真的在，才答应「跑完发你」；
   - Mac 端 scripts/research/fuxi-research.py 领任务：默认 `claude -p` 只开 WebSearch/WebFetch，
     或按设置「调研引擎」走 gemini-api deep-research；每分钟心跳，跑完回传 ≤300 字摘要和 Markdown 全文；
-  - 收尾：私聊主人摘要，全文按段发（桥接还不会发文件消息）；失败私发原因，额度/预算类错误特别提示且不重跑；
+  - 收尾：私聊主人先发报告卡片图（cards.py 画，仿版本更新分享图，最多 CARD_PAGES 张），再发一句摘要；
+    报告太长时图里放前面几部分，摘要里写全文在哪。画不出、发不出图（或设置「调研报告发卡片」关了）就照旧
+    发摘要 + 分段文字（12-07 Pulse 调研：一条摘要加「【报告 #1 · 1/7】…7/7」七段长文刷屏）；
+    失败私发原因，额度/预算类错误特别提示且不重跑；
   - 跟其他被动提醒一样守「主人通知时段」：时段外跑完的先存着，到点再发。
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from typing import TYPE_CHECKING
 
-from . import outreach
+from . import cards, outreach
 from .sending import SendJob, _h
 
 if TYPE_CHECKING:
@@ -29,6 +33,8 @@ MAX_CHUNKS = 12      # 最多发几段，超出截断并说明全文位置
 DELIVER_DAYS = 3     # 超过这么多天还没送达的不再补发
 MAX_TRIES = 3        # 发送失败最多补发几次
 ENGINE_ZH = {"claude": "Claude（WebSearch）", "gemini": "Gemini Deep Research"}
+CARD_PAGES = 3       # 报告最多画几张卡片，再长的写「全文见…」
+MAC_COPY = "~/.fuxi-agent/research/{id}/report.md"   # Mac 端 fuxi-research.py 存的全文（FUXI_AGENT_WORK 默认）
 
 
 def split_report(text: str, limit: int = CHUNK, max_chunks: int = MAX_CHUNKS) -> tuple[list[str], int]:
@@ -139,11 +145,82 @@ class Research:
                 return False
             it = self.tasks.set_fields(it["id"], delivered=True, delivery_tries=int(it.get("delivery_tries") or 0) + 1)
             texts = self.messages(it)
-        self._spawn(lambda: self._send(it["id"], texts))
+        self._spawn(lambda: self._send(it["id"], texts, it))
         return True
 
-    def _send(self, jid: int, texts: list[str]) -> None:
+    def _bits(self, it: dict) -> list[str]:
+        meta = it.get("meta") or {}
+        mins = int(float(meta.get("duration_s") or 0) // 60)
+        engine = str(meta.get("engine") or "")
+        return [b for b in (ENGINE_ZH.get(engine, engine), f"{mins} 分钟" if mins else "") if b]
+
+    def card_pages(self, it: dict) -> tuple[list[bytes], str]:
+        """报告画成卡片：(PNG 列表, 图里放不下的剩余原文)。画不出（没报告、没字体）返回 ([], "")。"""
+        report = self.tasks.report_text(it)
+        if not report.strip():
+            return [], ""
+        pages, rest = cards.paginate(report, max_pages=CARD_PAGES)
+        if not pages:
+            return [], ""
+        title = it["title"] if len(it["title"]) <= 36 else it["title"][:35] + "…"
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(it.get("finished_at") or time.time())))
+        out = []
+        for i, page in enumerate(pages, 1):
+            foot = "浮汐 · 联网调研" + (f" · {i}/{len(pages)}" if len(pages) > 1 else "")
+            png = cards.render(page, f"调研 #{it['id']}", title, foot, when)
+            if not png:
+                return [], ""
+            out.append(png)
+        return out, rest
+
+    def card_caption(self, it: dict, n: int, rest: str) -> str:
+        """卡片后面那句：标题 + 摘要第一句 + 全文在哪（放不下时）。"""
+        jid = it["id"]
+        brief = cards.summary(it.get("summary") or "") or (it.get("summary") or "")[:120]
+        where = "上图" if n == 1 else f"上面 {n} 张图"
+        tail = f"完整报告见{where}"
+        if rest.strip():
+            tail = (f"报告前面部分见{where}，后面约 {len(rest)} 字放不下，全文见 Mac 上 {MAC_COPY.format(id=jid)}"
+                    + (f"（桥接 {it['result_file']} 也有）" if it.get("result_file") else ""))
+        bits = self._bits(it)
+        return (f"【调研完成 #{jid}】{it['title']}\n" + (f"{brief}\n" if brief else "")
+                + f"（{tail}" + (f" · {' · '.join(bits)}" if bits else "") + "）")
+
+    def _send_cards(self, it: dict, to: str) -> bool:
+        """先发卡片图再发一句摘要；发出去了返回 True。画不出或哪张图没发出去返回 False，由调用方改发文字。"""
+        try:
+            pngs, rest = self.card_pages(it)
+        except Exception as e:
+            log.warning("调研 #%s 报告画卡片失败，改发文字：%s", it["id"], e)
+            return False
+        if not pngs:
+            return False
+        root = getattr(self.b, "cards_dir", "") or os.path.join(os.environ.get("FUXI_STATE_DIR", "/state"), "cards")
+        for png in pngs:
+            try:
+                path = cards.save(root, f"research-{it['id']}", png)
+            except OSError as e:
+                log.warning("调研 #%s 卡片存盘失败，改发文字：%s", it["id"], e)
+                return False
+            job = self.b.send(SendJob(chat=to, image=path, source="control"))
+            if not job.ok:
+                log.warning("调研 #%s 卡片没发出去（%s），改发文字", it["id"], job.error)
+                return False
+        caption = self.card_caption(it, len(pngs), rest)
+        ch = getattr(self.b, "_control_hashes", None)
+        if ch is not None:
+            ch.append(_h(caption))
+        job = self.b.send(SendJob(chat=to, text=caption, source="control"))
+        if not job.ok:
+            log.warning("调研 #%s 卡片发了、摘要没发出去：%s", it["id"], job.error)
+        log.info("调研 #%s 结果已私发主人（%d 张卡片%s）", it["id"], len(pngs), "，后半截没放下" if rest.strip() else "")
+        return True
+
+    def _send(self, jid: int, texts: list[str], it: dict | None = None) -> None:
         to = self.b.owner_chat() if hasattr(self.b, "owner_chat") else "filehelper"
+        if (it is not None and it.get("status") == "done" and self.b.cfg.get("research_cards")
+                and self._send_cards(it, to)):
+            return
         ch = getattr(self.b, "_control_hashes", None)
         for t in texts:
             if ch is not None:

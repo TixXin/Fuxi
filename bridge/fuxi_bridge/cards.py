@@ -2,6 +2,7 @@
 
 给私聊里主人助手（owner-agent）和遥控指令（/fb 等）的长回复用：≥600 字或 ≥8 个列表/标题行时画成一张图，
 再配一句结论；画不出来（没字体、太长）就返回 None，调用方照旧发文字。胶囊上的标题跟内容走（「群反馈」「自动驾驶」…）。
+结论只是引出列表的表头时不配（卡片里已经有了）。联网调研报告用 paginate 切成几张（research.py）。
 """
 
 from __future__ import annotations
@@ -253,32 +254,107 @@ def _background(w: int, h: int) -> Image.Image:
     return base.resize((w, h), Image.BICUBIC)
 
 
+PAD = 56.0
+TILE_PAD = 32.0
+TILE_GAP = 22.0
+ISLAND_H = 22 + 24 * 1.3 + 52 * 1.15 + 22
+TILES_TOP = 64 + ISLAND_H + 22 + 24 * 1.4 + 44     # 第一块的上沿
+FOOT_H = 4 + 26 + 22 * 1.4 + 56                     # 最后一块下沿到图底
+
+
+def _tiles(text: str) -> list:
+    return [_tile_ops(s, WIDTH - PAD * 2 - TILE_PAD * 2) for s in sections(text)]
+
+
+def _height(tiles: list) -> float:
+    return TILES_TOP + sum(th + TILE_GAP for _, th in tiles) + FOOT_H
+
+
+def height(text: str) -> float | None:
+    """画成卡片有多高（逻辑像素，不画）；没字体返回 None。"""
+    return _height(_tiles(text)) if _font_path() else None
+
+
+def _blocks(text: str, max_chars: int = 1200) -> list[str]:
+    """Markdown 按空行切块：代码块整块不拆，标题单独起一块；太长的块按行再切（一块不至于一张卡片放不下）。"""
+    out: list[str] = []
+    cur: list[str] = []
+    fence = False
+
+    def flush():
+        if cur:
+            out.append("\n".join(cur))
+            cur.clear()
+
+    for line in strip_marker(text).splitlines():
+        if line.strip().startswith("```"):
+            fence = not fence
+        elif not fence and (not line.strip() or re.match(r"^\s*#{1,6}\s", line)):
+            flush()
+            if not line.strip():
+                continue
+        cur.append(line)
+        if not fence and sum(len(x) + 1 for x in cur) > max_chars:
+            flush()
+    flush()
+    return out
+
+
+def paginate(text: str, max_pages: int = 3, limit: float = MAX_HEIGHT) -> tuple[list[str], str]:
+    """长 Markdown 切成几张卡片的内容，每张画出来不超过 limit 高，最多 max_pages 张；
+    放不下的剩余原文放在第二项（空串 = 全放下了）。从小节中间接着的那张，开头补「小节标题（续）」。
+    没有中文字体返回 ([], 原文)。"""
+    if not _font_path():
+        return [], text
+    blocks = _blocks(text)
+    pages: list[str] = []
+    heading = ""
+    i = 0
+    while i < len(blocks) and len(pages) < max_pages:
+        lead = f"## {heading}（续）\n\n" if pages and heading and not blocks[i].lstrip().startswith("#") else ""
+        lo, hi = i, len(blocks)          # 找最多能放几块：高度随块数单调不减，二分
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _height(_tiles(lead + "\n\n".join(blocks[i:mid]))) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo == i:                      # 一块都放不下（超长的单行）：只能截断
+            return pages, "\n\n".join(blocks[i:])
+        pages.append(lead + "\n\n".join(blocks[i:lo]))
+        for b in blocks[i:lo]:
+            m = re.match(r"^\s*#{1,6}\s+(.*)$", b.splitlines()[0])
+            if m:
+                heading = _plain(m.group(1))[:30]
+        i = lo
+    return pages, "\n\n".join(blocks[i:])
+
+
 def render(text: str, head: str, sub: str = "", foot_left: str = "", foot_right: str = "",
            kicker: str = "浮汐") -> bytes | None:
     if not _font_path():
         return None
-    pad = 56.0
-    tile_pad = 32.0
-    inner_w = WIDTH - pad * 2 - tile_pad * 2
-    tiles = [_tile_ops(s, inner_w) for s in sections(text)]
+    pad = PAD
+    tile_pad = TILE_PAD
+    tiles = _tiles(text)
     if not tiles:
         return None
 
     t_w = _font(24).getlength(kicker) / SCALE
     v_w = _font(52).getlength(head) / SCALE
     island_w = min(WIDTH - pad * 2, max(t_w, v_w) + 40 + 56 + 60)
-    island_h = 22 + 24 * 1.3 + 52 * 1.15 + 22
-    y = 64 + island_h + 22 + 24 * 1.4 + 44
+    island_h = ISLAND_H
+    y = TILES_TOP
     tile_tops = []
     for _, th in tiles:
         tile_tops.append(y)
-        y += th + 22
+        y += th + TILE_GAP
     foot_y = y + 4
-    height = foot_y + 26 + 22 * 1.4 + 56
-    if height > MAX_HEIGHT:
+    card_h = _height(tiles)
+    if card_h > MAX_HEIGHT:
         return None
 
-    img = _background(WIDTH * SCALE, _px(height))
+    img = _background(WIDTH * SCALE, _px(card_h))
     d = ImageDraw.Draw(img, "RGBA")
 
     ix = (WIDTH - island_w) / 2

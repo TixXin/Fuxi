@@ -167,6 +167,8 @@ ITEMS: list[Item] = [
          "（花每月 $100 的 API 额度）",
          {"claude": "Claude", "gemini": "Gemini Deep Research"}),
     Item("research_timeout_min", "调研超时分钟", "int", 45, "单个调研任务最多跑多少分钟，超时判失败（不重跑）", min=5, max=180),
+    Item("research_cards", "调研报告发卡片", "bool", True,
+         "调研跑完先私发卡片图（最多 3 张，仿版本更新分享图），再发一句摘要；关掉或画图、发图失败时照旧分段发文字"),
     Item("group_tip_at", "每周小贴士", "text", "周四 12:30",
          "每周这个时候在反馈群发一条「你可能不知道」的功能小贴士（从浮屿功能文档里挑，优先跟最近提问相关的），如「周四 12:30」；空 = 不发"),
     Item("watch_groups", "只读的同类群", "list", [],

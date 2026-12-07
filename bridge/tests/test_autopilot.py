@@ -651,6 +651,30 @@ class GitHubIssueTest(unittest.TestCase):
         self.assertEqual(b.autopilot.on_prerelease("v0.3.16", at, now=NOW + 3900), [], "正式版走毕业")
         self.assertEqual(b.autopilot.on_prerelease("v0.3.16-beta.7", at, now=NOW + 4000), [], "没有新合并的")
 
+    def test_beta_follow_mode_stops_train_and_hands_release_to_mac(self):
+        """12-07 总管定：浮屿的 beta 只由 Orca 每小时那条发，浮汐不发车，只跟进发出去的版本。"""
+        import datetime as dt
+        b = FakeBridge([item(51), item(52)], feedback_groups={"g@chatroom"})
+        b.cfg.set("autopilot_mode", "beta")
+        b.autopilot.record(51, {"event": "merged", "sha": "s1"}, now=NOW)
+        b.autopilot.meta["manual_beta_due"] = True
+        self.assertTrue(b.autopilot.queue(NOW + 10)["beta_due"])
+        b.cfg.set("autopilot_beta_follow", True)
+        q = b.autopilot.queue(NOW + 20)
+        self.assertFalse(q["beta_due"])
+        self.assertTrue(q["beta_follow"])
+        self.assertEqual([m["sha"] for m in q["merged"]], ["s1"])
+        self.assertIn("由别处", b.autopilot.request_beta())
+        at = dt.datetime.fromtimestamp(NOW + 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(b.autopilot.on_prerelease("v0.3.16-beta.10", at, now=NOW + 3700), [], "交给 Mac 判断")
+        self.assertEqual(b.feedback.get(51)["autopilot"]["stage"], "merged")
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.10", "items": [51], "external": True}, now=NOW + 3800)
+        self.assertEqual(b.feedback.get(51)["autopilot"]["stage"], "released")
+        self.assertEqual(len([j for j in b.sent_jobs if j.chat == "g@chatroom"]), 1, "照样回群 @ 反馈人")
+        self.assertEqual(b.autopilot.queue(NOW + 3900)["beta_seen_tag"], "v0.3.16-beta.10")
+        b.autopilot.beta({"event": "released", "tag": "v0.3.16-beta.11", "items": [], "external": True}, now=NOW + 4000)
+        self.assertEqual(b.autopilot.queue(NOW + 4100)["beta_seen_tag"], "v0.3.16-beta.11")
+
     def test_reviewed_sha_exposed_and_updated_for_feedback_item(self):
         b = FakeBridge([item(51)])
         b.autopilot.record(51, {"event": "pr", "pr": 1440, "auto_merge": True, "reviewed_sha": "aaa111"}, now=NOW)

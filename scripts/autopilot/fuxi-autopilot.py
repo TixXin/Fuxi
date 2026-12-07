@@ -2866,10 +2866,22 @@ def _work(it: dict, q: dict, st: dict) -> None:
 
 
 # ---------- beta 车次、紧急撤回、正式版毕业与凌晨夜审 ----------
+BETA_FOLLOW_EVERY = 600   # 「beta 由别处发」时多久看一次有没有新版本
+_BETA_FOLLOW_AT = 0.0
+
+
 def beta(q: dict, dry: bool = False, force: bool = False) -> None:
     import beta_train
     title = "浮汐自动驾驶 · " + ("演练 beta 车次" if dry else "自动 beta 车次")
     with_live(title, "beta", "beta", beta_train.run_train, sys.modules[__name__], q, dry, force)
+
+
+def beta_follow(q: dict, dry: bool = False) -> None:
+    import beta_train
+    try:
+        beta_train.follow_external(sys.modules[__name__], q, dry)
+    except Exception as e:
+        log(f"跟进别处发的 beta 出错，下一轮再看：{e}")
 
 
 def yank(req: dict, dry: bool = False) -> None:
@@ -2996,6 +3008,14 @@ def tick(st: dict, async_lanes: bool = False) -> None:
     if q.get("gh_followup") and q["mode"] != "off":
         for fu in q["gh_followup"]:
             handle_gh_followup(fu, q)
+    global _BETA_FOLLOW_AT
+    if q.get("beta_follow") and time.time() - _BETA_FOLLOW_AT >= BETA_FOLLOW_EVERY:
+        _BETA_FOLLOW_AT = time.time()
+        if async_lanes:
+            if not LANE_POOL.is_busy("aux"):
+                LANE_POOL.dispatch("aux", "beta-follow", beta_follow, q)
+        else:
+            beta_follow(q)
     if q.get("beta_due"):
         b_force = bool(q.get("beta_force"))
         if async_lanes:

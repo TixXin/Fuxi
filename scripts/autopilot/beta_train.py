@@ -584,6 +584,53 @@ def comment_issues_released(m, tag: str, release_url: str, issue_records: list[d
             m.log(f"Issue #{issue} 通知异常：{e}")
 
 
+def follow_external(m, q: dict, dry: bool = False) -> None:
+    """设置「beta 由别处发」开着时（12-07 总管定：浮屿的 beta 只由 Orca 每小时那条发）：浮汐不发车，
+    看到 origin/main 上出现新的、已正式发布的版本 tag，就把里面带上的自动驾驶修复当成「已随 beta 发出」——
+    Issue 下回复并关闭、浮汐记 released（回群 @ 反馈人），和自己发车时一样。"""
+    logf = os.path.join(m.LOGS, f"beta-follow-{time.strftime('%m%d%H%M')}.log")
+    ensure_clone(m, logf)
+    m.git("fetch", "-q", "--tags", "--force", "origin", timeout=600)
+    m.git("fetch", "-q", "origin", "main", timeout=600)
+    try:
+        tag = last_tag(m)
+    except Skip:
+        return
+    seen = str(q.get("beta_seen_tag") or "")
+    if tag == seen:
+        return
+    rc, out = m.run(["gh", "release", "view", tag, "-R", m.REPO, "--json", "isDraft,url,assets"], timeout=60, logf=logf)
+    try:
+        info = json.loads(out or "{}") if rc == 0 else {}
+    except ValueError:
+        info = {}
+    if rc != 0 or missing_release_assets(info):
+        return    # tag 有了、Release 还没正式发完：下一轮再看
+    url = info.get("url") or f"https://github.com/{m.REPO}/releases/tag/{tag}"
+    fb_items, gh_items, records = [], [], []
+    for rec in q.get("merged") or []:
+        sha = rec.get("sha") or ""
+        if not sha or m.git("merge-base", "--is-ancestor", sha, tag)[0] != 0:
+            continue
+        _, body = m.git("log", "-1", "--format=%B", sha)
+        note = next((t.strip() for lang, t in NOTE_RE.findall(body) if not lang), "")
+        if (rec.get("source") or "feedback") == "github":
+            gh_items.append(rec["id"])
+            issue = int(rec.get("issue") or rec["id"])
+        else:
+            fb_items.append(rec["id"])
+            issue = int(rec.get("issue") or 0)
+        if issue > 0:
+            records.append({"issue": issue, "pr": int(rec.get("pr") or 0), "subject": rec.get("title") or "", "note": note})
+    codes = [f"FB-{i}" for i in fb_items] + [f"GH-{i}" for i in gh_items]
+    m.log(f"别处发了 {tag}" + (f"，带上了 {'、'.join(codes)}" if codes else "，没有带上自动驾驶修复"))
+    if dry:
+        return
+    comment_issues_released(m, tag, url, records, logf)
+    m.api_retry("POST", "/autopilot/beta", {"event": "released", "tag": tag, "prev_tag": seen, "items": fb_items,
+                                            "gh_items": gh_items, "external": True})
+
+
 def run_train(m, q: dict, dry: bool = False, force: bool = False) -> None:
     t0 = time.monotonic()
     logf = os.path.join(m.LOGS, f"beta-{time.strftime('%m%d%H%M')}.log")

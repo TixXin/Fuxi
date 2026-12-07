@@ -1180,5 +1180,84 @@ class RequeueInterruptedTest(unittest.TestCase):
         self.assertEqual([c[1] for c in calls], ["/feedback/70/autopilot"])
 
 
+class BetaFollowTest(unittest.TestCase):
+    """12-07 总管定浮屿的 beta 只由 Orca 发：浮汐看到新版本，带上的修复照样回 issue、关闭、回写 released。"""
+
+    def fake(self, released=True):
+        calls, posts = [], []
+        logs = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, logs, True)
+
+        class FakeM:
+            REPO = "TixXin/Fuyu"
+            LOGS = logs
+
+            @staticmethod
+            def log(_msg):
+                pass
+
+            @staticmethod
+            def git(*args, **kw):
+                calls.append(("git",) + args)
+                if args[0] == "for-each-ref":
+                    return 0, "v0.3.16-beta.10\nv0.3.16-beta.9\n"
+                if args[0] == "merge-base":
+                    return (0, "") if args[2] == "s-in" else (1, "")
+                if args[0] == "log":
+                    return 0, "fix: x\n\nRelease note: 修好了贴顶\nRelease note (en): fixed\n"
+                return 0, ""
+
+            @staticmethod
+            def run(args, timeout=60, logf=None):
+                calls.append(tuple(args))
+                if args[:3] == ["gh", "release", "view"]:
+                    if not released:
+                        return 1, "release not found"
+                    return 0, json.dumps({"isDraft": False, "url": "https://example.invalid/r", "assets": [
+                        {"name": n} for n in ("Fuyu_0.3.16_x64-setup.exe", "Fuyu_aarch64.dmg", "Fuyu.app.tar.gz",
+                                              "Fuyu_x64.msi", "latest.json", "Fuyu_x64-setup.nsis.zip")]})
+                if args[:3] == ["gh", "issue", "view"]:
+                    return 0, json.dumps({"state": "OPEN", "comments": []})
+                return 0, ""
+
+            @staticmethod
+            def api_retry(method, path, body=None):
+                posts.append((path, body))
+                return {"ok": True}
+
+        return FakeM, calls, posts
+
+    def q(self, seen="v0.3.16-beta.9"):
+        return {"beta_follow": True, "beta_seen_tag": seen, "merged": [
+            {"source": "feedback", "id": 80, "issue": 1623, "pr": 1650, "sha": "s-in", "title": "a"},
+            {"source": "feedback", "id": 81, "issue": 1624, "pr": 1651, "sha": "s-out", "title": "b"}]}
+
+    def test_new_tag_comments_issues_and_records_release(self):
+        from unittest import mock
+        m, calls, posts = self.fake()
+        with mock.patch.object(beta_train, "ensure_clone", lambda *a: None), \
+             mock.patch.object(beta_train, "missing_release_assets", lambda info: []):
+            beta_train.follow_external(m, self.q())
+        self.assertIn(("gh", "issue", "close", "1623", "-R", "TixXin/Fuyu", "--reason", "completed"), calls)
+        self.assertFalse(any(c[:4] == ("gh", "issue", "comment", "1624") for c in calls), "不在这个 tag 里的不动")
+        body = next(c[c.index("--body") + 1] for c in calls if c[:4] == ("gh", "issue", "comment", "1623"))
+        self.assertIn("v0.3.16-beta.10", body)
+        self.assertIn("修好了贴顶", body)
+        self.assertEqual(posts, [("/autopilot/beta", {"event": "released", "tag": "v0.3.16-beta.10",
+                                                      "prev_tag": "v0.3.16-beta.9", "items": [80], "gh_items": [],
+                                                      "external": True})])
+
+    def test_seen_or_unpublished_tag_does_nothing(self):
+        from unittest import mock
+        with mock.patch.object(beta_train, "ensure_clone", lambda *a: None):
+            m, calls, posts = self.fake()
+            beta_train.follow_external(m, self.q(seen="v0.3.16-beta.10"))
+            self.assertEqual(posts, [])
+            m, calls, posts = self.fake(released=False)
+            beta_train.follow_external(m, self.q())
+            self.assertEqual(posts, [], "tag 有了、Release 还没发完：下一轮再看")
+            self.assertFalse(any(c[:2] == ("gh", "issue") for c in calls))
+
+
 if __name__ == "__main__":
     unittest.main()

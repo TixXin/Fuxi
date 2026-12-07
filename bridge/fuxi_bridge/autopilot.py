@@ -655,6 +655,7 @@ class Autopilot:
                                "pr": ap.get("pr"), "sha": ap.get("merge_sha", ""), "title": it.get("title", "")})
         health = self.health_metrics(now)
         manual_beta = bool(self.meta.get("manual_beta_due"))
+        follow = bool(self.b.cfg.get("autopilot_beta_follow"))
         idle_ok = bool(
             self.b.cfg.get("autopilot_idle_backlog")
             and mode in FIXING
@@ -669,7 +670,10 @@ class Autopilot:
                 "health": health,
                 "repo": self.repo(),
                 "triage": triage[:5], "work": work[:6], "gh_followup": gh_followup[:5],
-                "beta_due": manual_beta or self.beta_due(now),
+                "beta_due": (manual_beta or self.beta_due(now)) and not follow,
+                "beta_follow": follow,
+                "beta_seen_tag": (self.meta.get("beta_last") or {}).get("tag", "")
+                if (self.meta.get("beta_last") or {}).get("event") == "released" else "",
                 "beta_force": manual_beta,
                 "allow_noted_others": bool(self.b.cfg.get("autopilot_beta_ride_along")),
                 "idle_due": idle_ok,
@@ -791,7 +795,11 @@ class Autopilot:
                                           "duration_sec": dur_sec, "text": text}
                 self._save_meta()
             codes = "、".join([fb.fb_code(i) for i in ids] + [gh_code(i) for i in gh_ids])
-            self.notice(f"🤖 自动 beta {tag} 已发布" + (f"，带上了 {codes}" if codes else "") + (f"\n{text}" if text else ""), now)
+            if body.get("external"):
+                if codes:   # 别处（Orca）发的版本：带上了自动驾驶修复才说
+                    self.notice(f"🤖 浮屿 {tag} 已发布，带上了 {codes}：已回 issue、回群通知反馈人", now)
+            else:
+                self.notice(f"🤖 自动 beta {tag} 已发布" + (f"，带上了 {codes}" if codes else "") + (f"\n{text}" if text else ""), now)
             if ids:
                 self._notify_beta_groups(tag, ids, now)
             self._trigger_post_beta_sync(tag, text, ids, gh_ids)
@@ -970,6 +978,9 @@ class Autopilot:
         now = now or time.time()
         if self.mode() == "off":
             return "自动驾驶已暂停，请先 /autopilot 恢复。"
+        if self.b.cfg.get("autopilot_beta_follow"):
+            return ("现在浮屿的 beta 由别处（Orca 每小时那条）发，浮汐不发车，只在新版本发出后回 issue、回群通知。"
+                    "要浮汐自己发，先 /设置 beta由别处发 关。")
         with self._lock:
             self.meta["manual_beta_due"] = True
             self.meta["manual_beta_at"] = now
@@ -1037,6 +1048,8 @@ class Autopilot:
         tag = (tag or "").strip()
         if not tag or "-" not in tag:
             return []
+        if self.b.cfg.get("autopilot_beta_follow"):
+            return []   # 「beta 由别处发」时由 Mac 按提交是否在这个 tag 里判断，连 issue 回复、关闭一起做，这里不抢
         from .fuyu import _ts
         cut = _ts(at_iso) or now
 

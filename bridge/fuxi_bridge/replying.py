@@ -8,7 +8,7 @@ import os
 import random
 import time
 
-from . import timing
+from . import cards, timing
 from .kernel import KernelError
 from .messages import Message
 from .sending import SendJob
@@ -30,6 +30,29 @@ FUYU_VISION_PROMPT = (
 
 
 class ReplyMixin:
+
+    def _card_reply(self, chat: str, text: str) -> str:
+        """主人助手的长回复先发成分享图风格的卡片，返回还要发的那句结论；画不出、发不出图时原样返回。"""
+        if chat.endswith("@chatroom") or not cards.worthy(text):
+            return text
+        try:
+            png = cards.render(text, "主人助手", time.strftime("%Y-%m-%d %H:%M"), "浮汐 · 私聊", "fuxi-bridge")
+        except Exception as e:
+            log.warning("主人助手长回复画卡片失败，改发文字：%s", e)
+            return text
+        if not png:
+            return text
+        root = getattr(self, "cards_dir", "") or os.path.join(os.environ.get("FUXI_STATE_DIR", "/state"), "cards")
+        try:
+            path = cards.save(root, "owner", png)
+        except OSError as e:
+            log.warning("主人助手卡片存盘失败，改发文字：%s", e)
+            return text
+        job = self.send(SendJob(chat=chat, image=path, source="control"))
+        if not job.ok:
+            log.warning("主人助手卡片发送失败（%s），改发文字：%s", self.name_of(chat), job.error)
+            return text
+        return cards.summary(text) or "（详见上图）"
     def _understand(self, chat: str, batch: list[Message], tr: "timing.Trace") -> None:
         """图片、语音交给内核前先看懂/听懂：「[图片]（图片内容：…）」「[语音 5秒]（语音内容：…）」。
         只处理最后发言人的（_payload 只带这些），每种最多最后三条。任何失败都保留原占位，不影响回复。"""

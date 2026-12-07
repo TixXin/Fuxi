@@ -304,7 +304,7 @@ class HomeWidgetTest(unittest.TestCase):
                 return '{"calls":[{"tool":"list_feedback","args":{"query":"首页"}}],"need_handoff":false}'
             return "1"   # 资料筛选：第 1 段能答
         b.kernel.complete.side_effect = complete
-        p = payload("@浮汐 - Fuxi @煜哥 - tixxin 大佬 自选股 这个插件 能否更新支持一下首页组件添加", sender="wxid_cloud", at=True)
+        p = payload("@浮汐 - Fuxi @煜哥 - tixxin 大佬 自选股 这个插件 能否更新支持一下首页组件添加", sender="wxid_xin", at=True)
         b._assist(G, p)
         ctx = p["fuxi_context"]
         self.assertIn("search_docs（补查文档）", ctx)

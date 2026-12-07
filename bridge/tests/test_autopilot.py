@@ -1524,3 +1524,65 @@ class OwnerDecisionTest(unittest.TestCase):
         b2.autopilot.on_prerelease("v0.3.16-beta.7", at, now=released + 600)
         self.assertIn("浮屿测试版 v0.3.16-beta.7 已发布", [j for j in b2.sent_jobs if j.chat == "g@chatroom"][0].text)
 
+
+
+class OrcaRouteTest(unittest.TestCase):
+    """主人说「交给 orca」：条目改由 Mac 上 Orca 里的 agent 写代码；12-07 FB-80 是手工这么交的。"""
+
+    def test_orca_approval_goes_to_the_orca_queue_not_agy_work(self):
+        b = FakeBridge([item(80)])
+        out = b.autopilot.approve("80", go=True, note="主人说「交给 orca」", route="orca")
+        self.assertIn("交给 Orca", out)
+        ap = b.autopilot.ap(b.feedback.get(80))
+        self.assertEqual((ap["impl_route"], ap["stage"], ap["go"]), ("orca", "approved", True))
+        q = b.autopilot.queue(NOW)
+        self.assertEqual(q["work"], [])
+        self.assertEqual([r["id"] for r in q["orca"]["handoff"]], [80])
+        self.assertTrue(q["orca"]["enabled"])
+        # 路由关了：还没交出去的按普通 /做 走 agy，新的「交给 orca」不接
+        b.cfg.set("autopilot_orca", False)
+        q = b.autopilot.queue(NOW)
+        self.assertEqual([r["id"] for r in q["work"]], [80])
+        self.assertEqual(q["orca"]["handoff"], [])
+        self.assertIn("关着", b.autopilot.approve("80", go=True, note="", route="orca"))
+
+    def test_started_then_pr_joins_the_normal_watch(self):
+        b = FakeBridge([item(80)])
+        b.autopilot.approve("80", go=True, note="", route="orca")
+        b.autopilot.record(80, {"event": "orca_started", "issue": 1623, "branch": "TixXin/fb-80-getwindowsubclass",
+                                "worktree": "repo::/w/fb-80", "name": "fb-80-getwindowsubclass", "agent": "claude",
+                                "session": "s-1", "handle": "term_1"}, now=NOW)
+        it = b.feedback.get(80)
+        ap = b.autopilot.ap(it)
+        self.assertEqual(ap["stage"], "running")
+        self.assertEqual(ap["orca"]["session"], "s-1")
+        self.assertEqual(ap["approved_by"], "owner_command")
+        self.assertEqual(it["claimed_by"], "orca")
+        self.assertIn("交给 Orca 了", b.sent[-1])
+        # 在修时不会因为超过 3 小时被 agy 重新领走，只在 orca.watch 里等 PR
+        q = b.autopilot.queue(NOW + 5 * 3600)
+        self.assertEqual(q["work"], [])
+        self.assertEqual([r["id"] for r in q["orca"]["watch"]], [80])
+        self.assertIn("在 Orca 里", b.autopilot.approve("80", go=True, route="orca"))
+        b.autopilot.record(80, {"event": "pr", "pr": 1630, "url": "https://x/1630", "branch": "TixXin/fb-80-getwindowsubclass",
+                                "reviewed_sha": "abc", "auto_merge": False}, now=NOW + 6 * 3600)
+        q = b.autopilot.queue(NOW + 6 * 3600)
+        self.assertEqual([w["pr"] for w in q["watch"]], [1630])
+        self.assertEqual(q["orca"]["watch"], [])
+
+    def test_fallback_returns_to_agy_and_tells_the_owner(self):
+        b = FakeBridge([item(80)])
+        b.autopilot.approve("80", go=True, note="", route="orca")
+        b.autopilot.record(80, {"event": "orca_fallback", "reason": "找不到 orca 命令"}, now=NOW)
+        ap = b.autopilot.ap(b.feedback.get(80))
+        self.assertIsNone(ap["impl_route"])
+        self.assertEqual((ap["stage"], ap["go"]), ("approved", True))
+        self.assertIn("没交给 Orca：找不到 orca 命令", b.sent[-1])
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW)["work"]], [80])
+
+    def test_plain_go_after_orca_goes_back_to_agy(self):
+        b = FakeBridge([item(80)])
+        b.autopilot.approve("80", go=True, note="", route="orca")
+        b.autopilot.record(80, {"event": "stuck", "reason": "Orca 的 PR 被关了"}, now=NOW)
+        b.autopilot.approve("80", go=True)
+        self.assertIsNone(b.autopilot.ap(b.feedback.get(80))["impl_route"])

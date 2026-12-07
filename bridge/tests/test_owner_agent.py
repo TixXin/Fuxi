@@ -308,6 +308,27 @@ class QuickReplyTest(unittest.TestCase):
             self.assertIn("还没整理成反馈条目", self.a._exec("wxid_owner", "handoff_task", {}))
         self.assertIn("handoff_task", oa.TOOLS)
 
+    def test_hand_to_orca_by_number_last_handoff_or_newest(self):
+        """「建任务 让 orca 做」「交给 orca」：不调模型，按编号 / 最近群求助 / 最新新反馈交给 Orca。"""
+        ap = self.b.autopilot
+        ap.approve.side_effect = lambda ref, go=True, note=None, route="": f"{route}:{ref}"
+        self.assertEqual(self.dm("交给 orca FB-80"), "orca:FB-80")
+        self.assertEqual(self.dm("把 80 交给 Orca 修"), "orca:80")
+        self.assertIn("orca:7", self.dm("交给 orca"))          # 没群求助：最新一条新反馈 FB-7
+        self.b.last_handoff = {"at": time.time() - 60, "chat": "g@chatroom", "sender": "wxid_u1", "name": "群友A",
+                               "q": "日历能加上国际节日吗", "mids": []}
+        out = self.dm("建任务 让 orca 做")
+        self.assertIn("FB-7「日历支持国际节日」：orca:7", out)
+        self.assertIn("orca", ap.approve.call_args.kwargs["note"])
+        # 群里 @ 浮汐说也接
+        self.assertEqual(self.a.maybe_handle("g@chatroom", p("@浮汐 交给 orca 80")), "orca:80")
+        self.b.kernel.complete.assert_not_called()
+        self.assertIn("handoff_orca", oa.TOOLS)
+        self.assertEqual(self.a._exec("wxid_owner", "handoff_orca", {"ref": "GH-1623"}), "orca:GH-1623")
+        self.b.feedback.items[0]["status"] = "known"
+        self.b.last_handoff = {}
+        self.assertIn("最近没有新的群反馈", self.a._handoff_orca())
+
     def test_no_card_falls_through_to_router(self):
         self.b.autopilot.awaiting.return_value = []
         self.b.kernel.complete.return_value = '{"mode":"chat"}'

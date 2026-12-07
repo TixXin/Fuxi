@@ -106,6 +106,32 @@ FB-49「待办每日重复失效」这种有明确预期行为、能写单测的
 - 遵守浮屿规则：不写注释、单文件行数上限、提交正文带 `Release note:` / `Release note (en):`、需要真机的写 `Manual check:`。
 - 超时 40 分钟；超时或放弃写 `AUTOPILOT_NOTES.md` 说明卡在哪。
 
+### ③′ 交给 Orca（主人点名时代替 ③④）
+
+主人私聊或在群里 @ 浮汐说「建任务 让 orca 做」「交给 orca」「把 FB-80 交给 orca 修」（可带 FB-80 / 80 / GH-1623），
+这条就不让 agy 写代码，交给本机 Orca 里的 agent。12-07 FB-80（TixXin/Fuyu#1623）是手工这么交的，现在是正式路由：
+
+- 入口：`owner_agent.ORCA_RE` 不调模型直接接（路由器另有 `handoff_orca` 工具接别的说法）。不带编号时先对最近 6 小时的
+  【浮屿群求助】（`last_handoff`，和「建任务」同一套对条目、当场整理），没有就取最近 3 天最新的一条新反馈。
+- bridge：`approve(ref, route="orca")` 记 `impl_route: "orca"`、stage `approved`、`go=True`、批准来源 `owner_command`；
+  这样的条目不进 `work`，进 `GET /autopilot` 的 `orca.handoff`。设置「交给Orca」（`autopilot_orca`，默认开）关掉时
+  「交给 orca」不接，已排着还没交出去的按普通 `/做` 走 agy。之后主人再回普通的「做 N」就改回 agy 路线。
+- Mac 守护进程（`orca_route.handoff`）：开 issue（`POST /feedback/N/issue`）→
+  `orca worktree create --repo id:<浮屿仓库> --name fb-N-<英文短语> --no-parent --agent <默认 agent> --reference <issue url> --prompt <prompts/orca.md>`
+  → 回写 `orca_started`（worktree id、路径、分支、agent、终端 handle、Orca session id）。bridge 把条目记成 `running`、
+  反馈 claim 给 `orca`，私聊主人一句进展。这次批准之后 Orca 里已经有 `fb-N-*` 工作区（上次回写没成）就接着用，不再开一个；之前几轮留下的旧工作区不算，重开一个。
+  浮屿仓库按 `AUTOPILOT_ORCA_REPO`（默认 `~/Desktop/projects/Fuyu`）在 `orca repo list` 里找，agent 用 `orca agent installed` 里的默认。
+- 任务说明（`prompts/orca.md`）固定：PR 正文写「修复 #N」，不写 Fixes / Closes；不合并、不开自动合并；不在 issue 下评论、
+  不改状态和标签；不碰 Fuxi；不碰 `/Users/tixxin/Desktop/projects/Fuyu` 主检出；不改禁区；提交里写中英文 `Release note:` 行。
+- Orca 不可用（没有 `orca` 命令、Orca 没开 / CLI 报错、找不到浮屿仓库或 agent、任务说明没送到 agent）：回写 `orca_fallback`，
+  bridge 清掉 `impl_route` 退回 agy 路线，并私聊主人「没交给 Orca：原因，已改走 agy」。
+- 等 PR（`orca_route.ready`）：每轮 `gh pr list --state all` 按 Orca 报的分支或 `<前缀>/fb-N-*` 找；交出去之前就被关掉的旧 PR 不算。
+  头提交连续 10 分钟不变才接手（agent 可能还在推）；24 小时还没 PR、或 PR 被关了，回写 `stuck` 让主人去 Orca 看。
+- 接回（`orca_route.adopt`，aux 车道）：把分支拉进推送用克隆，和自动驾驶自己出的 PR 一样走 ⑤ 交叉审查 → ⑥ 合并条件 →
+  决策 agent 判合并 → 开自动合并或等你，回写 `pr`（带分支）。审查没过、改到禁区、缺 Release note 的记成合并保持，等你回「合并」。
+  之后的合并保持、`/别合`、修 CI、解冲突（`item_branch` 认 Orca 的分支）、发 beta、回群 @ 反馈人都照原来的走。
+  自动驾驶不在本机替 Orca 的 PR 跑门禁，合并靠 CI 全过把关。
+
 ### ④ 自测
 
 守护进程（不是 agent）在 worktree 里跑：`pnpm test:changed`，按改动范围补 `pnpm check`、`pnpm heavy -- cargo test`、
@@ -245,11 +271,13 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 | `autopilot_auto_yank`（坏测试版自动撤回） | `True` | 自动 Beta 发版 48h 内 ≥ 2 位独立用户报崩溃且经决策核实时，自动回退 `beta-channel/latest.json` 并降档 `pr` |
 | `autopilot_urgent_beta`（严重崩溃加急发beta） | `True` | `severity=high` 且决策标记 `urgent_beta` 的修复合入后（距上班 ≥ 3h）立即发加急止血车 |
 | `autopilot_nightly_review_time`（夜间复盘时间） | `03:30` | 每日自动复盘返工与卡死案例并提交 `LESSONS.md` / `IMPOSSIBLE.md` 更新 PR 的时间 |
+| `autopilot_orca`（交给Orca） | `True` | 主人说「交给 orca」时改由 Mac 上 Orca 里的 agent 写代码（见 ③′）；关掉后不接这句，只走 agy |
 | `autopilot_deny_paths`（自动修复禁区） | `.github/`、`scripts/release/`、capabilities、`tauri.conf.json`、依赖清单、`updater`、`plugin_kernel/` | 分诊涉及或 diff 碰到就不自动修 |
 
 模型不进 settings（Mac 端部署项）：环境变量 `AUTOPILOT_TRIAGE_MODEL`（默认 `gemini-4-neon-high`）、
 `AUTOPILOT_IMPL_MODEL`（默认 `gemini-4-carbon-high`）、`AUTOPILOT_REVIEW_MODEL`（空 = claude 默认模型）。
 隧道和 API 口令沿用 `~/.fuxi-agent/.env`。
+Orca 路由的部署项同样是 Mac 端环境变量：`AUTOPILOT_ORCA`（orca 命令，默认 `orca`）、`AUTOPILOT_ORCA_REPO`（浮屿在 Orca 里的仓库路径）。
 
 ## 六、主人能做什么（私聊）
 
@@ -266,6 +294,7 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
     按 PR 现在的做法就回「/做 N 就按这个 PR 改主程序」，想改成插件就先在 GitHub 关掉 PR 再 `/做 N`。
   - PR 被关了再 `/做 N` 是重做：从 main 重写（不复用 Mac 工作区里那份旧提交），旧的补充说明也不再沿用，没带新说明就按分诊路线写。
 - `/发beta`（`/shipbeta`）：立即排入一班自动 beta 发车（60 秒内由 Mac 守护进程启动打包发布）。私聊说「发 beta」也行（先出确认）；你手动发的不受「main 上有不是自动驾驶的提交」这条限制。
+- 「建任务 让 orca 做」「交给 orca [编号]」（私聊，或群里 @ 浮汐）：这条交给本机 Orca 里的 agent 修，后面审查、合并、发版通知照常（见 ③′）。
 - 私聊短回复不用带斜杠：「做」「开工」「按你推荐来」/「别做」「跳过」对应一天内唯一一张等你回的分诊卡（有好几张就列出来让你挑；也可以「做 56」「别做 #1516」）；「合并」对应最近一条 PR 通知。
 - Mac 远程会话开着时，上面这些短回复、「发 beta」和待确认的「好 / 取消」照样由浮汐自己处理；只有比会话最近一次回话还早的卡片和通知，才把「按你推荐来」「合并」让给会话。
 - 会话开着时私聊不再一律转给它，只有这几种直接转：点名会话（「#R5」「#r5」「R5」开头或句中都行）、「停一下」「退出 agent」、
@@ -318,6 +347,7 @@ gh 登录态、到机房的 SSH。被注入的 agent 如果能读到私钥，就
 | 文件 | 内容 |
 |---|---|
 | `scripts/autopilot/fuxi-autopilot.py` | Mac 守护进程：轮询、分诊、闸门、修复、测试、机械 Red Check、bundle 取回、审查、沙盒自动 Rebase、推分支开 PR；`nightly` / `retry-impossible` / `install` |
+| `scripts/autopilot/orca_route.py` | 「交给 Orca」：开 issue、`orca worktree create` 交出去、按分支等 PR、接回审查和合并；任务说明模板 `prompts/orca.md` |
 | `scripts/autopilot/beta_train.py` | 自动 Beta 发版车次、双源更新清单核验、坏测试版秒级撤回（`yank_beta`）、Bark 紧急推送、正式版自动毕业关单 |
 | `scripts/autopilot/visual_diff.py` | UI 改动回归页 Before/After 截图拼图、上传 `feedback-assets`、提取修改符号全仓调用点与 `contracts.md` 契约切片 |
 | `scripts/autopilot/nightly.py` | 凌晨 03:30 夜审复盘、自动更新 `LESSONS.md`（`Seen N×` 递增）与 `IMPOSSIBLE.md` 并提纯文档 PR |

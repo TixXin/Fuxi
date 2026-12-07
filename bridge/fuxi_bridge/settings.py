@@ -151,6 +151,9 @@ ITEMS: list[Item] = [
          min=0, max=100),
     Item("autopilot_gh_author_daily_cap", "单账号日自动修复上限", "int", 1,
          "同一个外部 GitHub 账号每天最多自动开工修几条（超出的改为先问你，防刷单耗尽额度）；0 = 不单独限制", min=0, max=20),
+    Item("autopilot_orca", "交给Orca", "bool", True,
+         "主人说「交给 orca」时，这条反馈改由 Mac 上 Orca 里的 agent 写代码：自动驾驶开 issue、在 Orca 起工作区交出去，"
+         "出了 PR 照常审查、合并、发 beta 回群；关掉后「交给 orca」不再接，只走自动驾驶自己的 agy 路线"),
     Item("autopilot_github_issues", "自动处理仓库issue", "bool", True,
          "把浮屿 GitHub 仓库里别人直接提的新 issue（排除仓库主人自己提的、微信群开的、带 wontfix/invalid/autopilot-skip 标签的）也纳入自动驾驶队列"),
     Item("autopilot_beta_follow", "beta由别处发", "bool", False,

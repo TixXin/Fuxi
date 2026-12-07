@@ -7,9 +7,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import random
 import re
+import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -262,17 +265,55 @@ class NightOffline:
     """夜间下线（设置「夜间下线」，如 02:00-06:00）：时段开始时退出微信登录，结束时点「进入微信」登回来。
 
     每晚只退一次：时段里有人手动登回来就不再退。时段里不自动重登、不定时重登，
-    微信不在线也不算问题（不告警）。退出没成功 10 分钟后再试，每晚最多 3 次。"""
+    微信不在线也不算问题（不告警）。退出没成功 10 分钟后再试，每晚最多 3 次。
+
+    微信退出登录几个小时后，「进入微信」就要在手机上确认或扫码（定时重登退 5 秒没事）。所以时段结束
+    GRACE 秒后还没登上，就当登不回来：清空「夜间下线」这一项（夜里不再退），等微信登回来私聊主人。"""
 
     MAX_TRIES = 3
+    GRACE = 300   # 自己登回来最多一两分钟（进入微信等 60 秒、再加自动重登一轮）
 
-    def __init__(self):
+    def __init__(self, path: str = ""):
+        self.path = path                      # 落盘：重启后还知道「这一晚是我们退的」、在不在等它登回来
         self.done_for: float | None = None   # 哪一晚（时段开始时间）已经退过了
         self.tries_for: float | None = None
         self.tries = 0
         self.retry_at = 0.0
         self.inside = False
         self.job: SendJob | None = None
+        self.login_res = ""                   # 时段结束时「进入微信」的结果
+        self._lk = threading.Lock()
+        # logged_out：我们退出登录的那一晚（时段开始时间）；spec：当时的时段设置；
+        # end_at：时段结束、在等它自己登回来；login_res：那时「进入微信」的结果；notice：登不回来，等微信登上后私聊主人
+        self.st: dict = self._load()
+
+    def _load(self) -> dict:
+        if self.path:
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    d = json.load(f)
+                return d if isinstance(d, dict) else {}
+            except (OSError, ValueError):
+                pass
+        return {}
+
+    def _save(self, **kw) -> None:
+        """改几项并落盘；值为 None 表示删掉这一项。"""
+        with self._lk:
+            for k, v in kw.items():
+                if v is None:
+                    self.st.pop(k, None)
+                else:
+                    self.st[k] = v
+            if not self.path:
+                return
+            try:
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.st, f, ensure_ascii=False)
+                os.replace(tmp, self.path)
+            except OSError as e:
+                log.warning("保存夜间下线状态失败：%s", e)
 
     @property
     def busy(self) -> bool:
@@ -285,11 +326,17 @@ class NightOffline:
         now = time.time() if now is None else now
         start = window_start(b.cfg.get("night_offline") or "", now)
         if start is None:
-            if self.inside:
+            if self.inside or self.st.get("logged_out"):   # 重启后已经过了时段：照样登回来、看结果
                 self.inside = False
                 log.warning("夜间下线结束，进入微信")
-                if not self.busy and b.sender.window_state() == "login":
+                state = b.sender.window_state()
+                if not self.busy and state == "login":
+                    self.login_res = ""
                     self.job = b.enqueue(SendJob(chat="", source="gui", verify=False, action=lambda: self._login(b)))
+                if self.st.get("logged_out") and state != "ok":
+                    self._save(end_at=now)   # 是我们退的：看它能不能自己登回来
+                self._save(logged_out=None)
+            self._check_back(b, now)
             return
         if not self.inside:
             self.inside = True
@@ -309,6 +356,7 @@ class NightOffline:
         res = logout_only(b.sender)
         if res == "ok":
             self.done_for = start
+            self._save(logged_out=start, spec=b.cfg.get("night_offline") or "", end_at=None, login_res=None)
             log.warning("夜间下线：已退出微信登录")
         else:
             self.tries += 1
@@ -318,9 +366,49 @@ class NightOffline:
 
     def _login(self, b: "Bridge") -> str:
         res = login_only(b.sender)
+        self.login_res = res
+        self._save(login_res=res)
         if res == "ok":
             log.warning("夜间下线结束：已重新登录")
             b._last_wx_state = "login"   # 下一轮 _relogin_tick 重扫数据库密钥
         else:
             log.warning("夜间下线结束，登回来没成：%s（交给自动重登和告警）", res)
         return res
+
+    def _check_back(self, b: "Bridge", now: float) -> None:
+        """时段结束后：GRACE 内自己登回来就好；登不回来就关掉夜间下线，等微信登上再私聊主人。"""
+        end, notice = self.st.get("end_at"), self.st.get("notice")
+        if not end and not notice:
+            return
+        state = b.sender.window_state()
+        if end:
+            if state == "ok" and now - end <= self.GRACE:
+                log.warning("夜间下线：微信自己登回来了")
+                self._save(end_at=None, login_res=None)
+            elif now - end > self.GRACE and not self.busy:
+                self._give_up(b, end, now)
+                notice = self.st.get("notice")
+        if notice and state == "ok":
+            b.notify_owner(self._owner_text(notice, now))
+            self._save(notice=None)
+
+    def _give_up(self, b: "Bridge", end: float, now: float) -> None:
+        spec = self.st.get("spec") or ""
+        why = self.login_res or self.st.get("login_res") or "进入微信后没登上"
+        if spec and (b.cfg.get("night_offline") or "") == spec:
+            b.cfg.set("night_offline", "")
+            log.warning("夜间下线结束 %d 分钟了微信还没登回来（%s），要手机确认或扫码：已关掉夜间下线（原来 %s），"
+                        "微信登上后私聊主人", (now - end) // 60, why, spec)
+            self._save(end_at=None, login_res=None, notice={"end_at": end, "spec": spec, "why": why})
+        else:   # 主人这期间改过设置：不动它，也不用再说
+            log.warning("夜间下线结束 %d 分钟了微信还没登回来（%s）；设置已经改过，不再关", (now - end) // 60, why)
+            self._save(end_at=None, login_res=None)
+
+    @staticmethod
+    def _owner_text(notice: dict, now: float) -> str:
+        spec = notice.get("spec") or ""
+        late = max(0, int((now - float(notice.get("end_at") or now)) // 60))
+        back = time.strftime("%H:%M", time.localtime(now))
+        return (f"夜间下线（{spec}）结束时微信没能自己登回来：退出登录几个小时后再「进入微信」，"
+                f"微信要在手机上确认或扫码（{notice.get('why') or ''}）。{back} 才登上，比计划多离线了 {late} 分钟。\n"
+                f"已自动关掉夜间下线，夜里不再退出登录。确实还要开：/设置 夜间下线 {spec}")

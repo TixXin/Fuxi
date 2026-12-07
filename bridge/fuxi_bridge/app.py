@@ -118,7 +118,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupWorkMixin):
         self.outage = outage.OutageCatchup()          # 掉线恢复、解除熔断后补回没回的消息
         # 正常轮询当过期跳过的消息（msg_id → 记下的时间）：异常补回时这些一定没回过，不因为浮汐后来在群里发了别的（欢迎新人、更新公告）就当成回过了
         self.stale_skipped: dict[str, float] = {}
-        self.night = relogin.NightOffline()           # 夜间下线（设置「夜间下线」）
+        self.night = relogin.NightOffline(os.path.join(state, "night_offline.json"))   # 夜间下线（设置「夜间下线」）
         self.care = care.Care(self, os.path.join(state, "care.json"))
         self.kernel_data = env.get("FUXI_KERNEL_DATA", "/kernel-data")  # 内核 data 卷（只读）挂在这里
         self.images = images.Images(os.path.dirname(os.path.normpath(self.db_root)), self.self_wxid,

@@ -286,6 +286,96 @@ class NightOfflineTest(unittest.TestCase):
         c.tick(b, now=100)
         self.assertEqual(b.jobs, [])                # 定时重登也不动
 
+    def _night_out(self, n, b, res="在等手机确认"):
+        """02:00 退出、06:00 点进入微信，结果是 res；返回 06:00 那个登录任务的结果。"""
+        b.cfg.set("night_offline", "02:00-06:00")
+        n.tick(b, now=at(29, 2))
+        with mock.patch("fuxi_bridge.relogin.logout_only", return_value="ok"):
+            finish(b.jobs[-1])
+        b.sender.window_state.return_value = "login"
+        n.tick(b, now=at(29, 6))
+        with mock.patch("fuxi_bridge.relogin.login_only", return_value=res):
+            return finish(b.jobs[-1])
+
+    def test_needs_phone_after_night_turns_it_off_and_tells_owner(self):
+        b = bridge()
+        b.notify_owner = mock.Mock()
+        n = relogin.NightOffline()
+        self._night_out(n, b)
+        n.tick(b, now=at(29, 6, 3))
+        self.assertEqual(b.cfg.get("night_offline"), "02:00-06:00")   # 还在等它自己登回来
+        n.tick(b, now=at(29, 6, 6))
+        self.assertEqual(b.cfg.get("night_offline"), "")              # 登不回来：夜里不再退
+        b.notify_owner.assert_not_called()                            # 微信还没登上，私聊发不出去
+        n.tick(b, now=at(29, 9))
+        b.notify_owner.assert_not_called()
+        b.sender.window_state.return_value = "ok"                     # 主人扫码登上了
+        n.tick(b, now=at(29, 10, 5))
+        b.notify_owner.assert_called_once()
+        text = b.notify_owner.call_args[0][0]
+        for part in ("02:00-06:00", "10:05", "245 分钟", "在等手机确认", "/设置 夜间下线 02:00-06:00"):
+            self.assertIn(part, text)
+        n.tick(b, now=at(29, 10, 6))
+        b.notify_owner.assert_called_once()
+        jobs = len(b.jobs)
+        n.tick(b, now=at(30, 2))
+        self.assertEqual(len(b.jobs), jobs)                           # 第二晚不再退出
+
+    def test_back_by_itself_keeps_night_offline(self):
+        b = bridge()
+        b.notify_owner = mock.Mock()
+        n = relogin.NightOffline()
+        self.assertEqual(self._night_out(n, b, res="ok"), "ok")
+        b.sender.window_state.return_value = "ok"
+        n.tick(b, now=at(29, 6, 1))
+        n.tick(b, now=at(29, 7))
+        self.assertEqual(b.cfg.get("night_offline"), "02:00-06:00")
+        self.assertNotIn("end_at", n.st)
+        b.notify_owner.assert_not_called()
+
+    def test_owner_changed_setting_is_left_alone(self):
+        b = bridge()
+        b.notify_owner = mock.Mock()
+        n = relogin.NightOffline()
+        self._night_out(n, b)
+        b.cfg.set("night_offline", "03:00-05:00")
+        n.tick(b, now=at(29, 6, 6))
+        self.assertEqual(b.cfg.get("night_offline"), "03:00-05:00")
+        b.sender.window_state.return_value = "ok"
+        n.tick(b, now=at(29, 8))
+        b.notify_owner.assert_not_called()
+
+    def test_not_our_logout_is_not_blamed(self):
+        b = bridge()
+        b.notify_owner = mock.Mock()
+        b.cfg.set("night_offline", "02:00-06:00")
+        b.sender.window_state.return_value = "login"   # 时段开始前就掉线了
+        n = relogin.NightOffline()
+        n.tick(b, now=at(29, 2))
+        n.tick(b, now=at(29, 6))
+        n.tick(b, now=at(29, 7))
+        self.assertEqual(b.cfg.get("night_offline"), "02:00-06:00")
+
+    def test_restart_after_window_still_checks(self):
+        path = os.path.join(tempfile.mkdtemp(), "night.json")
+        b = bridge()
+        b.notify_owner = mock.Mock()
+        b.cfg.set("night_offline", "02:00-06:00")
+        n = relogin.NightOffline(path)
+        n.tick(b, now=at(29, 2))
+        with mock.patch("fuxi_bridge.relogin.logout_only", return_value="ok"):
+            finish(b.jobs[-1])
+        b.sender.window_state.return_value = "login"
+        n = relogin.NightOffline(path)                 # 桥接夜里重启，06:10 才起来
+        n.tick(b, now=at(29, 6, 10))
+        self.assertEqual(len(b.jobs), 2)               # 照样点进入微信
+        with mock.patch("fuxi_bridge.relogin.login_only", return_value="要扫码登录"):
+            finish(b.jobs[-1])
+        n = relogin.NightOffline(path)                 # 又重启一次
+        n.tick(b, now=at(29, 6, 20))
+        self.assertEqual(b.cfg.get("night_offline"), "")
+        self.assertEqual(n.st["notice"]["why"], "要扫码登录")
+
     def test_no_alert_for_planned_offline(self):
         import time as _t
         b = bridge()

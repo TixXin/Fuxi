@@ -112,6 +112,12 @@ FB-49「待办每日重复失效」这种有明确预期行为、能写单测的
 `pnpm test:regression <相关页>`。改了界面的，把回归页前后截图贴进 PR。挂了允许 agent 修一轮，再挂就 `claude-stuck`。
 Rust 构建重：只在接电源时跑（`pmset -g batt`），同一时间只跑一个任务。
 
+本机检查限核（主人常开着开发版浮屿，检查不能把核占满）：`pnpm check`、`test:changed`、回归、clippy 都走 `check_auto`——
+两条车道同一时间只跑一条反馈的检查；起跑前 CPU 空闲不到 30% 先等（最多 15 分钟，到点照跑）；命令带 `nice 10`；
+`node --test` 并发压到 3（`/Users/Shared/fuxi-autopilot/cpucap` 里的 node 垫片管 `pnpm run test`，`NODE_OPTIONS` 预加载管脚本里
+用 `process.execPath` 起的），`CARGO_BUILD_JOBS=3`、回归页浏览器最多 2 个。不用 `taskpolicy -b`：后台策略会节流计时器，
+回归页会抖。并发数可用 plist 环境变量 `AUTOPILOT_CHECK_JOBS` 调。
+
 ### ⑤ 交叉审查
 
 换一个模型只读审 diff（写的是 Gemini 就让 Claude 审，反之亦然），对照分诊的验收标准，输出 `approve / request_changes / reject`

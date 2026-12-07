@@ -324,6 +324,114 @@ def as_auto(args: list[str], cwd: str | None = None, **kw) -> tuple[int, str]:
     return run(head + args, cwd="/", **kw)
 
 
+# ---------- 本机检查限核 ----------
+# 用户常开着开发版浮屿干活，自动任务的 pnpm check / test:changed / 回归 / clippy 不能把核占满：
+# 同一时间只跑一条反馈的检查；CPU 忙就先等；nice 10 让着前台；node --test、cargo 压到 CHECK_JOBS 路，
+# 回归页浏览器最多 CHECK_BROWSERS 个。全在这边做，不改浮屿仓库的脚本。
+# 不用 taskpolicy -b：后台策略会节流计时器和 I/O，正是 plist 里 ProcessType=Interactive 要避开的回归页抖动。
+CHECK_JOBS = int(os.environ.get("AUTOPILOT_CHECK_JOBS", "3"))
+CHECK_BROWSERS = 2
+CHECK_MIN_IDLE = 30            # 起检查前 CPU 空闲低于这个百分比就先等
+CHECK_WAIT_MAX = 15 * 60       # 最多等这么久，到点照跑（已经限了并发、降了优先级）
+CHECK_LOCK = threading.Lock()
+CPUCAP_DIR = os.path.join(SHARED, "cpucap")
+_CHECK_NOTED = False
+
+NODE_SHIM = """#!/bin/sh
+# 浮汐自动任务跑检查时垫在 PATH 最前：node --test 没给并发就补上，免得一口气占满所有核。
+self_dir=$(cd "$(dirname "$0")" && pwd)
+real=
+IFS=:
+for d in $PATH; do
+  [ "$d" = "$self_dir" ] && continue
+  [ -x "$d/node" ] && { real="$d/node"; break; }
+done
+unset IFS
+[ -n "$real" ] || { echo "node shim: PATH 里找不到 node" >&2; exit 127; }
+case " $* " in
+  *" --test-concurrency"*) ;;
+  *" --test "*) exec "$real" --test-concurrency="${FUXI_TEST_CONCURRENCY:-3}" "$@" ;;
+esac
+exec "$real" "$@"
+"""
+
+NODE_PRELOAD = """// 浮汐自动任务跑检查时经 NODE_OPTIONS 预加载：脚本里再用 process.execPath 起 node --test 时补上并发上限。
+const cp = require("node:child_process");
+const n = process.env.FUXI_TEST_CONCURRENCY || "3";
+const wrap = (fn) => function (cmd, args, ...rest) {
+  if (Array.isArray(args) && args.includes("--test") && /(^|[\\\\/])node(\\.exe)?$/.test(String(cmd))
+      && !args.some((a) => String(a).startsWith("--test-concurrency"))) {
+    args = [`--test-concurrency=${n}`, ...args];
+  }
+  return fn.call(this, cmd, args, ...rest);
+};
+cp.spawn = wrap(cp.spawn);
+cp.spawnSync = wrap(cp.spawnSync);
+require("node:module").syncBuiltinESMExports();
+"""
+
+
+def _write_if_changed(path: str, text: str, mode: int) -> None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return
+    except OSError:
+        pass
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def check_env() -> list[str]:
+    """检查命令前缀：env 限并发 + nice。垫片写不出来就不碰 node，绝不因此让检查跑不起来。"""
+    env = [f"CARGO_BUILD_JOBS={CHECK_JOBS}", f"FUYU_HEAVY_BROWSERS={CHECK_BROWSERS}", "FUYU_HEAVY_SLOTS=1",
+           f"FUXI_TEST_CONCURRENCY={CHECK_JOBS}"]
+    try:
+        os.makedirs(os.path.join(CPUCAP_DIR, "bin"), exist_ok=True)
+        _write_if_changed(os.path.join(CPUCAP_DIR, "bin", "node"), NODE_SHIM, 0o755)
+        _write_if_changed(os.path.join(CPUCAP_DIR, "node-cap.cjs"), NODE_PRELOAD, 0o644)
+        env += [f"PATH={CPUCAP_DIR}/bin:{AUTO_PATH}", f"NODE_OPTIONS=--require={CPUCAP_DIR}/node-cap.cjs"]
+    except OSError as e:
+        log(f"写 node 并发垫片失败（{e}），这次 node --test 不限并发")
+    return ["env", *env, "nice", "-n", "10"]
+
+
+def cpu_idle_pct() -> float | None:
+    rc, out = run(["top", "-l", "2", "-n", "0", "-s", "1"], timeout=20)
+    m = re.findall(r"CPU usage:.*?([\d.]+)% idle", out or "")
+    return float(m[-1]) if rc == 0 and m else None
+
+
+def wait_for_cpu(label: str) -> None:
+    start, said = time.time(), False
+    while time.time() - start < CHECK_WAIT_MAX:
+        idle = cpu_idle_pct()
+        if idle is None or idle >= CHECK_MIN_IDLE:
+            if said:
+                log(f"CPU 空闲回到 {idle:.0f}%，开始{label}" if idle is not None else f"开始{label}")
+            return
+        if not said:
+            log(f"机器正忙（CPU 空闲 {idle:.0f}%），{label}先等空闲到 {CHECK_MIN_IDLE}% 再跑，最多等 {CHECK_WAIT_MAX // 60} 分钟")
+            said = True
+        time.sleep(30)
+    log(f"等了 {CHECK_WAIT_MAX // 60} 分钟 CPU 还是忙，{label}照跑（后台优先级）")
+
+
+def check_auto(args: list[str], cwd: str | None = None, label: str = "", **kw) -> tuple[int, str]:
+    """跑重检查：同一时间只一条、CPU 忙先等、nice + 并发上限。"""
+    global _CHECK_NOTED
+    with CHECK_LOCK:
+        wait_for_cpu(label or "本机检查")
+        if not _CHECK_NOTED:
+            _CHECK_NOTED = True
+            log(f"本机检查限核：nice 10，node 测试并发 {CHECK_JOBS}、cargo {CHECK_JOBS} 路、回归浏览器 {CHECK_BROWSERS} 个，"
+                "同一时间只跑一条反馈的检查")
+        return as_auto(check_env() + args, cwd=cwd, **kw)
+
+
 def git(*args: str, cwd: str | None = None, logf: str | None = None, timeout: float = 300) -> tuple[int, str]:
     return run(["git", *args], cwd=cwd or PUSH_CLONE, logf=logf, timeout=timeout)
 
@@ -1555,7 +1663,7 @@ def pick_targeted_regression_pages(wt: str, files: list[str], logf: str,
 
 
 def run_regression_with_deflake(wt: str, cmd: list[str], label: str, logf: str) -> tuple[bool, str]:
-    rc2, out2 = as_auto(cmd, cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
+    rc2, out2 = check_auto(cmd, cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
     if rc2 == 0:
         return True, out2
     flake_pages = extract_only_regression_flakes(out2)
@@ -1564,7 +1672,7 @@ def run_regression_with_deflake(wt: str, cmd: list[str], label: str, logf: str) 
         last_re_out = out2
         for attempt in (1, 2, 3):
             log(f"检测到 {len(remaining)} 个回归页未通过（{'、'.join(remaining)}），第 {attempt}/3 次 --jobs 1 单跑消抖复核")
-            rc_re, out_re = as_auto(
+            rc_re, out_re = check_auto(
                 ["pnpm", "heavy", "--label", "test:regression", "--", "node", "scripts/run-regression.mjs",
                  "--jobs", "1", *remaining],
                 cwd=wt, timeout=600, logf=logf, on_line=live_line,
@@ -1587,7 +1695,7 @@ def _run_rust_clippy_if_needed(wt: str, touched: list[str], logf: str) -> tuple[
         log(f"改动涉及 src-tauri/，但电量低于 {CLIPPY_MIN_BATTERY}% 且没插电，这轮跳过 cargo clippy（CI 会再查）")
     if any(f.startswith("src-tauri/") for f in touched) and clippy_power_ok():
         log("改动涉及 src-tauri/，跑 cargo clippy --all-targets -- -D warnings")
-        rc3, out3 = as_auto(
+        rc3, out3 = check_auto(
             ["pnpm", "heavy", "--label", "autopilot-cargo", "--", "cargo", "clippy", "--all-targets",
              "--manifest-path", "src-tauri/Cargo.toml", "--", "-D", "warnings"],
             cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line,
@@ -1601,7 +1709,7 @@ def _run_rust_clippy_if_needed(wt: str, touched: list[str], logf: str) -> tuple[
 def run_inner_gate(wt: str, logf: str) -> tuple[bool, str, bool]:
     """Tier-1 分层极速门禁：跑全量 pnpm check + 核心定向回归页 + cargo clippy；返回 (通过?, 摘要, 是否已跑完全量关联回归)。"""
     log("跑全套静态检查与单测：pnpm check")
-    rc1, out1 = as_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
+    rc1, out1 = check_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
     if rc1 != 0:
         return False, f"[pnpm check 没过]\n{summarize_test_failures(out1)}", False
     touched = changed_files_in_wt(wt, logf)
@@ -1631,7 +1739,7 @@ def run_inner_gate(wt: str, logf: str) -> tuple[bool, str, bool]:
 def run_tests(wt: str, logf: str) -> tuple[bool, str]:
     """对齐浮屿全量门禁：先跑 pnpm check，再跑全量 test:changed，碰 Rust 且插电再跑 cargo clippy。"""
     log("跑全套静态检查与单测：pnpm check")
-    rc1, out1 = as_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
+    rc1, out1 = check_auto(["pnpm", "check"], cwd=wt, timeout=TEST_TIMEOUT, logf=logf, on_line=live_line)
     if rc1 != 0:
         return False, f"[pnpm check 没过]\n{summarize_test_failures(out1)}"
     log("跑变更关联测试：pnpm test:changed --since origin/main")

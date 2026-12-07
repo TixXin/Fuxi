@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -866,6 +867,95 @@ class ClippyPowerTest(unittest.TestCase):
             self.assertTrue(DAEMON.clippy_power_ok())
         with mock.patch.object(DAEMON, "run", return_value=(0, out_b.format(12))):
             self.assertFalse(DAEMON.clippy_power_ok())
+
+
+class CheckCpuCapTest(unittest.TestCase):
+    """自动任务的本机检查不能占满所有核：nice + node --test 并发上限 + CPU 忙先等 + 同一时间只一条。"""
+
+    def setUp(self):
+        from unittest import mock
+        self.tmp = tempfile.mkdtemp()
+        self.p = mock.patch.object(DAEMON, "CPUCAP_DIR", os.path.join(self.tmp, "cpucap"))
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+
+    def test_prefix_lowers_priority_and_caps_jobs(self):
+        pre = DAEMON.check_env()
+        self.assertEqual(pre[0], "env")
+        self.assertEqual(pre[-3:], ["nice", "-n", "10"])
+        self.assertIn(f"FUXI_TEST_CONCURRENCY={DAEMON.CHECK_JOBS}", pre)
+        self.assertIn(f"CARGO_BUILD_JOBS={DAEMON.CHECK_JOBS}", pre)
+        self.assertIn(f"PATH={DAEMON.CPUCAP_DIR}/bin:{DAEMON.AUTO_PATH}", pre)
+        self.assertTrue(os.access(os.path.join(DAEMON.CPUCAP_DIR, "bin", "node"), os.X_OK))
+
+    def test_node_shim_adds_concurrency_only_for_test_runs(self):
+        DAEMON.check_env()
+        fake = os.path.join(self.tmp, "fake")
+        os.makedirs(fake)
+        with open(os.path.join(fake, "node"), "w") as f:
+            f.write('#!/bin/sh\necho "$@"\n')
+        os.chmod(os.path.join(fake, "node"), 0o755)
+        env = {"PATH": f"{DAEMON.CPUCAP_DIR}/bin:{fake}:/usr/bin:/bin", "FUXI_TEST_CONCURRENCY": "2"}
+
+        def shim(*args):
+            return subprocess.run(["node", *args], env=env, capture_output=True, text=True).stdout.strip()
+
+        self.assertEqual(shim("--test", "tests/**/*.test.mjs"), "--test-concurrency=2 --test tests/**/*.test.mjs")
+        self.assertEqual(shim("scripts/a.mjs", "x"), "scripts/a.mjs x")
+        self.assertEqual(shim("--test-concurrency=1", "--test", "t"), "--test-concurrency=1 --test t")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_preload_caps_node_test_spawned_by_scripts(self):
+        DAEMON.check_env()
+        d = os.path.join(self.tmp, "t")
+        os.makedirs(d)
+        out = os.path.join(self.tmp, "spans")
+        for i in range(4):
+            with open(os.path.join(d, f"a{i}.test.mjs"), "w") as f:
+                f.write("import {test} from 'node:test'; import fs from 'node:fs';\n"
+                        "test('x', async () => { const a = Date.now(); await new Promise((r) => setTimeout(r, 600));"
+                        " fs.appendFileSync(process.env.OUT, `${a} ${Date.now()}\\n`); });\n")
+        script = "const {spawnSync} = require('node:child_process');" \
+                 f"process.exit(spawnSync(process.execPath, ['--test', {json.dumps(d)}]).status ?? 1);"
+        env = {**os.environ, "OUT": out, "FUXI_TEST_CONCURRENCY": "2",
+               "NODE_OPTIONS": f"--require={DAEMON.CPUCAP_DIR}/node-cap.cjs"}
+        self.assertEqual(subprocess.run(["node", "-e", script], env=env).returncode, 0)
+        ev = []
+        with open(out) as f:
+            for line in f:
+                a, b = map(int, line.split())
+                ev += [(a, 1), (b, -1)]
+        cur = peak = 0
+        for _, step in sorted(ev):
+            cur += step
+            peak = max(peak, cur)
+        self.assertEqual(len(ev), 8)
+        self.assertLessEqual(peak, 2)
+
+    def test_waits_while_cpu_busy_then_runs_one_at_a_time(self):
+        from unittest import mock
+        with (mock.patch.object(DAEMON, "cpu_idle_pct", side_effect=[5, 12, 60]),
+              mock.patch.object(DAEMON.time, "sleep") as slept, mock.patch.object(DAEMON, "log")):
+            DAEMON.wait_for_cpu("pnpm check")
+        self.assertEqual(slept.call_count, 2)
+        with mock.patch.object(DAEMON, "cpu_idle_pct", return_value=None), mock.patch.object(DAEMON.time, "sleep") as slept:
+            DAEMON.wait_for_cpu("pnpm check")
+        slept.assert_not_called()
+
+        seen = []
+
+        def fake_as_auto(args, cwd=None, **kw):
+            self.assertTrue(DAEMON.CHECK_LOCK.locked())
+            seen.append(args)
+            return 0, "ok"
+
+        with (mock.patch.object(DAEMON, "wait_for_cpu"), mock.patch.object(DAEMON, "as_auto", fake_as_auto),
+              mock.patch.object(DAEMON, "check_env", return_value=["env", "X=1"]), mock.patch.object(DAEMON, "log")):
+            self.assertEqual(DAEMON.check_auto(["pnpm", "check"], cwd="/w"), (0, "ok"))
+        self.assertEqual(seen, [["env", "X=1", "pnpm", "check"]])
+        self.assertFalse(DAEMON.CHECK_LOCK.locked())
 
 
 class ApprovalTest(unittest.TestCase):

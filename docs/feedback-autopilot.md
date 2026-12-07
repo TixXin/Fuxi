@@ -139,7 +139,7 @@ FB-49「待办每日重复失效」这种有明确预期行为、能写单测的
 Rust 构建重：只在接电源时跑（`pmset -g batt`），同一时间只跑一个任务。
 
 本机检查限核（主人常开着开发版浮屿，检查不能把核占满）：`pnpm check`、`test:changed`、回归、clippy 都走 `check_auto`——
-两条车道同一时间只跑一条反馈的检查；起跑前 CPU 空闲不到 30% 先等（最多 15 分钟，到点照跑）；命令带 `nice 10`；
+两条车道同一时间只跑一条反馈的检查；起跑前 CPU 空闲不到 30% 先等（最多 15 分钟，到点照跑）；命令带 `nice 15`，node 测试和 cargo 并发 2（12-07 晚 Mac 负载到 400 后从 3 降下来）；
 `node --test` 并发压到 3（`/Users/Shared/fuxi-autopilot/cpucap` 里的 node 垫片管 `pnpm run test`，`NODE_OPTIONS` 预加载管脚本里
 用 `process.execPath` 起的），`CARGO_BUILD_JOBS=3`、回归页浏览器最多 2 个。不用 `taskpolicy -b`：后台策略会节流计时器，
 回归页会抖。并发数可用 plist 环境变量 `AUTOPILOT_CHECK_JOBS` 调。

@@ -332,7 +332,7 @@ def as_auto(args: list[str], cwd: str | None = None, **kw) -> tuple[int, str]:
 # 同一时间只跑一条反馈的检查；CPU 忙就先等；nice 10 让着前台；node --test、cargo 压到 CHECK_JOBS 路，
 # 回归页浏览器最多 CHECK_BROWSERS 个。全在这边做，不改浮屿仓库的脚本。
 # 不用 taskpolicy -b：后台策略会节流计时器和 I/O，正是 plist 里 ProcessType=Interactive 要避开的回归页抖动。
-CHECK_JOBS = int(os.environ.get("AUTOPILOT_CHECK_JOBS", "3"))
+CHECK_JOBS = int(os.environ.get("AUTOPILOT_CHECK_JOBS", "2"))   # 12-07 晚 Mac 负载到 400，3 → 2
 CHECK_BROWSERS = 2
 CHECK_MIN_IDLE = 30            # 起检查前 CPU 空闲低于这个百分比就先等
 CHECK_WAIT_MAX = 15 * 60       # 最多等这么久，到点照跑（已经限了并发、降了优先级）
@@ -399,7 +399,7 @@ def check_env() -> list[str]:
         env += [f"PATH={CPUCAP_DIR}/bin:{AUTO_PATH}", f"NODE_OPTIONS=--require={CPUCAP_DIR}/node-cap.cjs"]
     except OSError as e:
         log(f"写 node 并发垫片失败（{e}），这次 node --test 不限并发")
-    return ["env", *env, "nice", "-n", "10"]
+    return ["env", *env, "nice", "-n", "15"]
 
 
 def cpu_idle_pct() -> float | None:
@@ -430,7 +430,7 @@ def check_auto(args: list[str], cwd: str | None = None, label: str = "", **kw) -
         wait_for_cpu(label or "本机检查")
         if not _CHECK_NOTED:
             _CHECK_NOTED = True
-            log(f"本机检查限核：nice 10，node 测试并发 {CHECK_JOBS}、cargo {CHECK_JOBS} 路、回归浏览器 {CHECK_BROWSERS} 个，"
+            log(f"本机检查限核：nice 15，node 测试并发 {CHECK_JOBS}、cargo {CHECK_JOBS} 路、回归浏览器 {CHECK_BROWSERS} 个，"
                 "同一时间只跑一条反馈的检查")
         return as_auto(check_env() + args, cwd=cwd, **kw)
 

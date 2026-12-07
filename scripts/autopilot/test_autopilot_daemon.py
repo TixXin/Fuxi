@@ -1062,7 +1062,7 @@ class CheckCpuCapTest(unittest.TestCase):
     def test_prefix_lowers_priority_and_caps_jobs(self):
         pre = DAEMON.check_env()
         self.assertEqual(pre[0], "env")
-        self.assertEqual(pre[-3:], ["nice", "-n", "10"])
+        self.assertEqual(pre[-3:], ["nice", "-n", "15"])
         self.assertIn(f"FUXI_TEST_CONCURRENCY={DAEMON.CHECK_JOBS}", pre)
         self.assertIn(f"CARGO_BUILD_JOBS={DAEMON.CHECK_JOBS}", pre)
         self.assertIn(f"PATH={DAEMON.CPUCAP_DIR}/bin:{DAEMON.AUTO_PATH}", pre)

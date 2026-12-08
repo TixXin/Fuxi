@@ -128,6 +128,10 @@ def handoff(d, it: dict, q: dict) -> None:
         repo = find_repo(d)
         existing = find_existing(d, it)
         agent = "" if existing else default_agent(d)
+        lost = d.ownership_lost(n, src)
+        if lost:
+            d.log(f"{code} 交给 Orca 前复核发现归属已变更（{lost}），跳过派发")
+            return
         if src == "github":
             issue = int(n)
         else:
@@ -162,6 +166,8 @@ def handoff(d, it: dict, q: dict) -> None:
                      name=str(wt.get("displayName") or (name if not existing else "")), branch=_strip_ref(wt.get("branch") or ""),
                      agent=agent, handle=handle,
                      session=_find_key(launch, ("orcaSessionId", "sessionId")))
+    except d.ClaimConflict as e:
+        d.log(f"{code} 交给 Orca 遇到认领冲突，自动让路：{e}")
     except OrcaUnavailable as e:
         d.log(f"{code} 交不给 Orca，退回 agy 路线：{e}")
         d.post_event(n, "orca_fallback", source=src, reason=str(e))
@@ -254,6 +260,13 @@ def adopt(d, it: dict, pr: dict, q: dict, st: dict | None = None) -> None:
     issue = n if src == "github" else int(ap.get("issue") or it.get("issue") or 0)
     logf = os.path.join(d.LOGS, f"{d_slug(it)}-orca-pr-{time.strftime('%m%d%H%M')}.log")
     review_note = "Orca agent 写的，自测见 PR 正文；自动驾驶没在本机跑门禁，合并前 CI 全过才合"
+    lost = d.ownership_lost(n, src)
+    if lost:
+        d.log(f"{code} 接手 Orca PR #{num} 前发现归属已变更（{lost}），跳过接管")
+        if st is not None:
+            st.get("orca_seen", {}).pop(f"{src}:{n}", None)
+            d.save_state(st)
+        return
     if pr.get("state") == "MERGED":
         d.post_event(n, "pr", source=src, pr=num, url=url, reviewed_sha=head, branch=branch,
                      review="Orca 的 PR 在自动驾驶审查前已经合并", tests=review_note, auto_merge=False,
@@ -305,6 +318,13 @@ def adopt(d, it: dict, pr: dict, q: dict, st: dict | None = None) -> None:
                                 "why_not_automatic": soft, "commits_and_diff": diff[:60000]}, logf)
     why = [] if (dm and dm.get("verdict") == "merge" and not hard) else hard + soft
     if not why:
+        lost = d.ownership_lost(n, src)
+        if lost:
+            d.log(f"{code} 审查完 Orca PR #{num} 后发现归属已变更（{lost}），不开自动合并也不回写 PR")
+            if st is not None:
+                st.get("orca_seen", {}).pop(f"{src}:{n}", None)
+                d.save_state(st)
+            return
         held = d.auto_merge_blocked(n, src, rearm=False)
         if held:
             why = [held]

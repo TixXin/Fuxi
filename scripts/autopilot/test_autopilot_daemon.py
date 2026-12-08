@@ -795,7 +795,7 @@ class OrcaRouteTest(unittest.TestCase):
 
     def test_handoff_opens_issue_and_creates_orca_worktree_with_the_brief(self):
         orca_route.handoff(DAEMON, self.row(note="主人说「交给 orca」"), {"deny_paths": [".github/"]})
-        self.assertEqual(self.api_calls, [("POST", "/feedback/80/issue")])
+        self.assertEqual(self.api_calls, [("GET", "/feedback/80"), ("POST", "/feedback/80/issue")])
         create = next(c for c in self.calls if c[1:3] == ["worktree", "create"])
         opt = {create[i]: create[i + 1] for i in range(3, len(create) - 1) if create[i].startswith("--")}
         self.assertEqual(opt["--repo"], "id:fuyu-id")
@@ -1455,6 +1455,95 @@ class RemoteChecksTest(unittest.TestCase):
                 DAEMON.check_auto(["pnpm", "test:changed", "--since", "origin/main"], cwd="/tmp")
             self.assertEqual(calls, [["env", "X=1", "pnpm", "heavy", "--", "pnpm", "test:changed", "--since", "origin/main"]])
             self.assertEqual(waited, [], "转到 winrel 跑不用等本机 CPU 空闲")
+
+
+class ClaimConflictGuardTest(unittest.TestCase):
+    """守护进程侧互斥保护：409 不重试、start 冲突静默退出、写完开 PR 前发现归属变更不推分支不开重复 PR。"""
+
+    def test_api_retry_raises_claim_conflict_on_409_immediately(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        calls = []
+
+        def fake_api(method, path, body=None, **_k):
+            calls.append((method, path))
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1/feedback/82/autopilot", 409, "Conflict", {},
+                io.BytesIO(json.dumps({"ok": False, "error": "FB-82 已被 MacBook-Air 认领处理中"}).encode()),
+            )
+
+        with mock.patch.object(DAEMON, "api", fake_api), \
+             mock.patch.object(DAEMON.time, "sleep", side_effect=AssertionError("409 不得重试等待")):
+            with self.assertRaises(DAEMON.ClaimConflict) as cm:
+                DAEMON.api_retry("POST", "/feedback/82/autopilot", {"event": "start"})
+        self.assertEqual(len(calls), 1)
+        self.assertIn("MacBook-Air", str(cm.exception))
+
+    def test_ownership_lost_detects_external_claim_done_and_hands_off(self):
+        from unittest import mock
+
+        with mock.patch.object(DAEMON, "DRY", False):
+            with mock.patch.object(DAEMON, "api", lambda m, p, **k: {"item": {"status": "in_progress", "claimed_by": "autopilot", "autopilot": {"stage": "running"}}}):
+                self.assertEqual(DAEMON.ownership_lost(82, "feedback"), "")
+            with mock.patch.object(DAEMON, "api", lambda m, p, **k: {"item": {"status": "in_progress", "claimed_by": "MacBook-Air", "autopilot": {"stage": "handed_off"}}}):
+                self.assertIn("MacBook-Air", DAEMON.ownership_lost(82, "feedback"))
+            with mock.patch.object(DAEMON, "api", lambda m, p, **k: {"item": {"status": "fixed", "agent_pr": 1764, "autopilot": {"stage": "external_done"}}}):
+                self.assertIn("fixed", DAEMON.ownership_lost(82, "feedback"))
+
+    def test_work_aborts_cleanly_on_start_conflict_without_marking_stuck(self):
+        from unittest import mock
+
+        events = []
+
+        def fake_post(n, ev, **kw):
+            events.append(ev)
+            if ev == "start":
+                raise DAEMON.ClaimConflict("已被 MacBook-Air 认领")
+
+        it = {"id": 82, "source": "feedback", "title": "测试", "autopilot": {"triage": {"plan": ["a"]}}}
+        with mock.patch.object(DAEMON, "post_event", fake_post), \
+             mock.patch.object(DAEMON, "log", lambda _m: None):
+            DAEMON._work(it, {"repo": "TixXin/Fuyu"}, {})
+        self.assertEqual(events, ["start"], "start 409 后不得再报 stuck 或 retry_hold")
+
+    def test_work_aborts_before_coding_if_ownership_lost_mid_run(self):
+        from unittest import mock
+
+        events = []
+        implement_called = []
+        it = {"id": 82, "source": "feedback", "title": "测试", "issue": 1759,
+              "autopilot": {"triage": {"plan": ["a"], "kind": "bug"}}}
+        with mock.patch.object(DAEMON, "post_event", lambda n, ev, **kw: events.append(ev)), \
+             mock.patch.object(DAEMON, "prepare_inbox", lambda *a: "/tmp"), \
+             mock.patch.object(DAEMON, "ensure_keychain", lambda *a: None), \
+             mock.patch.object(DAEMON, "auto_checkout", lambda *a, **k: "/tmp"), \
+             mock.patch.object(DAEMON, "as_auto", lambda args, **k: (0, "")), \
+             mock.patch.object(DAEMON, "auto_commits", lambda *a: 0), \
+             mock.patch.object(DAEMON, "wt_has_uncommitted", lambda *a: False), \
+             mock.patch.object(DAEMON, "ownership_lost", lambda n, s: "已被 MacBook-Air 认领处理中"), \
+             mock.patch.object(DAEMON, "implement_round", lambda *a, **k: implement_called.append(1)), \
+             mock.patch.object(DAEMON, "open", mock.mock_open(), create=True), \
+             mock.patch.object(DAEMON.os, "chmod", lambda *a: None), \
+             mock.patch.object(DAEMON, "log", lambda _m: None):
+            DAEMON._work(it, {"repo": "TixXin/Fuyu"}, {})
+        self.assertEqual(implement_called, [], "归属已变更，不应再启动写代码或开 PR")
+        self.assertNotIn("pr", events)
+        self.assertNotIn("stuck", events)
+
+    def test_orca_handoff_skips_when_ownership_lost(self):
+        from unittest import mock
+
+        calls = []
+        with mock.patch.object(orca_route, "find_repo", lambda d: {"id": "fuyu-id"}), \
+             mock.patch.object(orca_route, "find_existing", lambda d, it: None), \
+             mock.patch.object(orca_route, "default_agent", lambda d: "claude"), \
+             mock.patch.object(DAEMON, "ownership_lost", lambda n, s: "已被 MacBook-Air 认领处理中"), \
+             mock.patch.object(DAEMON, "run", lambda args, **k: calls.append(args) or (0, "{}")), \
+             mock.patch.object(DAEMON, "log", lambda _m: None):
+            orca_route.handoff(DAEMON, {"id": 82, "source": "feedback", "title": "t", "autopilot": {}}, {})
+        self.assertEqual(calls, [], "已被外部认领时不创建 Orca worktree")
 
 
 if __name__ == "__main__":

@@ -459,14 +459,72 @@ def feedback_get(b: "Bridge", iid: int) -> dict:
 
 def feedback_claim(b: "Bridge", iid: int, body: dict) -> dict:
     fb = b.feedback
-    it = fb.claim(
-        iid,
-        by=str(body.get("by") or "local-agent"),
-        branch=str(body.get("branch") or ""),
-        note=str(body.get("note") or ""),
-    )
-    if not it:
-        raise HandlerError(f"没有 #{iid}", 404)
+    by = str(body.get("by") or "local-agent").strip() or "local-agent"
+    branch = str(body.get("branch") or "")
+    note = str(body.get("note") or "")
+    force = bool(body.get("force"))
+    ap = getattr(b, "autopilot", None)
+
+    def _do() -> dict:
+        cur = fb.get(iid)
+        if not cur:
+            raise HandlerError(f"没有 #{iid}", 404)
+        if not force:
+            if ap is not None and hasattr(ap, "claim_conflict"):
+                msg, extra = ap.claim_conflict(iid, by)
+                if msg:
+                    raise HandlerError(msg, 409, **extra)
+            else:
+                if cur.get("status") == "fixed":
+                    raise HandlerError(f"FB-{iid} 已处理完成，无需重复认领；如确需重新接管请加 --force。",
+                                       409, conflict=True, owner=cur.get("claimed_by") or "done", stage="fixed")
+                cur_by = str(cur.get("claimed_by") or "").strip()
+                if cur.get("status") == "in_progress" and cur_by and cur_by.lower() != by.lower():
+                    raise HandlerError(f"FB-{iid} 已被 {cur_by} 认领处理中；若确认要接管请加 --force。",
+                                       409, conflict=True, owner=cur_by, stage="in_progress")
+        it = fb.claim(iid, by=by, branch=branch, note=note)
+        if not it:
+            raise HandlerError(f"没有 #{iid}", 404)
+        if ap is not None and hasattr(ap, "on_external_claim"):
+            ap.on_external_claim(iid, by=by, branch=branch, note=note)
+        return it
+
+    if ap is not None and hasattr(ap, "_lock"):
+        with ap._lock:
+            it = _do()
+    else:
+        it = _do()
+    if hasattr(b, "events"):
+        b.events.publish("feedback", {"id": iid})
+    return _feedback_row(fb, it, quote_limit=20)
+
+
+def feedback_release(b: "Bridge", iid: int, body: dict) -> dict:
+    fb = b.feedback
+    by = str(body.get("by") or "").strip()
+    force = bool(body.get("force"))
+    ap = getattr(b, "autopilot", None)
+
+    def _do() -> dict:
+        cur = fb.get(iid)
+        if not cur:
+            raise HandlerError(f"没有 #{iid}", 404)
+        cur_by = str(cur.get("claimed_by") or "").strip()
+        if not force and by and cur.get("status") == "in_progress" and cur_by and cur_by.lower() != by.lower():
+            raise HandlerError(f"FB-{iid} 当前认领者是 {cur_by}（不是 {by}），释放他人认领请加 --force。",
+                               409, conflict=True, owner=cur_by, stage="in_progress")
+        it = fb.release(iid)
+        if not it:
+            raise HandlerError(f"没有 #{iid}", 404)
+        if ap is not None and hasattr(ap, "on_external_release"):
+            ap.on_external_release(iid)
+        return it
+
+    if ap is not None and hasattr(ap, "_lock"):
+        with ap._lock:
+            it = _do()
+    else:
+        it = _do()
     if hasattr(b, "events"):
         b.events.publish("feedback", {"id": iid})
     return _feedback_row(fb, it, quote_limit=20)
@@ -478,9 +536,22 @@ def feedback_done(b: "Bridge", iid: int, body: dict) -> dict:
     issue_raw = body.get("issue")
     pr = int(pr_raw) if str(pr_raw or "").isdigit() else None
     issue = int(issue_raw) if str(issue_raw or "").isdigit() else None
-    it = fb.done(iid, pr=pr, issue=issue, note=str(body.get("note") or ""))
-    if not it:
-        raise HandlerError(f"没有 #{iid}", 404)
+    note = str(body.get("note") or "")
+    ap = getattr(b, "autopilot", None)
+
+    def _do() -> dict:
+        it = fb.done(iid, pr=pr, issue=issue, note=note)
+        if not it:
+            raise HandlerError(f"没有 #{iid}", 404)
+        if ap is not None and hasattr(ap, "on_external_done"):
+            ap.on_external_done(iid, pr=pr, issue=issue, note=note)
+        return it
+
+    if ap is not None and hasattr(ap, "_lock"):
+        with ap._lock:
+            it = _do()
+    else:
+        it = _do()
     if hasattr(b, "events"):
         b.events.publish("feedback", {"id": iid})
     return _feedback_row(fb, it, quote_limit=20)
@@ -488,6 +559,7 @@ def feedback_done(b: "Bridge", iid: int, body: dict) -> dict:
 
 def feedback_autopilot(b: "Bridge", iid: int, act: str, body: dict) -> dict:
     """Mac 自动驾驶回写：act=autopilot 记一步（triage/start/issue/pr/stuck）；act=issue 脱敏开 issue（不派代理、不附截图）。"""
+    from .autopilot import ConflictError
     it = b.feedback.get(iid)
     if not it:
         raise HandlerError(f"没有 #{iid}", 404)
@@ -499,6 +571,8 @@ def feedback_autopilot(b: "Bridge", iid: int, act: str, body: dict) -> dict:
         return {"issue": it["issue"]}
     try:
         return {"autopilot": b.autopilot.record(iid, body)}
+    except ConflictError as e:
+        raise HandlerError(str(e), 409, conflict=True, **e.extra) from None
     except (KeyError, ValueError) as e:
         raise HandlerError(str(e), 400) from None
 

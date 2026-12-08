@@ -1620,3 +1620,125 @@ class OrcaRouteTest(unittest.TestCase):
         b.autopilot.record(80, {"event": "stuck", "reason": "Orca 的 PR 被关了"}, now=NOW)
         b.autopilot.approve("80", go=True)
         self.assertIsNone(b.autopilot.ap(b.feedback.get(80))["impl_route"])
+
+
+class ClaimMutualExclusionTest(unittest.TestCase):
+    """自动驾驶与其他本地代理（fuxi-fb / MCP）认领互斥：谁先占住谁做，不互相覆盖、不重复开 PR。"""
+
+    def test_external_claim_yields_autopilot_queue_and_rejects_start(self):
+        b = FakeBridge([item(82)])
+        b.cfg.set("autopilot_mode", "pr")
+        b.autopilot.record(82, {"event": "triage", "triage": {**TRIAGE, "decision": "auto_fix"}, "gate": "auto_fix"}, now=NOW)
+        b.autopilot.approve("82", go=True)
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW)["work"]], [82])
+
+        # 本地代理认领：自动驾驶立刻让路，队列清空，不再派发，且拒绝 autopilot start
+        handlers.feedback_claim(b, 82, {"by": "MacBook-Air", "branch": "main"})
+        q = b.autopilot.queue(NOW + 10)
+        self.assertEqual(q["triage"], [])
+        self.assertEqual(q["work"], [])
+        ap = b.autopilot.ap(b.feedback.get(82))
+        self.assertEqual(ap["stage"], "handed_off")
+        self.assertFalse(ap["go"])
+        self.assertEqual(ap["hands_off_by"], "MacBook-Air")
+        with self.assertRaises(ap_mod.ConflictError):
+            b.autopilot.record(82, {"event": "start", "branch": "autopilot/fb-82"}, now=NOW + 20)
+        # 外部代理的认领没被覆盖
+        self.assertEqual(b.feedback.get(82)["claimed_by"], "MacBook-Air")
+        # 经由 handlers 暴露成 HTTP 409
+        with self.assertRaises(handlers.HandlerError) as cm:
+            handlers.feedback_autopilot(b, 82, "autopilot", {"event": "start", "branch": "autopilot/fb-82"})
+        self.assertEqual(cm.exception.code, 409)
+        self.assertTrue(cm.exception.extra.get("conflict"))
+        # 主人 /做 也会被拦住提醒
+        self.assertIn("MacBook-Air", b.autopilot.approve("82", go=True))
+
+    def test_claim_conflict_against_running_autopilot_and_pr_and_other_agent(self):
+        cur = time.time()
+        b = FakeBridge([item(82), item(83)])
+        b.cfg.set("autopilot_mode", "pr")
+        b.autopilot.approve("82", go=True)
+        b.autopilot.record(82, {"event": "start", "branch": "autopilot/fb-82"}, now=cur)
+
+        # 自动驾驶正在修 -> 外部代理不带 force 会 409
+        with self.assertRaises(handlers.HandlerError) as cm:
+            handlers.feedback_claim(b, 82, {"by": "MacBook-Air"})
+        self.assertEqual(cm.exception.code, 409)
+        self.assertEqual(cm.exception.extra.get("owner"), "autopilot")
+
+        # 带 force 强行接管 -> 成功，自动驾驶立即让路
+        it = handlers.feedback_claim(b, 82, {"by": "MacBook-Air", "force": True})
+        self.assertEqual(it["claimed_by"], "MacBook-Air")
+        self.assertEqual(b.autopilot.ap(b.feedback.get(82))["stage"], "handed_off")
+
+        # 同一代理幂等重复认领允许，换另一个代理不带 force 会 409
+        handlers.feedback_claim(b, 82, {"by": "MacBook-Air", "note": "更新备注"})
+        with self.assertRaises(handlers.HandlerError) as cm2:
+            handlers.feedback_claim(b, 82, {"by": "codex-cli"})
+        self.assertEqual(cm2.exception.code, 409)
+        self.assertEqual(cm2.exception.extra.get("owner"), "MacBook-Air")
+
+        # 自动驾驶已开 PR -> 外部代理不带 force 会 409，带 force 接管会挂 merge_hold 和 disable_auto_merge
+        b.autopilot.record(83, {"event": "pr", "pr": 1761, "url": "https://x/1761", "auto_merge": True}, now=cur)
+        with self.assertRaises(handlers.HandlerError) as cm3:
+            handlers.feedback_claim(b, 83, {"by": "MacBook-Air"})
+        self.assertEqual(cm3.exception.code, 409)
+        self.assertEqual(cm3.exception.extra.get("pr"), 1761)
+        handlers.feedback_claim(b, 83, {"by": "MacBook-Air", "force": True})
+        ap83 = b.autopilot.ap(b.feedback.get(83))
+        self.assertTrue(ap83["merge_hold"])
+        self.assertTrue(ap83["disable_auto_merge"])
+
+    def test_external_done_stops_autopilot_and_suppresses_stale_cards_and_pr_overwrite(self):
+        b = FakeBridge([item(82)])
+        b.cfg.set("autopilot_mode", "merge")
+        b.cfg.set("autopilot_dm_mode", "batch")
+        b.autopilot.record(82, {"event": "triage", "triage": TRIAGE, "gate": "propose"}, now=NOW)
+        self.assertEqual(len(b.autopilot.meta.get("decide_q") or []), 1)
+
+        # 外部代理直接修完并结单
+        handlers.feedback_done(b, 82, {"pr": 1764, "note": "已由本地会话修复并合入"})
+        ap = b.autopilot.ap(b.feedback.get(82))
+        self.assertEqual(ap["stage"], "external_done")
+        self.assertEqual(ap["external_pr"], 1764)
+        # 攒着的「要你拍板」卡片自动过滤掉，不再发给主人
+        self.assertEqual(b.autopilot.flush_batch(NOW + 3600, force=True), 0)
+        self.assertEqual(b.sent, [])
+        # 如果旧的自动驾驶进程竞态回写 pr / stuck / retry_hold，不覆盖外部 PR、不发卡片、不改回 new
+        res = b.autopilot.record(82, {"event": "pr", "pr": 1761, "url": "https://x/1761"}, now=NOW + 50)
+        self.assertTrue(res.get("superseded"))
+        self.assertEqual(b.feedback.get(82)["agent_pr"], 1764)
+        self.assertEqual(b.feedback.get(82)["status"], "fixed")
+        self.assertEqual(b.sent, [])
+        b.autopilot.record(82, {"event": "stuck", "reason": "超时"}, now=NOW + 60)
+        b.autopilot.record(82, {"event": "retry_hold", "reason": "重试"}, now=NOW + 70)
+        self.assertEqual(b.feedback.get(82)["status"], "fixed")
+        self.assertEqual(b.autopilot.ap(b.feedback.get(82))["stage"], "external_done")
+
+    def test_release_restores_item_and_cross_channel_gh_is_also_blocked(self):
+        gh = {"number": 1759, "title": "极客终端黑色主题展开变白", "body": "", "state": "open",
+              "user": "alice", "labels": [], "comments": 0, "created_at": "2026-12-04T00:00:00Z",
+              "updated_at": "2026-12-04T00:00:00Z", "html_url": "https://github.com/TixXin/Fuyu/issues/1759"}
+        b = FakeBridge([item(82, issue=1759)], gh_issues=[gh])
+        b.cfg.set("autopilot_mode", "pr")
+        b.cfg.set("autopilot_github_issues", True)
+        b.autopilot.record_gh(1759, {"event": "triage", "triage": {**TRIAGE, "decision": "auto_fix"}, "gate": "auto_fix"}, now=NOW)
+        b.autopilot.approve("GH-1759", go=True)
+
+        # 外部代理认领 FB-82 -> 关联的 GH-1759 也同步让路
+        handlers.feedback_claim(b, 82, {"by": "MacBook-Air"})
+        gh_ap = b.autopilot.ap(b.autopilot.get_gh(1759))
+        self.assertEqual(gh_ap["stage"], "handed_off")
+        self.assertFalse(gh_ap["go"])
+        with self.assertRaises(ap_mod.ConflictError):
+            b.autopilot.record_gh(1759, {"event": "start", "branch": "autopilot/gh-1759"}, now=NOW + 10)
+
+        # 外部代理释放 FB-82 -> 状态回到 known，解除 hands_off
+        with self.assertRaises(handlers.HandlerError) as cm:
+            handlers.feedback_release(b, 82, {"by": "other-agent"})
+        self.assertEqual(cm.exception.code, 409)
+        rel = handlers.feedback_release(b, 82, {"by": "MacBook-Air"})
+        self.assertEqual(rel["status"], "known")
+        self.assertIsNone(b.feedback.get(82).get("claimed_by"))
+        self.assertIsNone(b.autopilot.ap(b.feedback.get(82)).get("hands_off"))
+        self.assertIsNone(b.autopilot.ap(b.autopilot.get_gh(1759)).get("hands_off"))

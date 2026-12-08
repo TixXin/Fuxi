@@ -6,7 +6,8 @@
 常用命令：
   fuxi-fb list [--sync] [--days 14] [--status new,in_progress] [--json]
   fuxi-fb show <FB-ID> [--download-images] [--out-dir /tmp/fuxi-fb] [--json]
-  fuxi-fb claim <FB-ID> [--by <who>] [--branch <branch>] [--note <note>] [--download-images]
+  fuxi-fb claim <FB-ID> [--by <who>] [--branch <branch>] [--note <note>] [--force] [--download-images]
+  fuxi-fb release <FB-ID> [--by <who>] [--force]
   fuxi-fb done <FB-ID> [--pr <num-or-url>] [--issue <num-or-url>] [--note <note>]
   fuxi-fb fetch-videos <FB-ID>   让服务器上的微信点开条目里还只有封面的视频，下载原视频
   fuxi-fb ignore <FB-ID>
@@ -63,6 +64,12 @@ def req_json(url: str, token: str, method: str, path: str, body: dict | None = N
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as e:
         msg = e.read().decode("utf-8", errors="replace")
+        try:
+            err_obj = json.loads(msg)
+        except ValueError:
+            err_obj = None
+        if e.code == 409 and isinstance(err_obj, dict) and err_obj.get("error"):
+            sys.exit(f"认领/状态冲突（HTTP 409）：{err_obj['error']}")
         sys.exit(f"API 返回 HTTP {e.code}：{msg}")
     except Exception as e:
         sys.exit(f"无法连接浮汐桥接 API ({url})：{e}\n提示：请检查本机守护进程是否在线（scripts/fuxi-agent.sh status）。")
@@ -140,6 +147,21 @@ STATUS_ZH = {
 }
 
 
+AP_STAGE_ZH = {
+    "triaged": "已分诊",
+    "approved": "待开工",
+    "running": "自动驾驶在修",
+    "pr": "自动驾驶已开PR",
+    "merged": "已合并",
+    "released": "已随beta发出",
+    "closed": "PR已关",
+    "stuck": "自动修卡住",
+    "coalesced": "已并轨",
+    "handed_off": "已由其他代理接手",
+    "external_done": "已由其他代理修完",
+}
+
+
 def fmt_ts(ts: float | None) -> str:
     return time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "-"
 
@@ -163,6 +185,17 @@ def print_item(it: dict, image_paths: list[str] | None = None) -> None:
     if it.get("claimed_by"):
         br = f" | 分支: {it['claimed_branch']}" if it.get("claimed_branch") else ""
         print(f"认领: {it['claimed_by']} ({fmt_ts(it.get('claimed_at'))}){br}")
+    ap = it.get("autopilot") or {}
+    if ap.get("stage"):
+        ap_st = AP_STAGE_ZH.get(ap["stage"], ap["stage"])
+        ap_bits = [ap_st]
+        if ap.get("pr"):
+            ap_bits.append(f"PR #{ap['pr']}")
+        if ap.get("branch"):
+            ap_bits.append(f"分支 {ap['branch']}")
+        if ap.get("hands_off_by"):
+            ap_bits.append(f"接管:{ap['hands_off_by']}")
+        print(f"自动驾驶: {' | '.join(ap_bits)}")
     if it.get("done_note"):
         print(f"结单备注: {it['done_note']}")
     names = media_names(it)
@@ -199,14 +232,21 @@ def main() -> None:
     p_show.add_argument("--out-dir", default="/tmp/fuxi-fb", help="附件下载目录（默认 /tmp/fuxi-fb）")
     p_show.add_argument("--json", action="store_true", help="输出原始 JSON")
 
-    p_claim = sub.add_parser("claim", help="认领某条反馈并标记为处理中")
+    p_claim = sub.add_parser("claim", help="认领某条反馈并标记为处理中（自动让自动驾驶让路）")
     p_claim.add_argument("id", help="反馈编号，如 7 或 FB-7")
     p_claim.add_argument("--by", default="", help="认领标识（默认本机主机名）")
     p_claim.add_argument("--branch", default="", help="关联开发分支（默认自动取当前 git 分支）")
     p_claim.add_argument("--note", default="", help="备注")
+    p_claim.add_argument("--force", action="store_true", help="强制接管（即使自动驾驶或其他代理正在处理或已开 PR）")
     p_claim.add_argument("--download-images", action="store_true", help="认领时顺带下载附带的截图和视频")
     p_claim.add_argument("--out-dir", default="/tmp/fuxi-fb", help="附件下载目录")
     p_claim.add_argument("--json", action="store_true", help="输出原始 JSON")
+
+    p_rel = sub.add_parser("release", help="释放认领（恢复为待处理/已建单，并解除自动驾驶让路）")
+    p_rel.add_argument("id", help="反馈编号，如 7 或 FB-7")
+    p_rel.add_argument("--by", default="", help="当前认领标识（默认本机主机名）")
+    p_rel.add_argument("--force", action="store_true", help="强制释放他人认领")
+    p_rel.add_argument("--json", action="store_true", help="输出原始 JSON")
 
     p_done = sub.add_parser("done", help="标记反馈已处理并回写 PR / Issue 关联")
     p_done.add_argument("id", help="反馈编号，如 7 或 FB-7")
@@ -266,6 +306,13 @@ def main() -> None:
                 extras.append(f"PR#{it['agent_pr']}")
             if it.get("status") == "in_progress" and it.get("claimed_by"):
                 extras.append(f"认领:{it['claimed_by']}")
+            ap = it.get("autopilot") or {}
+            ap_st = ap.get("stage") or ""
+            if ap_st in ("running", "pr", "approved"):
+                tag = f"自动:{AP_STAGE_ZH.get(ap_st, ap_st)}"
+                if ap_st == "pr" and ap.get("pr"):
+                    tag = f"自动PR#{ap['pr']}"
+                extras.append(tag)
             ext_str = f" ({', '.join(extras)})" if extras else ""
             print(f"  {code:<6} [{cat}] [{st:<4}] {it['title']}{ext_str}  ({fmt_ts(it.get('last_seen'))})")
         return
@@ -285,7 +332,9 @@ def main() -> None:
         iid = parse_id(args.id)
         who = args.by or socket.gethostname().split(".")[0]
         branch = args.branch or current_branch()
-        res = req_json(url, token, "POST", f"/feedback/{iid}/claim", {"by": who, "branch": branch, "note": args.note})
+        res = req_json(url, token, "POST", f"/feedback/{iid}/claim", {
+            "by": who, "branch": branch, "note": args.note, "force": bool(args.force),
+        })
         it = res["item"]
         paths = download_media(url, token, iid, media_names(it), args.out_dir) if args.download_images else []
         if args.json:
@@ -293,6 +342,18 @@ def main() -> None:
             return
         print(f"✓ 已认领 {it.get('code') or 'FB-' + str(iid)}（状态：处理中）\n")
         print_item(it, paths)
+        return
+
+    if args.cmd == "release":
+        iid = parse_id(args.id)
+        who = args.by or socket.gethostname().split(".")[0]
+        res = req_json(url, token, "POST", f"/feedback/{iid}/release", {"by": who, "force": bool(args.force)})
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        it = res["item"]
+        st = STATUS_ZH.get(it.get("status", ""), it.get("status", ""))
+        print(f"✓ 已释放 {it.get('code') or 'FB-' + str(iid)}（状态：{st}）")
         return
 
     if args.cmd == "done":

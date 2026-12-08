@@ -45,6 +45,7 @@ class McpTest(unittest.TestCase):
             ("GET", "/feedback/51"): {"item": {"id": 51, "title": "岛贴不到顶", "status": "known", "quotes": ["a：x"],
                                                "autopilot": {"stage": "pr", "pr": 1490}, "first_seen": 1.0e9}},
             ("POST", "/feedback/51/claim"): {"item": {"title": "岛贴不到顶"}},
+            ("POST", "/feedback/51/release"): {"item": {"status": "known"}},
             ("GET", "/autopilot"): {"mode": "beta", "started_today": 2, "daily_cap": 15, "daily_cap_ample": 30,
                                     "triage": [{"id": 52, "title": "设置打不开"}], "work": []},
         })
@@ -59,8 +60,10 @@ class McpTest(unittest.TestCase):
         self.assertIn("days=3", api.calls[0][1])
         show = json.loads(call("feedback_show", {"id": "FB-51"})[0])
         self.assertEqual(show["autopilot"], {"stage": "pr", "pr": 1490})
-        self.assertEqual(call("feedback_claim", {"id": 51})[0], "已认领 FB-51：岛贴不到顶")
+        self.assertEqual(call("feedback_claim", {"id": 51, "force": True})[0], "已认领 FB-51：岛贴不到顶")
         self.assertEqual(api.calls[-1][2]["by"], "claude-code")
+        self.assertTrue(api.calls[-1][2]["force"])
+        self.assertEqual(call("feedback_release", {"id": 51})[0], "已释放 FB-51：known")
         self.assertIn("今天开工 2/15（额度充足时上限 30）", call("autopilot_queue")[0])
         text, err = call("feedback_show", {"id": "abc"})
         self.assertTrue(err)

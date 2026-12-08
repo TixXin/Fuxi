@@ -49,7 +49,17 @@ CRASH_SIGNAL_RE = re.compile(
 VERDICTS = {"go": "开工", "skip": "跳过", "hold": "要你定", "merge": "合并", "rerun": "重跑", "fix": "修",
             "give_up": "放弃"}
 STAGE_WORDS = {"triaged": "分诊完了", "approved": "批准了，等开工", "running": "在修", "pr": "出了 PR，等合并",
-               "merged": "已合并，等发版", "released": "已随 beta 发出", "closed": "PR 被关了", "stuck": "没修成", "coalesced": "并到别的条目一起修"}
+               "merged": "已合并，等发版", "released": "已随 beta 发出", "closed": "PR 被关了", "stuck": "没修成",
+               "coalesced": "并到别的条目一起修", "handed_off": "已由其他代理接手", "external_done": "已由其他代理修完"}
+AUTOPILOT_CLAIMANTS = frozenset({"autopilot", "orca"})
+
+
+class ConflictError(ValueError):
+    """认领或状态冲突（HTTP 409）：条目已被自动驾驶或另一个代理占用/处理。"""
+
+    def __init__(self, msg: str, **extra):
+        super().__init__(msg)
+        self.extra = extra
 DECISIONS = {"auto_fix": "直接修", "propose": "先问你", "needs_info": "要群友补信息", "reply": "回复就行",
              "ignore": "不用处理"}
 LEVELS = {"low": "低", "medium": "中", "high": "高"}
@@ -325,7 +335,7 @@ class Autopilot:
         best_score = 0.0
         best_it = None
         for it in self.b.feedback.items:
-            if it.get("issue") or it.get("category") == "question" or it.get("status") not in ("new", "known"):
+            if it.get("issue") or it.get("category") == "question" or it.get("status") not in ("new", "known", "in_progress"):
                 continue
             if float(it.get("last_seen") or 0) < now - CROSS_DUP_DAYS * 86400:
                 continue
@@ -449,9 +459,219 @@ class Autopilot:
             return False
         return any(f in pend for f in imgs)
 
-    def _needs_triage(self, it: dict, now: float) -> bool:
+    # ---- 与其他代理认领的互斥 ----
+    def _linked_fb_for_gh(self, gh_num: int, ap: dict | None = None) -> list[dict]:
+        out: list[dict] = []
+        seen: set[int] = set()
+        peer_fb = int((ap or {}).get("peer_fb") or 0)
+        if peer_fb > 0:
+            hit = self.b.feedback.get(peer_fb)
+            if hit:
+                out.append(hit)
+                seen.add(int(hit["id"]))
+        for f in self.b.feedback.items:
+            if int(f.get("issue") or 0) == int(gh_num) and int(f["id"]) not in seen:
+                out.append(f)
+                seen.add(int(f["id"]))
+        return out
+
+    def _external_claimer(self, it: dict) -> str:
+        """条目（或同源群反馈）正被自动驾驶/Orca 以外的代理认领时，返回认领者标识，否则空串。"""
+        ap = self.ap(it)
         if it.get("source") == "github":
+            if ap.get("hands_off") and ap.get("external_claimed_by"):
+                return str(ap["external_claimed_by"])
+            for f in self._linked_fb_for_gh(int(it["id"]), ap):
+                who = self._external_claimer(f)
+                if who:
+                    return who
+            return ""
+        if it.get("status") == "in_progress":
+            who = str(it.get("claimed_by") or "").strip()
+            if who and who.lower() not in AUTOPILOT_CLAIMANTS:
+                return who
+        return ""
+
+    def _externally_resolved(self, it: dict) -> bool:
+        ap = self.ap(it)
+        if ap.get("stage") == "external_done":
+            return True
+        if it.get("source") == "github":
+            return any(f.get("status") in ("fixed", "answered", "ignored") for f in self._linked_fb_for_gh(int(it["id"]), ap))
+        return it.get("status") in ("fixed", "answered", "ignored")
+
+    def _can_reset_fb_status(self, it: dict) -> bool:
+        """自动驾驶回退状态时，只有确实还是自己占着 in_progress 才允许改回 new/known，绝不覆盖外部代理的认领或结单。"""
+        if it.get("status") != "in_progress":
+            return False
+        who = str(it.get("claimed_by") or "").strip().lower()
+        return not who or who in AUTOPILOT_CLAIMANTS
+
+    def _linked_gh_nums(self, it: dict) -> list[int]:
+        nums: list[int] = []
+        ap = self.ap(it)
+        for raw in (it.get("issue"), ap.get("issue"), ap.get("peer_gh")):
+            if str(raw or "").isdigit() and int(raw) > 0 and int(raw) not in nums:
+                nums.append(int(raw))
+        return nums
+
+    def claim_conflict(self, iid: int, by: str, now: float | None = None) -> tuple[str, dict]:
+        """外部代理调用 /feedback/<id>/claim 前做互斥检查：返回 (冲突提示, 结构化详情)；无冲突返回 ("", {})。"""
+        now = now or time.time()
+        it = self.b.feedback.get(iid)
+        if not it:
+            return "", {}
+        ap = self.ap(it)
+        code = fb.fb_code(iid)
+        want = (by or "").strip().lower()
+        st = it.get("status") or ""
+        ap_stage = ap.get("stage") or ""
+        if st == "fixed" or ap_stage in ("merged", "released", "external_done"):
+            pr = it.get("agent_pr") or ap.get("pr")
+            pr_txt = f"（PR #{pr}）" if pr else ""
+            return f"{code} 已处理完成{pr_txt}，无需重复认领；如确需重新接管请加 --force。", {
+                "conflict": True, "owner": it.get("claimed_by") or "done", "stage": ap_stage or st, "pr": pr,
+            }
+        if ap_stage == "running":
+            started = float(ap.get("started_at") or 0)
+            if not started or now - started <= STALE_RUN_SEC:
+                owner = "orca" if self.is_orca(ap) else "autopilot"
+                br = f"（分支 {ap['branch']}）" if ap.get("branch") else ""
+                who_zh = "Orca 代理" if owner == "orca" else "浮汐自动驾驶"
+                return f"{code} 正由{who_zh}修复中{br}，请勿重复认领；若确认要强行接管请加 --force。", {
+                    "conflict": True, "owner": owner, "stage": "running", "branch": ap.get("branch") or "",
+                }
+        if ap_stage == "pr" and ap.get("pr") and not ap.get("hands_off"):
+            pr = ap["pr"]
+            url = f" {ap['pr_url']}" if ap.get("pr_url") else ""
+            return f"{code} 自动驾驶已开 PR #{pr}{url}，请先查看该 PR；若确认要接管另修请加 --force。", {
+                "conflict": True, "owner": "autopilot", "stage": "pr", "pr": pr, "pr_url": ap.get("pr_url") or "",
+            }
+        if st == "in_progress":
+            cur_by = str(it.get("claimed_by") or "").strip()
+            if cur_by and cur_by.lower() != want and cur_by.lower() not in AUTOPILOT_CLAIMANTS:
+                br = f"（分支 {it['claimed_branch']}）" if it.get("claimed_branch") else ""
+                return f"{code} 已被 {cur_by} 认领处理中{br}；若确认要接管请加 --force。", {
+                    "conflict": True, "owner": cur_by, "stage": "in_progress", "branch": it.get("claimed_branch") or "",
+                }
+        return "", {}
+
+    def on_external_claim(self, iid: int, by: str, branch: str = "", note: str = "",
+                          now: float | None = None) -> None:
+        """外部代理成功认领后，立刻让自动驾驶（含关联的 GH-N）让路：清掉待开工/待合/待补发卡片，并标记 hands_off。"""
+        now = now or time.time()
+        it = self.b.feedback.get(iid)
+        if not it:
+            return
+        who = _clip(by or "local-agent", 60)
+        with self._lock:
             ap = self.ap(it)
+            cur_stage = ap.get("stage") or ""
+            patch: dict = {
+                "go": False, "auto_go": False, "decided_go": False, "merge_go": False,
+                "ci_fix_due": False, "rebase_due": False, "retry_after": None,
+                "silence_merge": False, "outbox": [],
+                "hands_off": now, "hands_off_by": who,
+                "external_claimed_by": who, "external_claimed_at": now,
+            }
+            if cur_stage == "pr":
+                patch["merge_hold"] = True
+                if ap.get("auto_merge"):
+                    patch["disable_auto_merge"] = True
+            elif cur_stage not in ("merged", "released"):
+                patch["stage"] = "handed_off"
+            self._set(it, **patch)
+            for gh_num in self._linked_gh_nums(it):
+                if str(gh_num) not in self._gh_map():
+                    continue
+                gh_it = self._gh_item_view(gh_num)
+                gh_ap = self.ap(gh_it)
+                gh_patch = dict(patch)
+                if gh_ap.get("stage") == "pr":
+                    gh_patch.pop("stage", None)
+                    gh_patch["merge_hold"] = True
+                    if gh_ap.get("auto_merge"):
+                        gh_patch["disable_auto_merge"] = True
+                elif gh_ap.get("stage") in ("merged", "released"):
+                    continue
+                else:
+                    gh_patch["stage"] = "handed_off"
+                self._set(gh_it, **gh_patch)
+
+    def on_external_done(self, iid: int, pr: int | None = None, issue: int | None = None, note: str = "",
+                         now: float | None = None) -> None:
+        """外部代理结单后，终止自动驾驶对该条（及同源 GH-N）的后续排期、自动合并与卡片催办。"""
+        now = now or time.time()
+        it = self.b.feedback.get(iid)
+        if not it:
+            return
+        with self._lock:
+            ap = self.ap(it)
+            if ap.get("stage") not in ("merged", "released"):
+                patch: dict = {
+                    "go": False, "auto_go": False, "decided_go": False, "merge_go": False,
+                    "ci_fix_due": False, "rebase_due": False, "retry_after": None,
+                    "silence_merge": False, "merge_hold": True, "outbox": [],
+                    "hands_off": now, "stage": "external_done", "external_done_at": now,
+                }
+                if pr:
+                    patch["external_pr"] = int(pr)
+                if ap.get("stage") == "pr" and ap.get("pr") and (not pr or int(ap["pr"]) != int(pr)):
+                    patch["superseded_pr"] = ap["pr"]
+                    if ap.get("auto_merge"):
+                        patch["disable_auto_merge"] = True
+                self._set(it, **patch)
+            gh_nums = self._linked_gh_nums(it)
+            if issue and int(issue) not in gh_nums:
+                gh_nums.append(int(issue))
+            for gh_num in gh_nums:
+                if str(gh_num) not in self._gh_map():
+                    continue
+                gh_it = self._gh_item_view(gh_num)
+                gh_ap = self.ap(gh_it)
+                if gh_ap.get("stage") in ("merged", "released"):
+                    continue
+                gh_patch: dict = {
+                    "go": False, "auto_go": False, "decided_go": False, "merge_go": False,
+                    "ci_fix_due": False, "rebase_due": False, "retry_after": None,
+                    "silence_merge": False, "merge_hold": True, "outbox": [],
+                    "hands_off": now, "stage": "external_done", "external_done_at": now,
+                }
+                if pr:
+                    gh_patch["external_pr"] = int(pr)
+                if gh_ap.get("stage") == "pr" and gh_ap.get("pr") and (not pr or int(gh_ap["pr"]) != int(pr)):
+                    gh_patch["superseded_pr"] = gh_ap["pr"]
+                    if gh_ap.get("auto_merge"):
+                        gh_patch["disable_auto_merge"] = True
+                self._set(gh_it, **gh_patch)
+
+    def on_external_release(self, iid: int, now: float | None = None) -> None:
+        """外部代理主动释放认领后，解除自动驾驶让路标记。"""
+        it = self.b.feedback.get(iid)
+        if not it:
+            return
+        with self._lock:
+            def _clear(target: dict) -> None:
+                ap = self.ap(target)
+                if not ap:
+                    return
+                patch: dict = {"hands_off": None, "hands_off_by": None,
+                               "external_claimed_by": None, "external_claimed_at": None}
+                if ap.get("stage") == "handed_off":
+                    patch["stage"] = "triaged" if ap.get("triaged_at") else None
+                self._set(target, **patch)
+            _clear(it)
+            for gh_num in self._linked_gh_nums(it):
+                if str(gh_num) in self._gh_map():
+                    _clear(self._gh_item_view(gh_num))
+
+    def _needs_triage(self, it: dict, now: float) -> bool:
+        if self._external_claimer(it) or self._externally_resolved(it):
+            return False
+        ap = self.ap(it)
+        if ap.get("hands_off") or ap.get("stage") in ("handed_off", "external_done"):
+            return False
+        if it.get("source") == "github":
             if ap.get("stage") == "running" or ap.get("rejected"):
                 return False
             if not ap.get("triaged_at"):
@@ -467,7 +687,6 @@ class Autopilot:
             return False
         if it.get("last_seen", 0) < now - TRIAGE_DAYS * 86400:
             return False
-        ap = self.ap(it)
         if ap.get("stage") == "running":
             return False
         if self._media_upgrading(it, now):
@@ -575,7 +794,9 @@ class Autopilot:
 
     def _wants_work(self, it: dict, now: float) -> bool:
         ap = self.ap(it)
-        if it.get("status") == "ignored" or ap.get("rejected"):
+        if it.get("status") in ("ignored", "fixed", "answered") or ap.get("rejected"):
+            return False
+        if self._external_claimer(it) or self._externally_resolved(it) or ap.get("hands_off"):
             return False
         # 交给 Orca 的：开工、等 PR 都走 queue 里的 orca 段，不进 agy 的 work；
         # 还没交出去时路由被关了，就按普通的 /做 走 agy
@@ -594,7 +815,7 @@ class Autopilot:
                 or ap.get("rebase_due")
                 or (rebasing and now - rebasing > STALE_RUN_SEC)
             )
-        if ap.get("stage") in ("stuck", "merged", "closed", "released", "coalesced"):
+        if ap.get("stage") in ("stuck", "merged", "closed", "released", "coalesced", "handed_off", "external_done"):
             return False
         if float(ap.get("retry_after") or 0) > now:
             return False
@@ -627,28 +848,30 @@ class Autopilot:
         watch: list[dict] = []
         for it in f.items:
             ap = self.ap(it)
-            if ap.get("stage") == "pr" and ap.get("pr") and (ap.get("finished_at") or 0) > now - WATCH_DAYS * 86400:
+            if (ap.get("stage") == "pr" or (ap.get("stage") == "external_done" and ap.get("disable_auto_merge"))) \
+                    and ap.get("pr") and (ap.get("finished_at") or 0) > now - WATCH_DAYS * 86400:
                 row = {"id": it["id"], "pr": ap["pr"], "auto_merge": bool(ap.get("auto_merge")),
                        "ci_failed": bool(ap.get("ci_failed_at")), "merge_go": bool(ap.get("merge_go"))}
                 if ap.get("reviewed_sha"):
                     row["reviewed_sha"] = ap["reviewed_sha"]
                 if ap.get("disable_auto_merge"):
                     row["disable_auto_merge"] = True
-                if ap.get("merge_hold") or ap.get("rejected"):
+                if ap.get("merge_hold") or ap.get("rejected") or ap.get("hands_off"):
                     row["merge_hold"] = True
                 if ap.get("conflict_at"):
                     row["conflict_pending"] = True
                 watch.append(row)
         for it in self._all_gh_views():
             ap = self.ap(it)
-            if ap.get("stage") == "pr" and ap.get("pr") and (ap.get("finished_at") or 0) > now - WATCH_DAYS * 86400:
+            if (ap.get("stage") == "pr" or (ap.get("stage") == "external_done" and ap.get("disable_auto_merge"))) \
+                    and ap.get("pr") and (ap.get("finished_at") or 0) > now - WATCH_DAYS * 86400:
                 row = {"source": "github", "id": it["id"], "pr": ap["pr"], "auto_merge": bool(ap.get("auto_merge")),
                        "ci_failed": bool(ap.get("ci_failed_at")), "merge_go": bool(ap.get("merge_go"))}
                 if ap.get("reviewed_sha"):
                     row["reviewed_sha"] = ap["reviewed_sha"]
                 if ap.get("disable_auto_merge"):
                     row["disable_auto_merge"] = True
-                if ap.get("merge_hold") or ap.get("rejected"):
+                if ap.get("merge_hold") or ap.get("rejected") or ap.get("hands_off"):
                     row["merge_hold"] = True
                 if ap.get("conflict_at"):
                     row["conflict_pending"] = True
@@ -704,7 +927,10 @@ class Autopilot:
         handoff, watch = [], []
         for it in self._all_items():
             ap = self.ap(it)
-            if not self.is_orca(ap) or it.get("status") == "ignored" or ap.get("rejected"):
+            if (not self.is_orca(ap) or it.get("status") in ("ignored", "fixed", "answered")
+                    or ap.get("rejected") or ap.get("hands_off")
+                    or self._external_claimer(it) or self._externally_resolved(it)
+                    or ap.get("stage") in ("handed_off", "external_done")):
                 continue
             row = it if it.get("source") == "github" else (_feedback_row(f, it, quote_limit=12) | {"source": "feedback"})
             if ap.get("stage") == "approved" and ap.get("go") and on and float(ap.get("retry_after") or 0) <= now:
@@ -1386,36 +1612,42 @@ class Autopilot:
                         gh_triage_extra["wakeup_count"] = int(prev_ap.get("wakeup_count") or 0) + 1
                 # 分诊出来之前主人已经 /做 了（12-07 FB-71、FB-72 都是先批后分诊）：还是批准状态，卡片不再问你；
                 # 没批过的新一轮分诊，上一轮的批准不算数
-                already_go = bool(prev_ap.get("go")) and not prev_ap.get("rejected")
-                ap = self._set(it, **base_extra, **gh_triage_extra, triage=t, gate=gate, gate_why=why,
-                               triaged_at=now, stage="approved" if already_go else "triaged", model=_clip(body.get("model"), 60),
-                               **({} if already_go else {"approved_by": None, "approved_at": None}))
-                if already_go and approval_source(prev_ap) == "owner_command":   # 批的时候还没有分诊，现在补上路线
-                    note = self._go_note(ap, "", "主人回了 /做，没带说明")
-                    if note != (ap.get("note") or ""):
-                        ap = self._set(it, note=note)
-                d = body.get("decided") or {}
-                verdict = d.get("verdict") if d.get("verdict") in ("go", "skip", "hold") else ""
-                if peer_extra.get("coalesced_to"):
-                    ap = self._set(it, **peer_extra)
-                elif verdict and not ap.get("rejected") and not ap.get("go"):
-                    if author_capped and verdict == "go":
-                        extra = {"decided": "hold", **peer_extra,
-                                 "decided_reason": f"同一账号 @{base_extra.get('author')} 今日已达自动修复上限，需你手动回 /做 {ref} 确认"}
-                    else:
-                        extra = {"decided": verdict, **peer_extra, "decided_reason": _clip(d.get("reason"), 300),
-                                 "decided_choice": _clip(d.get("choice"), 300)}
-                        if verdict == "go":
-                            extra.update(go=True, stage="approved", decided_go=True,
-                                         approved_by="decision_agent", approved_at=now,
-                                         note=ap.get("note") or extra["decided_choice"]
-                                         or self._go_note(ap, "", "决策 agent 判了做", always=True))
-                        elif verdict == "skip":
-                            extra.update(rejected=True)
-                    ap = self._set(it, **extra)
-                elif peer_extra:
-                    ap = self._set(it, **peer_extra)
-                self._notify(it, self.card(it, ap), now, kind=self._card_kind(ap))
+                ext_taken = bool(self._external_claimer(it) or self._externally_resolved(it) or prev_ap.get("hands_off"))
+                if ext_taken:
+                    keep_stage = "external_done" if self._externally_resolved(it) else "handed_off"
+                    ap = self._set(it, **base_extra, **gh_triage_extra, triage=t, gate=gate, gate_why=why,
+                                   triaged_at=now, stage=keep_stage, go=False, model=_clip(body.get("model"), 60))
+                else:
+                    already_go = bool(prev_ap.get("go")) and not prev_ap.get("rejected")
+                    ap = self._set(it, **base_extra, **gh_triage_extra, triage=t, gate=gate, gate_why=why,
+                                   triaged_at=now, stage="approved" if already_go else "triaged", model=_clip(body.get("model"), 60),
+                                   **({} if already_go else {"approved_by": None, "approved_at": None}))
+                    if already_go and approval_source(prev_ap) == "owner_command":   # 批的时候还没有分诊，现在补上路线
+                        note = self._go_note(ap, "", "主人回了 /做，没带说明")
+                        if note != (ap.get("note") or ""):
+                            ap = self._set(it, note=note)
+                    d = body.get("decided") or {}
+                    verdict = d.get("verdict") if d.get("verdict") in ("go", "skip", "hold") else ""
+                    if peer_extra.get("coalesced_to"):
+                        ap = self._set(it, **peer_extra)
+                    elif verdict and not ap.get("rejected") and not ap.get("go"):
+                        if author_capped and verdict == "go":
+                            extra = {"decided": "hold", **peer_extra,
+                                     "decided_reason": f"同一账号 @{base_extra.get('author')} 今日已达自动修复上限，需你手动回 /做 {ref} 确认"}
+                        else:
+                            extra = {"decided": verdict, **peer_extra, "decided_reason": _clip(d.get("reason"), 300),
+                                     "decided_choice": _clip(d.get("choice"), 300)}
+                            if verdict == "go":
+                                extra.update(go=True, stage="approved", decided_go=True,
+                                             approved_by="decision_agent", approved_at=now,
+                                             note=ap.get("note") or extra["decided_choice"]
+                                             or self._go_note(ap, "", "决策 agent 判了做", always=True))
+                            elif verdict == "skip":
+                                extra.update(rejected=True)
+                        ap = self._set(it, **extra)
+                    elif peer_extra:
+                        ap = self._set(it, **peer_extra)
+                    self._notify(it, self.card(it, ap), now, kind=self._card_kind(ap))
             elif ev == "gh_replied":
                 prev_cmts = int(self.ap(it).get("triaged_comments") or it.get("comments") or 0)
                 cmts = int(body["comments"]) if body.get("comments") is not None else prev_cmts + 1
@@ -1438,9 +1670,22 @@ class Autopilot:
                 self._notify(it, f"🤖 {code} 提单人反馈测试版仍未解决，已重新排入调查：{ap.get('reopen_reason') or it.get('title', '')}",
                              now, kind="info")
             elif ev == "start":
+                ext = self._external_claimer(it)
+                if ext:
+                    raise ConflictError(f"{code} 已被 {ext} 认领处理中，自动驾驶放弃开工", owner=ext, stage="in_progress")
+                if self._externally_resolved(it):
+                    raise ConflictError(f"{code} 已处理完成，自动驾驶放弃开工", owner="done", stage=it.get("status") or "fixed")
+                cur = self.ap(it)
+                if cur.get("rejected"):
+                    raise ConflictError(f"{code} 已被 /别做 跳过，自动驾驶放弃开工", owner="owner", stage="rejected")
+                if cur.get("hands_off"):
+                    raise ConflictError(f"{code} 已由 {cur.get('hands_off_by') or '其他代理'} 接管，自动驾驶放弃开工",
+                                        owner=cur.get("hands_off_by") or "external", stage="handed_off")
+                dup = self._dup_busy(it)
+                if dup:
+                    raise ConflictError(f"{code} 同源条目 {dup} 正在处理或已完成，自动驾驶放弃开工", owner=dup, stage="duplicate")
                 # go 只表示「排着等开工」，开工就清；批准来源 approved_by 留着，解冲突、修 CI 的复审靠它
                 # （12-07 FB-60 #1578 解完冲突复审拿到 go=false、approval_source=pending，判成「越权开工」退回）
-                cur = self.ap(it)
                 src = approval_source(cur)
                 keep = ({"approved_by": src, "approved_at": cur.get("approved_at") or now}
                         if src and cur.get("approved_by") != src else {})
@@ -1451,8 +1696,21 @@ class Autopilot:
             elif ev == "issue":
                 ap = self._set(it, **base_extra, issue=int(body.get("issue") or 0) or None)
             elif ev == "orca_started":
-                # Mac 开好 issue、在 Orca 起了 worktree 和 agent：算开工，等 agent 出 PR（守护进程按分支轮询）
+                ext = self._external_claimer(it)
+                if ext:
+                    raise ConflictError(f"{code} 已被 {ext} 认领处理中，Orca 路由放弃开工", owner=ext, stage="in_progress")
+                if self._externally_resolved(it):
+                    raise ConflictError(f"{code} 已处理完成，Orca 路由放弃开工", owner="done", stage=it.get("status") or "fixed")
                 cur = self.ap(it)
+                if cur.get("rejected"):
+                    raise ConflictError(f"{code} 已被 /别做 跳过，Orca 路由放弃开工", owner="owner", stage="rejected")
+                if cur.get("hands_off"):
+                    raise ConflictError(f"{code} 已由 {cur.get('hands_off_by') or '其他代理'} 接管，Orca 路由放弃开工",
+                                        owner=cur.get("hands_off_by") or "external", stage="handed_off")
+                dup = self._dup_busy(it)
+                if dup:
+                    raise ConflictError(f"{code} 同源条目 {dup} 正在处理或已完成，Orca 路由放弃开工", owner=dup, stage="duplicate")
+                # Mac 开好 issue、在 Orca 起了 worktree 和 agent：算开工，等 agent 出 PR（守护进程按分支轮询）
                 src = approval_source(cur)
                 keep = ({"approved_by": src, "approved_at": cur.get("approved_at") or now}
                         if src and cur.get("approved_by") != src else {})
@@ -1468,9 +1726,12 @@ class Autopilot:
             elif ev == "orca_fallback":
                 # Orca 不可用（没开、CLI 报错、找不到浮屿仓库）：退回普通的 agy 路线，私聊主人说一声
                 reason = _clip(plain_reason(body.get("reason")), 300)
-                ap = self._set(it, **base_extra, impl_route=None, orca_fallback=reason, stage="approved", go=True,
-                               started_at=None, stuck=None)
-                self._notify(it, f"🛠 {code} 没交给 Orca：{reason}\n已改走自动驾驶自己的 agy 路线，出了 PR 照常告诉你。", now)
+                if self._external_claimer(it) or self._externally_resolved(it) or self.ap(it).get("hands_off"):
+                    ap = self._set(it, **base_extra, impl_route=None, orca_fallback=reason, go=False)
+                else:
+                    ap = self._set(it, **base_extra, impl_route=None, orca_fallback=reason, stage="approved", go=True,
+                                   started_at=None, stuck=None)
+                    self._notify(it, f"🛠 {code} 没交给 Orca：{reason}\n已改走自动驾驶自己的 agy 路线，出了 PR 照常告诉你。", now)
             elif ev == "pr":
                 pr = int(body.get("pr") or 0)
                 vis_url = _clip(body.get("visual_url"), 240)
@@ -1482,22 +1743,31 @@ class Autopilot:
                             clean_m[mk] = max(0, int(raw_m[mk]))
                 if body.get("branch"):
                     base_extra = {**base_extra, "branch": _clip(body.get("branch"), 120)}
-                ap = self._set(it, **base_extra, stage="pr", pr=pr, pr_url=_clip(body.get("url"), 200), finished_at=now,
-                               reviewed_sha=_clip(body.get("reviewed_sha"), 64),
-                               visual_url=vis_url,
-                               **({"metrics": clean_m} if clean_m else {}),
-                               review=_clip(body.get("review"), 300), tests=_clip(body.get("tests"), 300),
-                               auto_merge=bool(body.get("auto_merge")), why_manual=_clip(body.get("why_manual"), 200),
-                               silence_merge=not body.get("auto_merge") and self.merge_wait() > 0
-                               and body.get("decided_merge") != "hold",
-                               merge_go=False, merge_hold=body.get("decided_merge") == "hold",
-                               decided_merge=_clip(body.get("decided_merge"), 20),
-                               decided_reason=_clip(body.get("decided_reason"), 300) or self.ap(it).get("decided_reason", ""))
-                if not is_gh:
-                    self.b.feedback.set_fields(it, agent_pr=pr, claimed_note=f"自动驾驶出了 draft PR #{pr}")
-                if body.get("visual_base64"):
-                    self._send_owner_preview_image(str(body.get("visual_base64")), now)
-                self._notify(it, self._pr_text(it, ap), now, kind="info" if ap.get("auto_merge") else "decide")
+                cur_ap = self.ap(it)
+                if self._external_claimer(it) or self._externally_resolved(it) or cur_ap.get("hands_off"):
+                    keep_stage = "external_done" if self._externally_resolved(it) else "handed_off"
+                    ap = self._set(it, **base_extra, stage=keep_stage, go=False, auto_merge=False,
+                                   silence_merge=False, merge_hold=True,
+                                   superseded_pr=pr, superseded_pr_url=_clip(body.get("url"), 200),
+                                   superseded_at=now, **({"metrics": clean_m} if clean_m else {}))
+                    ap = {**ap, "superseded": True}
+                else:
+                    ap = self._set(it, **base_extra, stage="pr", pr=pr, pr_url=_clip(body.get("url"), 200), finished_at=now,
+                                   reviewed_sha=_clip(body.get("reviewed_sha"), 64),
+                                   visual_url=vis_url,
+                                   **({"metrics": clean_m} if clean_m else {}),
+                                   review=_clip(body.get("review"), 300), tests=_clip(body.get("tests"), 300),
+                                   auto_merge=bool(body.get("auto_merge")), why_manual=_clip(body.get("why_manual"), 200),
+                                   silence_merge=not body.get("auto_merge") and self.merge_wait() > 0
+                                   and body.get("decided_merge") != "hold",
+                                   merge_go=False, merge_hold=body.get("decided_merge") == "hold",
+                                   decided_merge=_clip(body.get("decided_merge"), 20),
+                                   decided_reason=_clip(body.get("decided_reason"), 300) or self.ap(it).get("decided_reason", ""))
+                    if not is_gh:
+                        self.b.feedback.set_fields(it, agent_pr=pr, claimed_note=f"自动驾驶出了 draft PR #{pr}")
+                    if body.get("visual_base64"):
+                        self._send_owner_preview_image(str(body.get("visual_base64")), now)
+                    self._notify(it, self._pr_text(it, ap), now, kind="info" if ap.get("auto_merge") else "decide")
             elif ev == "auto_merge_on":
                 ap = self._set(it, auto_merge=True, merge_go=False, disable_auto_merge=False, auto_merge_at=now)
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 等了 {_dur(self.merge_wait())}没回复，"
@@ -1513,32 +1783,41 @@ class Autopilot:
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 没开成自动合并：{ap['auto_merge_error']}\n"
                                  f"{ap.get('pr_url', '')}\n要合就回「合并」。", now)
             elif ev == "stuck":
-                ap = self._set(it, **base_extra, stage="stuck", finished_at=now, stuck=_clip(plain_reason(body.get("reason")), 400))
-                if not is_gh:
-                    self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
-                hint = (f"要人接手就看 {it.get('html_url') or f'issue #{iid}'}，或补充说明后 /做 {ref} 再试一次。"
-                        if is_gh else f"要人接手就 fuxi-fb claim {iid}，或补充说明后 /做 {iid} 再试一次。")
-                self._notify(it, f"🤖 {code} 没修成：{ap['stuck']}\n{hint}", now)
+                if self._external_claimer(it) or self._externally_resolved(it) or self.ap(it).get("hands_off"):
+                    ap = self.ap(it)
+                else:
+                    ap = self._set(it, **base_extra, stage="stuck", finished_at=now, stuck=_clip(plain_reason(body.get("reason")), 400))
+                    if not is_gh and self._can_reset_fb_status(it):
+                        self.b.feedback.release(iid)
+                    hint = (f"要人接手就看 {it.get('html_url') or f'issue #{iid}'}，或补充说明后 /做 {ref} 再试一次。"
+                            if is_gh else f"要人接手就 fuxi-fb claim {iid}，或补充说明后 /做 {iid} 再试一次。")
+                    self._notify(it, f"🤖 {code} 没修成：{ap['stuck']}\n{hint}", now)
             elif ev == "retry_hold":
                 cur_ap = self.ap(it)
-                retries = int(cur_ap.get("auto_retries") or 0) + 1
-                ap = self._set(
-                    it, **base_extra, stage="approved", go=True, started_at=None, stuck=None,
-                    auto_retries=retries, retry_after=now + 120,
-                    last_retry_reason=_clip(body.get("reason"), 300),
-                )
-                if not is_gh:
-                    self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
+                if self._external_claimer(it) or self._externally_resolved(it) or cur_ap.get("hands_off"):
+                    ap = cur_ap
+                else:
+                    retries = int(cur_ap.get("auto_retries") or 0) + 1
+                    ap = self._set(
+                        it, **base_extra, stage="approved", go=True, started_at=None, stuck=None,
+                        auto_retries=retries, retry_after=now + 120,
+                        last_retry_reason=_clip(body.get("reason"), 300),
+                    )
+                    if not is_gh and self._can_reset_fb_status(it):
+                        self.b.feedback.release(iid)
             elif ev == "interrupted":
-                # Mac 守护进程重启时放回上次开了工、没做完的；只认还停在「在修」的（已出 PR、卡住的不动）
+                # Mac 守护进程重启时放回上次开了工、没做完的；只认还停在「在修」的（已出 PR、卡住、已被接管的不动）
                 ap = self.ap(it)
-                if ap.get("stage") == "running":
+                if (ap.get("stage") == "running" and not self._external_claimer(it)
+                        and not self._externally_resolved(it) and not ap.get("hands_off")):
                     ap = self._set(it, **base_extra, stage="approved", go=True, started_at=None, stuck=None)
-                    if not is_gh:
-                        self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
+                    if not is_gh and self._can_reset_fb_status(it):
+                        self.b.feedback.release(iid)
             elif ev in ("auth_hold", "quota_hold"):
                 cur_ap = self.ap(it)
-                if cur_ap.get("stage") == "pr":
+                if self._external_claimer(it) or self._externally_resolved(it) or cur_ap.get("hands_off"):
+                    ap = cur_ap
+                elif cur_ap.get("stage") == "pr":
                     extra_rb: dict = {}
                     if cur_ap.get("ci_fixing"):
                         extra_rb.update(ci_fixing=None, ci_fix_due=True,
@@ -1549,8 +1828,8 @@ class Autopilot:
                     ap = self._set(it, **base_extra, **extra_rb)
                 else:
                     ap = self._set(it, **base_extra, stage="approved", go=True, started_at=None, stuck=None)
-                    if not is_gh:
-                        self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
+                    if not is_gh and self._can_reset_fb_status(it):
+                        self.b.feedback.release(iid)
             elif ev == "merged":
                 m_sha = _clip(body.get("sha"), 64)
                 ap = self._set(it, **base_extra, stage="merged", merged_at=now, merge_sha=m_sha)
@@ -1573,10 +1852,13 @@ class Autopilot:
                 nxt = "，会随下一班 beta 发出" if self.mode() == "beta" else "，等你发版"
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 已合并{nxt}：{it.get('title', '')}", now, kind="info")
             elif ev == "closed":
-                ap = self._set(it, **base_extra, stage="closed", closed_at=now)
-                if not is_gh:
-                    self.b.feedback.set_fields(it, status="known" if it.get("issue") else "new")
-                self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 被关掉了，没合并。要重做回 /做 {ref}。", now, kind="info")
+                if self._externally_resolved(it) or self.ap(it).get("stage") == "external_done":
+                    ap = self._set(it, **base_extra, closed_at=now, disable_auto_merge=False)
+                else:
+                    ap = self._set(it, **base_extra, stage="closed", closed_at=now)
+                    if not is_gh and self._can_reset_fb_status(it):
+                        self.b.feedback.release(iid)
+                    self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 被关掉了，没合并。要重做回 /做 {ref}。", now, kind="info")
             elif ev == "hands_off":
                 # 别的会话或人正在这个 PR 分支上推（12-07 统管给 #1621 推合并提交）：不自动 rebase、不自动修 CI
                 on = bool(body.get("on", True))
@@ -1591,6 +1873,10 @@ class Autopilot:
                 self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} CI 没过：{ap['ci_failed']}\n"
                                  f"{ap.get('pr_url', '')}\n{tail}", now, kind="info" if due else "decide")
             elif ev == "ci_fix_start":
+                if self.ap(it).get("hands_off") or self._external_claimer(it) or self._externally_resolved(it):
+                    raise ConflictError(f"{code} 已由其他代理接管或结单，跳过自动修 CI",
+                                        owner=self._external_claimer(it) or self.ap(it).get("hands_off_by") or "external",
+                                        stage=self.ap(it).get("stage") or "handed_off")
                 ap = self._set(it, ci_fix_due=False, ci_fixing=now, ci_rounds=int(self.ap(it).get("ci_rounds") or 0) + 1)
             elif ev in ("ci_rerun", "ci_fix_pushed"):
                 extra_sha = {"reviewed_sha": _clip(body.get("reviewed_sha"), 64)} if body.get("reviewed_sha") else {}
@@ -1615,6 +1901,10 @@ class Autopilot:
                 else:
                     self._notify(it, f"🤖 {code} 的 PR #{ap.get('pr')} 再次冲突，已暂停自动合并，请人工处理：\n{ap.get('pr_url', '')}", now)
             elif ev == "rebase_start":
+                if self.ap(it).get("hands_off") or self._external_claimer(it) or self._externally_resolved(it):
+                    raise ConflictError(f"{code} 已由其他代理接管或结单，跳过自动解冲突",
+                                        owner=self._external_claimer(it) or self.ap(it).get("hands_off_by") or "external",
+                                        stage=self.ap(it).get("stage") or "handed_off")
                 ap = self._set(it, rebase_due=False, rebasing=now, rebase_rounds=int(self.ap(it).get("rebase_rounds") or 0) + 1)
             elif ev == "rebased":
                 ap = self._set(it, rebasing=None, conflict_at=None, rebase_due=False,
@@ -1725,9 +2015,13 @@ class Autopilot:
         12-07 主人 13:27、13:33 已经 /做 58、/做 60，13:56 的攒卡又把这两件列成待拍板，主人只好再批一遍；
         15:44 那张又列了 15:00 就批过的 FB-71。"""
         it = self._resolve_target(x.get("code") or "")[0]
-        if it is None or it.get("status") == "ignored":
+        if it is None or it.get("status") in ("ignored", "fixed", "answered"):
+            return False
+        if self._external_claimer(it) or self._externally_resolved(it):
             return False
         ap = self.ap(it)
+        if ap.get("hands_off") or ap.get("stage") in ("handed_off", "external_done"):
+            return False
         at = float(x.get("at") or 0)
         mark = x.get("mark")
         if isinstance(mark, list):
@@ -1942,7 +2236,8 @@ class Autopilot:
         out = []
         for it in self._all_items():
             ap = self.ap(it)
-            if ap.get("stage") != "triaged" or ap.get("go") or ap.get("rejected") or ap.get("coalesced_to"):
+            if (ap.get("stage") != "triaged" or ap.get("go") or ap.get("rejected") or ap.get("coalesced_to")
+                    or ap.get("hands_off") or self._external_claimer(it) or self._externally_resolved(it)):
                 continue
             d = ap.get("decided")
             if not (d == "hold" or (ap.get("gate") == "propose" and d not in ("go", "skip"))):
@@ -1966,7 +2261,9 @@ class Autopilot:
             if (ap.get("stage") == "triaged" and not ap.get("notified_at") and not ap.get("outbox")
                     and not ap.get("card_queued_at") and (ap.get("triaged_at") or 0) > now - 86400
                     and float(ap.get("batched_at") or 0) < float(ap.get("triaged_at") or 0)
-                    and not ap.get("go") and not ap.get("rejected")):
+                    and not ap.get("go") and not ap.get("rejected")
+                    and not ap.get("hands_off") and not self._external_claimer(it)
+                    and not self._externally_resolved(it)):
                 self._set(it, outbox=[self._entry(it, self.card(it, ap), now, self._card_kind(ap))])
             box = self.ap(it).get("outbox") or []
             if box and now - min(m.get("at", 0) for m in box) > 60:
@@ -2001,7 +2298,8 @@ class Autopilot:
         for it in self._all_items():
             ap = self.ap(it)
             if (ap.get("stage") != "pr" or not ap.get("silence_merge") or ap.get("auto_merge") or ap.get("merge_go")
-                    or ap.get("merge_hold") or ap.get("rejected") or ap.get("outbox")):
+                    or ap.get("merge_hold") or ap.get("rejected") or ap.get("hands_off") or ap.get("outbox")
+                    or self._external_claimer(it) or self._externally_resolved(it)):
                 continue
             seen = self.seen_at(it, now)
             if not seen or seen < (ap.get("finished_at") or 0) or now - seen < wait:
@@ -2057,7 +2355,9 @@ class Autopilot:
             if not c or item_code(c) == mine:
                 continue
             a = self.ap(c)
-            if a.get("stage") in ("running", "pr", "merged", "released"):
+            if self._external_claimer(c) or self._externally_resolved(c):
+                return item_code(c)
+            if a.get("stage") in ("running", "pr", "merged", "released", "handed_off", "external_done"):
                 return item_code(c)
             if a.get("go") or a.get("stage") == "approved":
                 other_gh = c.get("source") == "github"
@@ -2131,6 +2431,13 @@ class Autopilot:
                                                                if ap.get("decided_merge") != ap.get("decided") else ""))
         if ap.get("merge_hold"):
             lines.append("合并：拦着，等你回「合并」")
+        ext = self._external_claimer(it) or ap.get("hands_off_by")
+        if ext and (ap.get("hands_off") or ap.get("stage") == "handed_off"):
+            lines.append(f"外部接管：{ext} 处理中，自动驾驶已让路")
+        if ap.get("external_pr"):
+            lines.append(f"外部代理已修完：PR #{ap['external_pr']}")
+        if ap.get("superseded_pr"):
+            lines.append(f"已作废的自动驾驶 PR：#{ap['superseded_pr']}（其他代理已接管/修完）")
         if ap.get("stuck") or ap.get("error"):
             lines.append("卡住：" + _clip(ap.get("stuck") or ap.get("error"), 200))
         return "\n".join(lines)
@@ -2201,7 +2508,8 @@ class Autopilot:
         for it in self._all_items():
             ap = self.ap(it)
             if (ap.get("stage") != "triaged" or ap.get("go") or ap.get("rejected") or ap.get("decided") == "hold"
-                    or ap.get("author_capped")
+                    or ap.get("author_capped") or ap.get("hands_off")
+                    or self._external_claimer(it) or self._externally_resolved(it)
                     or ap.get("gate") not in ("auto_fix", "propose")
                     or it.get("status") not in ("new", "known", "reopened")):
                 continue
@@ -2466,6 +2774,9 @@ class Autopilot:
             return f"{code} 不自动处理了。" + ("（正在跑的这一轮会做完）" if ap.get("stage") == "running" else "")
         if it.get("status") == "ignored":
             return f"{code} 已忽略，先 fuxi-fb unignore {it['id']}。"
+        ext = self._external_claimer(it)
+        if ext:
+            return f"{code} 正由 {ext} 认领处理中，自动驾驶不重复开工；要改由自动驾驶修先执行 fuxi-fb release {it['id']}。"
         if ap.get("stage") == "running":
             return f"{code} 已经在修了" + ("（在 Orca 里）。" if self.is_orca(ap) else "。")
         if ap.get("stage") == "pr":
@@ -2476,6 +2787,9 @@ class Autopilot:
             return f"{code} 已经出了 draft PR #{ap.get('pr')}，要重做先在 GitHub 上关掉它。"
         if ap.get("stage") in ("merged", "released"):
             return f"{code} 的 PR #{ap.get('pr')} 已经合并了。"
+        if it.get("status") == "fixed" or ap.get("stage") == "external_done":
+            pr = it.get("agent_pr") or ap.get("external_pr") or ap.get("pr")
+            return f"{code} 已经处理完成" + (f"（PR #{pr}）。" if pr else "。")
         if self.mode() == "off":
             return "自动驾驶关着，先 /autopilot 恢复。"
         if ap.get("decided") in ("skip", "hold") or (ap.get("gate") and ap.get("gate") != "auto_fix"):

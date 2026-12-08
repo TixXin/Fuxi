@@ -86,10 +86,15 @@ TOOLS = [
     {"name": "feedback_show", "description": "看一条群反馈的详情：原话、反馈人环境、附件名、关联 issue / PR、自动驾驶分诊结论。",
      "inputSchema": {"type": "object", "properties": {"id": {"type": ["integer", "string"], "description": "如 51 或 FB-51"}},
                      "required": ["id"]}},
-    {"name": "feedback_claim", "description": "认领一条群反馈开始修（状态改成处理中，浮汐不会再派自动驾驶去修它）。",
+    {"name": "feedback_claim", "description": "认领一条群反馈开始修（状态改成处理中，浮汐不会再派自动驾驶去修它；若自动驾驶或其他代理正在修会报 409 冲突，确认接管需传 force=true）。",
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": ["integer", "string"]}, "by": {"type": "string", "description": "谁在修，默认 claude-code"},
-         "branch": {"type": "string"}, "note": {"type": "string"}}, "required": ["id"]}},
+         "branch": {"type": "string"}, "note": {"type": "string"},
+         "force": {"type": "boolean", "description": "强制接管已被自动驾驶或其他代理认领的条目"}}, "required": ["id"]}},
+    {"name": "feedback_release", "description": "释放一条群反馈的认领（不修了时交回队列，解除自动驾驶让路）。",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": ["integer", "string"]}, "by": {"type": "string", "description": "当前认领者，默认 claude-code"},
+         "force": {"type": "boolean", "description": "强制释放他人认领"}}, "required": ["id"]}},
     {"name": "feedback_done", "description": "修完结单：记下 PR / issue，发版时浮汐会回群 @ 反馈人。",
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": ["integer", "string"]}, "pr": {"type": "integer"}, "issue": {"type": "integer"},
@@ -128,9 +133,19 @@ def run_tool(api: Api, name: str, args: dict) -> str:
         return json.dumps(out, ensure_ascii=False, indent=1)
     if name == "feedback_claim":
         iid = _id(args.get("id"))
-        d = api.call("POST", f"/feedback/{iid}/claim", {"by": args.get("by") or "claude-code",
-                                                         "branch": args.get("branch") or "", "note": args.get("note") or ""})
+        body = {"by": args.get("by") or "claude-code",
+                "branch": args.get("branch") or "", "note": args.get("note") or ""}
+        if args.get("force"):
+            body["force"] = True
+        d = api.call("POST", f"/feedback/{iid}/claim", body)
         return f"已认领 FB-{iid}：{(d.get('item') or {}).get('title', '')}"
+    if name == "feedback_release":
+        iid = _id(args.get("id"))
+        body = {"by": args.get("by") or "claude-code"}
+        if args.get("force"):
+            body["force"] = True
+        d = api.call("POST", f"/feedback/{iid}/release", body)
+        return f"已释放 FB-{iid}：{(d.get('item') or {}).get('status', '')}"
     if name == "feedback_done":
         iid = _id(args.get("id"))
         body = {k: args[k] for k in ("pr", "issue", "note") if args.get(k)}

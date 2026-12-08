@@ -20,6 +20,9 @@ description: 在 Fuyu 等本地开发会话中直接拉取、查看截图、认�
    ```bash
    fuxi-fb claim 7 --download-images
    ```
+   - 认领成功后会自动让浮汐自动驾驶（含关联 GitHub Issue）让路，避免重复修和重复开 PR。
+   - **冲突保护**：如果浮汐自动驾驶或其他本地代理已经在修、或自动驾驶已开 PR，接口会返回 `HTTP 409` 并提示当前占用者 / PR 号；请先查看对应 PR 或向用户确认，确实需要接管时再加 `--force`（`fuxi-fb claim 7 --force --download-images`）。
+   - 如果认领后中途停手不修了，执行 `fuxi-fb release 7` 释放认领，让自动驾驶或其他代理可以继续接手。
    - 如果该条目带附件，命令会把截图（`*.jpg`，尽量是原图）和群友发的视频（`*.mp4`）下载到 `/tmp/fuxi-fb/FB-7/` 并打印路径；**必须用文件读取工具查看所有下载的截图**后再开始排查代码。
    - 视频用 `ffmpeg -i x.mp4 -vf fps=1 /tmp/fuxi-fb/FB-7/frame_%02d.jpg` 抽帧后再看；`*_vcover.jpg` 只是视频封面（服务器上的微信还没下载那个视频），有人在微信里点开后会自动换成 `.mp4`；也可以 `fuxi-fb fetch-videos 7` 让服务器上的微信去点开（一两分钟后重新下载）。
    - 仅查看不认领时用 `fuxi-fb show 7 --download-images`。

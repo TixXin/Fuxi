@@ -499,11 +499,14 @@ def serve(bridge: "Bridge") -> None:
                 return self._json(200, {"ok": True, "url": url})
             m_ap_gh = re.fullmatch(r"/autopilot/github/(\d+)", path)
             if m_ap_gh:
+                from .autopilot import ConflictError
                 body = self._body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
                 if body is None:
                     return
                 try:
                     return self._json(200, {"ok": True, "autopilot": bridge.autopilot.record_gh(int(m_ap_gh.group(1)), body)})
+                except ConflictError as e:
+                    return self._json(409, {"ok": False, "conflict": True, "error": str(e), **e.extra})
                 except ValueError as e:
                     return self._json(400, {"ok": False, "error": str(e)})
             m_ap = re.fullmatch(r"/feedback/(\d+)/(autopilot|issue)", path)
@@ -515,8 +518,8 @@ def serve(bridge: "Bridge") -> None:
                     return self._json(200, {"ok": True, **handlers.feedback_autopilot(
                         bridge, int(m_ap.group(1)), m_ap.group(2), body)})
                 except handlers.HandlerError as e:
-                    return self._json(e.code, {"ok": False, "error": str(e)})
-            m_fb_act = re.fullmatch(r"/feedback/(\d+)/(claim|done|ignore|unignore)", path)
+                    return self._json(e.code, {"ok": False, "error": str(e), **e.extra})
+            m_fb_act = re.fullmatch(r"/feedback/(\d+)/(claim|release|done|ignore|unignore)", path)
             if m_fb_act:
                 iid = int(m_fb_act.group(1))
                 act = m_fb_act.group(2)
@@ -527,13 +530,16 @@ def serve(bridge: "Bridge") -> None:
                     if act == "claim":
                         item = handlers.feedback_claim(bridge, iid, body)
                         return self._json(200, {"ok": True, "item": item})
+                    if act == "release":
+                        item = handlers.feedback_release(bridge, iid, body)
+                        return self._json(200, {"ok": True, "item": item})
                     if act == "done":
                         item = handlers.feedback_done(bridge, iid, body)
                         return self._json(200, {"ok": True, "item": item})
                     res = handlers.feedback_ignore(bridge, iid, on=(act == "ignore"))
                     return self._json(200, {"ok": True, **res})
                 except handlers.HandlerError as e:
-                    return self._json(e.code, {"ok": False, "error": str(e)})
+                    return self._json(e.code, {"ok": False, "error": str(e), **e.extra})
             m = re.fullmatch(r"/schedule/(\d+)/cancel", path)
             if m:
                 try:

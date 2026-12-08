@@ -225,19 +225,73 @@ def api(method: str, path: str, body: dict | None = None, timeout: float = 60, r
 
 
 DRY = False   # dryfix：整条修复流程照跑，但不开 issue、不推送、不开 PR、不回写 bridge
+AUTOPILOT_CLAIMANTS = frozenset({"autopilot", "orca"})
+
+
+class ClaimConflict(RuntimeError):
+    """条目已被其他代理认领、结单或 /别做：自动驾驶静默让路，不记 stuck、不自动重试。"""
 
 
 def api_retry(method: str, path: str, body: dict | None = None) -> dict:
-    """回写结果用：桥接重新部署要 1～2 分钟，只试一次的话 PR 开了却没记上，3 小时后会被当成断线重修（2026-12-04 FB-51）。"""
+    """回写结果用：桥接重新部署要 1～2 分钟，只试一次的话 PR 开了却没记上，3 小时后会被当成断线重修（2026-12-04 FB-51）。
+    HTTP 409 认领冲突和 4xx 客户端错误不重试。"""
     deadline = time.time() + 300
     while True:
         try:
             return api(method, path, body)
+        except ClaimConflict:
+            raise
+        except urllib.error.HTTPError as e:
+            if e.code == 409:
+                raw = ""
+                try:
+                    raw = e.read().decode("utf-8", "replace")
+                except Exception:
+                    pass
+                try:
+                    msg = json.loads(raw).get("error") or raw
+                except ValueError:
+                    msg = raw or str(e)
+                raise ClaimConflict(msg) from None
+            if 400 <= e.code < 500 or time.time() > deadline:
+                raise
+            log(f"回写 {path} 失败（{e}），15 秒后重试")
+            time.sleep(15)
         except Exception as e:
             if time.time() > deadline:
                 raise
             log(f"回写 {path} 失败（{e}），15 秒后重试")
             time.sleep(15)
+
+
+def ownership_lost(n: int, src: str) -> str:
+    """开工中、每轮写代码前、推送/开 PR 前向 bridge 复核归属：已被其他代理认领/结单/接管或主人 /别做 时返回原因，否则空串。"""
+    if DRY:
+        return ""
+    path = f"/autopilot/github/{n}" if src == "github" else f"/feedback/{n}"
+    try:
+        it = (api("GET", path).get("item") or {})
+    except Exception:
+        return ""
+    if not it:
+        return ""
+    st = str(it.get("status") or "")
+    if st in ("fixed", "answered", "ignored"):
+        pr = it.get("agent_pr")
+        return f"条目状态已变为 {st}" + (f"（PR #{pr}）" if pr else "")
+    if st == "in_progress":
+        who = str(it.get("claimed_by") or "").strip()
+        if who and who.lower() not in AUTOPILOT_CLAIMANTS:
+            return f"已被 {who} 认领处理中"
+    ap = it.get("autopilot") or {}
+    if ap.get("rejected"):
+        return "主人回了 /别做"
+    if ap.get("hands_off"):
+        return f"已由 {ap.get('hands_off_by') or '其他代理'} 接管（hands_off）"
+    ap_st = str(ap.get("stage") or "")
+    if ap_st in ("handed_off", "external_done", "merged", "released"):
+        return f"自动驾驶阶段已变为 {ap_st}"
+    return ""
 
 
 def item_source(it: dict) -> str:
@@ -2325,7 +2379,11 @@ def _ci_fix(it: dict, q: dict, st: dict) -> None:
     pr, branch = ap.get("pr"), item_branch(it)
     logf = os.path.join(LOGS, f"{slug}-ci-{time.strftime('%m%d%H%M')}.log")
     jobs = failed_jobs(pr)
-    post_event(n, "ci_fix_start", source=src)
+    try:
+        post_event(n, "ci_fix_start", source=src)
+    except ClaimConflict as e:
+        log(f"{code} 修 CI 让路：{e}")
+        return
     if not jobs:
         post_event(n, "ci_rerun", source=src, reason="现在没有失败的检查了（可能已经有人重跑过）")
         return
@@ -2359,6 +2417,8 @@ def _ci_fix(it: dict, q: dict, st: dict) -> None:
             post_event(n, "ci_fix_pushed", source=src, reason=reason, reviewed_sha=reviewed_sha)
         else:
             post_event(n, "ci_gave_up", source=src, reason=reason)
+    except ClaimConflict as e:
+        log(f"{code} 修 CI 中途归属变更，停止推送：{e}")
     except AuthNeeded as e:
         log(f"{code} 修 CI 因 agy 未登录暂停并保留重试资格：{e}")
         post_event(n, "auth_hold", source=src, reason=str(e))
@@ -2424,6 +2484,9 @@ def repair_ci(it: dict, q: dict, t: dict, branch: str, logs: dict, d: dict | Non
     if rv.get("suspicious") or rv["verdict"] != "approve":
         raise Stuck(f"修 CI 后交叉审查没通过：{rv.get('summary')}")
     reviewed_sha = branch_head_sha(branch)
+    lost = ownership_lost(n, src)
+    if lost:
+        raise ClaimConflict(lost)
     rc, out = git("push", "-q", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
     if rc != 0:
         raise Stuck(f"推送失败（分支可能被别人改过）：{out[-200:]}")
@@ -2448,8 +2511,8 @@ def _rebase_conflict(it: dict, q: dict, st: dict) -> None:
     t = ap.get("triage") or {}
     issue = n if src == "github" else int(ap.get("issue") or it.get("issue") or 0)
     logf = os.path.join(LOGS, f"{slug}-rebase-{time.strftime('%m%d%H%M')}.log")
-    post_event(n, "rebase_start", source=src)
     try:
+        post_event(n, "rebase_start", source=src)
         ensure_keychain(logf)
         inbox = prepare_inbox(it, q["repo"], logf)
         with open(os.path.join(inbox, "triage.json"), "w", encoding="utf-8") as f:
@@ -2493,6 +2556,9 @@ def _rebase_conflict(it: dict, q: dict, st: dict) -> None:
         if rv.get("suspicious") or rv["verdict"] != "approve":
             raise Stuck(f"消解冲突后交叉审查未通过：{rv.get('summary')}")
         reviewed_sha = branch_head_sha(branch)
+        lost = ownership_lost(n, src)
+        if lost:
+            raise ClaimConflict(lost)
         rc_p, out_p = git("push", "-q", "--force-with-lease", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
         if rc_p != 0:
             raise Stuck(f"推送 Rebase 后分支失败：{out_p[-200:]}")
@@ -2506,6 +2572,8 @@ def _rebase_conflict(it: dict, q: dict, st: dict) -> None:
                 else:
                     enable_auto_merge(pr, logf, head_sha=reviewed_sha, branch=branch)
         post_event(n, "rebased", source=src, reviewed_sha=reviewed_sha)
+    except ClaimConflict as e:
+        log(f"{code} 解冲突让路：{e}")
     except AuthNeeded as e:
         log(f"{code} 解冲突因 agy 未登录暂停并保留重试资格：{e}")
         post_event(n, "auth_hold", source=src, reason=str(e))
@@ -2638,8 +2706,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
             return
         it = with_live_note(it)
     log(f"{code} 开工 → {branch}")
-    post_event(n, "start", source=src, branch=branch)
     try:
+        post_event(n, "start", source=src, branch=branch)
         if src == "github":
             issue = n
         else:
@@ -2676,6 +2744,10 @@ def _work(it: dict, q: dict, st: dict) -> None:
             extra = WRAPUP_EXTRA
         start_rnd = 0 if resumed_committed else 1
         for rnd in range(start_rnd, MAX_IMPL_ROUNDS + 1):
+            lost = ownership_lost(n, src)
+            if lost:
+                log(f"{code} 中途归属已变更（{lost}），自动驾驶停止本次修复，不再继续写代码或开 PR")
+                return
             if rnd == 0:
                 log("第 0 轮（不占修复配额）：复用工作区已有的本地提交，直接进入外层门禁校验")
             else:
@@ -2786,6 +2858,10 @@ def _work(it: dict, q: dict, st: dict) -> None:
         if DRY:
             log(f"（演练）到此为止：分支 {branch}（{reviewed_sha[:8]}）在 {PUSH_CLONE}，{len(files)} 个文件 {lines} 行，{red_summary}，没推送、没开 PR")
             return
+        lost = ownership_lost(n, src)
+        if lost:
+            log(f"{code} 开 PR 前复核发现归属已变更（{lost}），放弃推送与开 PR，避免重复 PR")
+            return
         log("推分支、开 draft PR")
         with PUSH_LOCK:
             rc, out = git("push", "-q", "-f", "origin", f"{branch}:{branch}", logf=logf, timeout=600)
@@ -2854,6 +2930,8 @@ def _work(it: dict, q: dict, st: dict) -> None:
                    decided_merge=(dm or {}).get("verdict", ""), decided_reason=(dm or {}).get("reason", ""),
                    metrics=metrics)
         log(f"{code} → PR #{m.group(1)}")
+    except ClaimConflict as e:
+        log(f"{code} 认领冲突，自动驾驶放弃本次开工：{e}")
     except AuthNeeded as e:
         log(f"{code} 因 agy 未登录暂停并放回待修队列：{e}")
         post_event(n, "auth_hold", source=src, reason=str(e))

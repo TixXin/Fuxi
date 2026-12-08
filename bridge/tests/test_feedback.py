@@ -398,6 +398,15 @@ class WiringTest(unittest.TestCase):
         self.assertIn("PR #1299", self.b.feedback._line(self.b.feedback.get(1)))
         self.assertEqual(handlers.feedback_get(self.b, 1)["done_note"], "已修复并提 PR")
 
+        # 已结单的条目默认不允许重复认领；强行认领后可再释放回 known（因已关联 issue）
+        with self.assertRaises(handlers.HandlerError) as cm:
+            handlers.feedback_claim(self.b, 1, {"by": "other"})
+        self.assertEqual(cm.exception.code, 409)
+        handlers.feedback_claim(self.b, 1, {"by": "other", "force": True})
+        rel = handlers.feedback_release(self.b, 1, {"by": "other"})
+        self.assertEqual(rel["status"], "known")
+        self.assertIsNone(self.b.feedback.get(1).get("claimed_by"))
+
 
 if __name__ == "__main__":
     unittest.main()

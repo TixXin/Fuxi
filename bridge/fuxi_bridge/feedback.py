@@ -1198,6 +1198,18 @@ class Feedback:
             self._save()
             return it
 
+    def release(self, iid: int) -> dict | None:
+        with self._lock:
+            it = self.get(iid)
+            if not it:
+                return None
+            if it.get("status") == "in_progress":
+                it["status"] = "known" if it.get("issue") else "new"
+            for k in ("claimed_by", "claimed_at", "claimed_branch", "claimed_note"):
+                it.pop(k, None)
+            self._save()
+            return it
+
     def done(self, iid: int, pr: int | None = None, issue: int | None = None, note: str = "") -> dict | None:
         with self._lock:
             it = self.get(iid)

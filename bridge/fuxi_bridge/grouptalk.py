@@ -22,7 +22,7 @@ import time
 from collections import Counter
 
 from . import knowledge, messages
-from .assist import BUG_Q, FEEDBACK_RE, FUYU_TOPIC_RE, append_context, strip_self_mentions
+from .assist import BUG_Q, FEEDBACK_RE, FUYU_EXPLICIT_RE, FUYU_TOPIC_RE, append_context, strip_self_mentions
 
 log = logging.getLogger("fuxi")
 
@@ -249,9 +249,9 @@ class GroupTalkMixin:
         except (AttributeError, KeyError):
             return resp
         kind = self._turn_kind(payload)
-        if kind in ("", "addressed", "takeover", "continue") or resp.get("commandType") \
+        if kind in ("", "addressed", "takeover", "continue", "fuyu_topic") or resp.get("commandType") \
                 or REMIND_RE.search(str(payload.get("text") or "")):
-            return resp   # 内核的指令回执、设提醒的确认（没 @ 也能设）不拦，不然提醒设上了却没回话
+            return resp   # 内核的指令回执、设提醒的确认、明确提及浮屿/浮汐的回应不拦
         who = payload.get("senderName") or "群友"
         if kind == "quiet":
             sender = payload.get("sender_id") or payload.get("user_id") or ""
@@ -463,8 +463,8 @@ class GroupTalkMixin:
         if self._talking_to_other(payload):
             return
         text = str(payload.get("text") or "")
-        # 像在报问题：带图在问，或者说坏了 / 提建议还带着问句或图（「我没遇到过卡顿」这种聊天不算）
-        reported = bool(FEEDBACK_RE.search(q) or BUG_Q.search(q))
+        # 像在报问题或明确问浮屿：带图在问，或者说坏了 / 提建议 / 提到浮屿并带着问句或图（「我没遇到过卡顿」这种聊天不算）
+        reported = bool(FEEDBACK_RE.search(q) or BUG_Q.search(q) or FUYU_EXPLICIT_RE.search(q))
         if not ("[图片]" in text or knowledge.is_question(q)) or not (reported or "[图片]" in text):
             return
         waits = getattr(self, "_owner_waits", None)
@@ -521,7 +521,9 @@ class GroupTalkMixin:
         q = "\n".join(parts)
         plan = self._triage_proactive(chat, {"senderName": name}, q)
         if plan is not None:
-            if plan["action"] in ("answer", "ack_feedback"):
+            if plan["action"] in ("answer", "ack_feedback") or (plan["action"] == "chat" and FUYU_EXPLICIT_RE.search(q)):
+                return True
+            if FUYU_EXPLICIT_RE.search(q) and knowledge.is_question(q):
                 return True
             log.info("产品助手 %s：%s 那条分诊判 %s，主人没回也不接", self.name_of(chat), name, plan["action"])
             return False

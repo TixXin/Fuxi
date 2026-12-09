@@ -93,6 +93,54 @@ class OutageTest(unittest.TestCase):
         b._relogin_tick()
         self.assertIsNotNone(b.outage.since)
 
+    def test_boot_catchup_keeps_outage_at_bot_even_after_owner_says_ok_to_someone_else(self):
+        import os
+        import tempfile
+        from fuxi_bridge import settings
+        from fuxi_bridge.app import Bridge
+        from fuxi_bridge.messages import Message
+
+        b = object.__new__(Bridge)
+        b.paused = False
+        b.boot_catchup_min = 60
+        b.self_wxid = "wxid_bot"
+        b.masters = ["wxid_owner"]
+        b.pending_boot = []
+        b.cfg = settings.Settings(os.path.join(tempfile.mkdtemp(), "s.json"), {})
+        b.catchup_path = os.path.join(tempfile.mkdtemp(), "catchup.json")
+        b._chat_msg_seq = {}
+        b.in_quiet_hours = lambda: False
+        b._allowed_chat = lambda c: True
+        b.is_feedback_group = lambda c: False
+        b.is_assistant_group = lambda c: True
+        b.self_names = lambda c: ["浮汐"]
+        b.name_of = lambda c: "浮屿用户交流群"
+        b._revoked = lambda ms: set()
+
+        now = 10_000
+        m1 = Message(chat="g@chatroom", local_id=1, sort_seq=1, type="text", sender="u1",
+                     is_self=False, create_time=now - 1200, text="@浮汐 极客终端变白",
+                     source="<msgsource><atuserlist>wxid_bot</atuserlist></msgsource>", shard="m0")
+        m2 = Message(chat="g@chatroom", local_id=2, sort_seq=2, type="text", sender="u2",
+                     is_self=False, create_time=now - 600, text="@浮汐 自动展开岛",
+                     source="<msgsource><atuserlist>wxid_bot</atuserlist></msgsource>", shard="m0")
+        m3 = Message(chat="g@chatroom", local_id=3, sort_seq=3, type="text", sender="u3",
+                     is_self=False, create_time=now - 300, text="展开面板调整大小有bug", source="", shard="m0")
+        m4 = Message(chat="g@chatroom", local_id=4, sort_seq=4, type="text", sender="wxid_owner",
+                     is_self=False, create_time=now - 200, text="OK", source="", shard="m0")
+        b.stale_skipped = {m1.msg_id: m1.create_time, m2.msg_id: m2.create_time, m3.msg_id: m3.create_time}
+        b.reader = mock.Mock()
+        b.reader.watermarks = {"g@chatroom": 4}
+        b.reader.sessions.return_value = [{"username": "g@chatroom", "last_timestamp": now - 200}]
+        b.reader.history.return_value = [m1, m2, m3, m4]
+        dispatched = []
+        b.pool = mock.Mock()
+        b.pool.submit.side_effect = lambda fn, chat, batch, *a: dispatched.append((chat, [x.local_id for x in batch]))
+        with mock.patch("fuxi_bridge.app.time.time", return_value=now):
+            n = b._boot_catchup(minutes=60, label="异常补回")
+        self.assertEqual(n, 2)
+        self.assertEqual(dispatched, [("g@chatroom", [1]), ("g@chatroom", [2])])
+
 
 if __name__ == "__main__":
     unittest.main()

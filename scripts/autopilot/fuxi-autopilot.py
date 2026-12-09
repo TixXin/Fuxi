@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import datetime
 import fcntl
+import fnmatch
 import json
 import os
 import re
@@ -1270,7 +1271,30 @@ def agy_json(prompt: str, cwd: str, inbox: str, model: str, schema: str | None, 
 
 # ---------- 闸门 ----------
 def hits_deny(paths: list[str], deny: list[str]) -> list[str]:
-    return [p for p in paths if any(p.startswith(d) or d in p for d in deny if d)]
+    """禁区路径匹配：
+    - 以 `/` 结尾的视为目录前缀（如 `.github/`、`scripts/release/`）；
+    - 含通配符（`*` `?` `[`）的走 fnmatch；
+    - 其他具体文件路径（如 `package.json`、`src-tauri/tauri.conf.json`）只做仓库根路径精确匹配，
+      避免 `package.json` 误杀 `plugins/v3/official/stock/package.json`（12-07 FB-77）。"""
+    rules = [d.strip().lstrip("./").lstrip("/") for d in deny if d and d.strip()]
+    out: list[str] = []
+    for raw in paths:
+        p = (raw or "").strip().lstrip("./").lstrip("/")
+        if not p:
+            continue
+        for d in rules:
+            if d.endswith("/"):
+                if p.startswith(d):
+                    out.append(raw)
+                    break
+            elif any(ch in d for ch in "*?["):
+                if fnmatch.fnmatch(p, d):
+                    out.append(raw)
+                    break
+            elif p == d:
+                out.append(raw)
+                break
+    return out
 
 
 def gate(t: dict, deny: list[str]) -> tuple[str, list[str]]:

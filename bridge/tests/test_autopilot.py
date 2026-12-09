@@ -87,6 +87,47 @@ class QueueTest(unittest.TestCase):
         it = item(status="reopened", reopened_at=NOW - 60, autopilot={"triaged_at": NOW - 7200, "stage": "triaged"})
         self.assertEqual([r["id"] for r in FakeBridge([it]).autopilot.queue(NOW)["triage"]], [51])
 
+    def test_held_or_invalid_feedback_retriages_when_new_evidence_arrives(self):
+        it = item(
+            count=1, last_seen=NOW - 700, quotes=["17:33 群友：参考 BrimDeck 动效"],
+            autopilot={
+                "stage": "triaged", "gate": "propose", "decided": "hold",
+                "decided_reason": "描述太含糊", "triaged_at": NOW - 600,
+                "triaged_count": 1, "triaged_media": 0, "triaged_quotes": 1, "triaged_last_seen": NOW - 700,
+                "triage": {**TRIAGE, "valid": False},
+            },
+        )
+        b = FakeBridge([it])
+        self.assertEqual(b.autopilot.queue(NOW)["triage"], [], "没有新补充时不重复分诊")
+
+        # 群友补充具体动效描述和仓库链接
+        it["count"] = 3
+        it["last_seen"] = NOW - 120
+        it["quotes"].extend(["17:41 群友：边缘描线加波纹震动", "17:42 群友：https://github.com/example/repo"])
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW)["triage"]], [51])
+
+        # 新一轮分诊写回：递增 wakeup_count，清掉旧的 hold 判定
+        ap = b.autopilot.record(51, {
+            "event": "triage", "triage": {**TRIAGE, "valid": True, "reason": "描述已补全"}, "gate": "propose",
+        }, now=NOW)
+        self.assertEqual(ap["wakeup_count"], 1)
+        self.assertIsNone(ap.get("decided"))
+        self.assertEqual(ap.get("decided_reason"), "")
+        self.assertEqual(ap["triaged_count"], 3)
+        self.assertEqual(b.autopilot.queue(NOW + 10)["triage"], [])
+
+        # 达到唤醒上限或已被主人否决后不再重复唤醒
+        it["count"] = 5
+        it["last_seen"] = NOW + 60
+        b.autopilot._set(it, decided="hold", wakeup_count=2)
+        self.assertEqual(b.autopilot.queue(NOW + 120)["triage"], [], "超过上限不无限重跑")
+
+        rejected = item(
+            52, count=2, last_seen=NOW - 60,
+            autopilot={"stage": "triaged", "gate": "needs_info", "rejected": True, "triaged_at": NOW - 600},
+        )
+        self.assertEqual(FakeBridge([rejected]).autopilot.queue(NOW)["triage"], [], "主人否决过的不再重分诊")
+
 
 class RecordTest(unittest.TestCase):
     def test_triage_is_cleaned_stored_and_sent_as_card(self):
@@ -724,8 +765,9 @@ class GitHubIssueTest(unittest.TestCase):
         b.feedback.pend_media("shot1.jpg", "m1", "g@chatroom", "raw1", "image", now=NOW - 120)
         self.assertEqual(b.autopilot.queue(NOW)["triage"], [], "原图未就绪且不足 6 分钟时暂缓分诊")
         self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 300)["triage"]], [51], "超 6 分钟放行防饿死")
-        # 原图提前升级完成后立即放行
+        # 原图提前升级完成后立即放行（关闭新反馈静默冷却，专注测媒体等待）
         b2 = FakeBridge([item(52, first_seen=NOW - 60, last_seen=NOW - 60, images=["shot2.jpg"])])
+        b2.cfg.set("autopilot_triage_settle_sec", 0)
         b2.feedback.pend_media("shot2.jpg", "m2", "g@chatroom", "raw2", "image", now=NOW - 60)
         self.assertEqual(b2.autopilot.queue(NOW)["triage"], [])
         b2.feedback.media_upgraded("shot2.jpg", "shot2.jpg")
@@ -1742,3 +1784,29 @@ class ClaimMutualExclusionTest(unittest.TestCase):
         self.assertIsNone(b.feedback.get(82).get("claimed_by"))
         self.assertIsNone(b.autopilot.ap(b.feedback.get(82)).get("hands_off"))
         self.assertIsNone(b.autopilot.ap(b.autopilot.get_gh(1759)).get("hands_off"))
+
+    def test_triage_settle_cooldown_and_external_resolved_cleanup_and_graduation_ellipsis(self):
+        # 1) 新群反馈静默冷却：刚发完 60s 内暂缓分诊，超过 300s 放行
+        fresh = item(91, first_seen=NOW - 60, last_seen=NOW - 60)
+        b = FakeBridge([fresh])
+        self.assertEqual(b.autopilot.queue(NOW)["triage"], [], "新反馈不足冷却期先等群友补齐细节")
+        self.assertEqual([r["id"] for r in b.autopilot.queue(NOW + 250)["triage"]], [91])
+
+        # 2) 外部已结单（status=fixed）但 autopilot 停在 approved / pr 时自动收口为 external_done
+        fb71 = item(71, status="fixed", issue=1576, autopilot={"stage": "approved", "go": True})
+        fb82 = item(82, status="fixed", issue=1759, autopilot={"stage": "pr", "pr": 1761, "finished_at": NOW - 60, "conflict_at": NOW - 30})
+        b2 = FakeBridge([fb71, fb82])
+        b2.cfg.set("autopilot_mode", "beta")
+        q2 = b2.autopilot.queue(NOW)
+        self.assertEqual(b2.feedback.get(71)["autopilot"]["stage"], "external_done")
+        self.assertFalse(b2.feedback.get(71)["autopilot"]["go"])
+        self.assertEqual(b2.feedback.get(82)["autopilot"]["stage"], "external_done")
+        self.assertNotIn("conflict_at", b2.feedback.get(82)["autopilot"])
+        # 外部结单的 PR 只保留关自动合并信号，不触发 conflict_pending
+        watch82 = [w for w in q2["watch"] if w["id"] == 82]
+        self.assertTrue(watch82 and watch82[0].get("disable_auto_merge") and not watch82[0].get("conflict_pending"))
+
+        # 3) 正式版毕业闭环超过 10 个 Issue 时补「等」
+        b3 = FakeBridge([])
+        b3.autopilot.record_graduate({"tag": "v0.3.16", "closed_issues": list(range(1450, 1476))}, now=NOW)
+        self.assertTrue(any("26 个测试版已验证 Issue" in m and "等）。" in m for m in b3.sent), b3.sent)

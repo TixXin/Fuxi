@@ -77,6 +77,9 @@ UPGRADE_AFTER = (60, 300, 1800, 7200, 86400)   # 缩略图 / 视频封面隔多�
 VIDEO_EXT = (".mp4", ".mov")
 FOLLOWUP_DAYS = 14     # 默认：反馈人这么多天内报过的条目，追问才挂上去（设置「反馈追问天数」）
 LATE_GRACE = 600       # 晚入库的消息（create_time 早于上次整理到的时间）这么多秒内仍会整理
+CONTEXT_BEFORE = 1800  # 整理新批次时附带前文上下文的回看秒数（让「agent通知win系统」这类简短追答能看到上一批的追问）
+CONTEXT_MAX = 6        # 前文上下文最多带几条，避免提示词膨胀
+RECENT_REPORTER_WINDOW = 2 * 3600   # 群友在这么多秒内刚报过反馈，再发简短补充时给模型挂近期条目提示
 # 群友追问自己报过的反馈：说还没好（broken）/ 问进度（ask）。只看本人打的字，最长 FOLLOWUP_MAX_CHARS 字
 _FOLLOW_BROKEN = re.compile(
     r"还(?:是|没|没有)(?:有)?(?:修|好|解决|这样|那样|不行|没用|一样|老样子|会|出现|有问题|有这个)|"
@@ -89,7 +92,10 @@ FOLLOWUP_MAX_CHARS = 60
 # 发版回访后反馈人说「好了」：只认短句，且不带问句语气（「好了吗」是问进度）
 _FOLLOW_OK = re.compile(
     r"(?:已经|现在|终于|确实|更新后|更新完|升级后)?(?:好了|可以了|正常了|解决了|修好了|没问题了|没事了|没再出现|不会了|"
-    r"ok了|搞定了)(?![吗没么嘛呢？?])|确认(?:修复|好了|解决)|感谢修复|修复了[，,。！!~～]*(?:谢|感谢|👍)", re.I)
+    r"ok了|搞定了|好使了?|好用了?)(?![吗没么嘛呢？?])|确认(?:修复|好了|解决)|感谢修复|"
+    r"修复了[，,。！!~～]*(?:谢|感谢|👍)|^\s*(?:\[强\]|👍|666|牛[掰逼]?|可以|好使|好用|已解决)\s*[！!~～]*$", re.I)
+# 群友明确纠偏（如 12-08 FB-91「不是的，是岛的边缘有动画效果」）：合并 detail 时优先采用纠偏后的描述
+_CORRECTION_RE = re.compile(r"不是(?:的|这个|这样|那种)|不对|理解(?:的)?不对|说错了|偏了|其实(?:是|是指)|应该(?:是|指)")
 OK_MAX_CHARS = 16
 CONFIRM_SILENT_DAYS = 7   # 回访后这么多天没回，算「没回」
 COVER_SUFFIX = "_vcover.jpg"
@@ -129,9 +135,13 @@ SYSTEM = """你在帮「浮屿」（一款桌面灵动岛软件，支持 Windows
 "messages":[支撑这条反馈的消息序号],"answered":true或false}}]}}
 规则：
 - 同一个问题合并成一条；和已有条目是同一个问题时填 ref，不要重复新建。
+- 严禁把新提出的功能建议（suggestion）或故障（bug）合并到已有的纯提问（question）条目里；例如旧条目是「是否计划增加桌面组件功能 [question]」，新提的「开放桌面组件开发接口与市场 [suggestion]」必须新建条目，不要填旧 question 的 ref。
+- 群友发出的简短追答或补充（如只回系统/平台、版本、通知类型、链接，或在回答 bot/主人的追问）要结合前文上下文或括号里的近期条目提示，用 ref 归入对应已有条目，并在 platform、detail 里补全信息（detail 合写原问题与新补充），不要因字短而漏掉。
+- 当群友明确纠偏（如「不对」「不是的」「理解的不对」）时，必须以群友最新纠偏为准改写 detail，严禁保留或复述之前 bot 的错误猜测。
 - title、detail 里不要出现任何人名、昵称、微信号、联系方式；不要编造聊天里没有的信息。
+- 脱敏替换人名时必须严格保留原话的动作主体与对象：群里的「主人」（浮屿作者/维护者）统一写作「维护者」或「作者」，不要张冠李戴写成「插件作者」或「用户」；区分清楚维护者、插件开发者与普通用户。
 - answered 只对 question 有意义：群里已经有人（主人、bot 或其他用户）给出了答案就填 true。
-- 标了（bot）的是浮汐自己的回复，只用来判断 answered：她的猜测、「已记下 / 转交作者 / 转给开发者」都不要写进 title、detail，
+- 标了（bot）的是浮汐自己的回复，只用来判断 answered 和理解追答上下文：她的猜测、「已记下 / 转交作者 / 转给开发者」都不要写进 title、detail，
   detail 只写群友说的现象。
 - 没有反馈就输出 {{"items":[]}}。"""
 
@@ -163,7 +173,10 @@ def followup_kind(text: str) -> str:
     """像在追问反馈：「还没好 / 还是这样」→ broken，「修好了吗 / 进度」→ ask，
     「好了 / 可以了」这类确认（短句）→ ok，否则空串。ok 只在条目回访过时才算数（见 confirm）。"""
     words = _own_words(text)
-    if not words or len(words) > FOLLOWUP_MAX_CHARS:
+    if not words:
+        raw = re.sub(r"@\S+", "", text or "").strip()
+        return "ok" if re.fullmatch(r"(?:\[强\]|\[赞\]|👍+)[！!~～]*", raw) else ""
+    if len(words) > FOLLOWUP_MAX_CHARS:
         return ""
     if _FOLLOW_BROKEN.search(words):
         return "broken"
@@ -231,6 +244,7 @@ class Feedback:
         self.items: list[dict] = self._read("items.json", [])
         self.followup_days = lambda: FOLLOWUP_DAYS   # 桥接换成读设置「反馈追问天数」
         self.profiles = None   # 桥接挂上 profiles.Profiles：新条目缺平台时用反馈人档案补
+        self.owner_names = None   # 桥接挂上 () -> list[str]：主人昵称列表，供脱敏时识别「维护者」主体
 
     # ---- 文件 ----
     def _path(self, name: str) -> str:
@@ -488,7 +502,7 @@ class Feedback:
             for i in range(0, len(msgs), BATCH):
                 part = msgs[i:i + BATCH]
                 try:
-                    out = self._classify_batch(part, follow)
+                    out = self._classify_batch(part, follow, now=now)
                 except Exception as e:
                     self.meta["last_error"] = f"{type(e).__name__}: {e}"[:200]
                     self._save()
@@ -507,6 +521,7 @@ class Feedback:
                 self.meta["last_error"] = ""
                 self._save()
             self._match(fresh)
+            self._backfill_profiles(now)
             self.meta["classified_at"] = now
             self._save()
             extra = self.attach_nearby(now)
@@ -538,23 +553,95 @@ class Feedback:
                 out[m["mid"]] = (it["id"], self.note_followup(it, [m], broken=kind == "broken", now=now))
         return out
 
-    def _classify_batch(self, part: list[dict], follow: dict | None = None) -> list[dict]:
-        recent = [i for i in self.items if i["status"] != "ignored" and i["last_seen"] > time.time() - 14 * 86400]
-        existing = "\n".join(f"#{i['id']} [{i['category']}] {i['title']}" for i in recent[-60:]) or "（无）"
+    def _prior_context(self, part: list[dict]) -> list[dict]:
+        """取本批次之前 CONTEXT_BEFORE 秒内同群的少量已整理消息作只读上下文，帮助模型把简短追答挂回原条目。"""
+        if not part:
+            return []
+        start_ts = float(part[0]["ts"])
+        part_mids = {m["mid"] for m in part}
+        chats = {m["chat"] for m in part}
+        ctx = [m for m in self._inbox(start_ts - CONTEXT_BEFORE)
+               if m["mid"] not in part_mids and m["chat"] in chats and float(m["ts"]) < start_ts]
+        return ctx[-CONTEXT_MAX:]
+
+    def _recent_sender_items(self, chat: str, sender: str, ts: float) -> list[dict]:
+        """此群友在 ts 之前 RECENT_REPORTER_WINDOW 秒内刚报过的非忽略条目（最近的在前，最多 2 条）。"""
+        if not sender:
+            return []
+        cutoff = float(ts) - RECENT_REPORTER_WINDOW
+        hits = [
+            it for it in self.items
+            if it.get("status") != "ignored"
+            and chat in (it.get("chats") or [])
+            and cutoff <= float(it.get("last_seen") or 0) <= float(ts)
+            and any(r.get("wxid") == sender for r in it.get("reporters") or [])
+        ]
+        hits.sort(key=lambda x: float(x.get("last_seen") or 0), reverse=True)
+        return hits[:2]
+
+    def _owner_aliases(self, msgs: list[dict]) -> list[str]:
+        names: list[str] = []
+        if callable(self.owner_names):
+            try:
+                names.extend(str(n).strip() for n in (self.owner_names() or []) if str(n).strip())
+            except Exception:
+                pass
+        for m in msgs:
+            if m.get("role") == "owner" and (m.get("name") or "").strip():
+                names.append(str(m["name"]).strip())
+        seen: set[str] = set()
+        out: list[str] = []
+        for n in names:
+            if n not in seen and n not in ("主人", "群友"):
+                seen.add(n)
+                out.append(n)
+        return out[:4]
+
+    def _classify_batch(self, part: list[dict], follow: dict | None = None, now: float | None = None) -> list[dict]:
+        now = now or time.time()
+        recent = [i for i in self.items if i["status"] != "ignored" and i["last_seen"] > now - 14 * 86400]
+        existing_lines = []
+        for i in recent[-60:]:
+            plat = i.get("platform") or "未知"
+            suffix = "（平台待补充）" if plat == "未知" and float(i.get("last_seen") or 0) > now - RECENT_REPORTER_WINDOW else ""
+            existing_lines.append(f"#{i['id']} [{i['category']}] {i['title']}{suffix}")
+        existing = "\n".join(existing_lines) or "（无）"
+        ctx = self._prior_context(part)
         lines = []
+        if ctx:
+            lines.append("以下为前文上下文（已整理过，仅供理解下文简短追答，不要单独建条、也不要把前文放进 messages）：")
+            for m in ctx:
+                role = {"owner": "（主人）", "bot": "（bot）"}.get(m.get("role") or "", "")
+                lines.append(f"[前文] {_hm(m['ts'])} {m.get('name') or '群友'}{role}：{m['text']}")
+            lines.append("以下为本次待整理的新消息（messages 只能填这里的序号）：")
+        mounted = self.meta.get("mounted") or {}
         for n, m in enumerate(part, 1):
             role = {"owner": "（主人）", "bot": "（bot）"}.get(m.get("role") or "", "")
-            mounted = self.meta.get("mounted") or {}
-            hint = (f"（这条是在追问已有条目 #{follow[m['mid']][0]}）" if follow and m["mid"] in follow else
-                    f"（这条报的是已有条目 #{mounted[m['mid']][0]} 同一个问题）" if m["mid"] in mounted else "")
+            if follow and m["mid"] in follow:
+                hint = f"（这条是在追问已有条目 #{follow[m['mid']][0]}）"
+            elif m["mid"] in mounted:
+                hint = f"（这条报的是已有条目 #{mounted[m['mid']][0]} 同一个问题）"
+            elif not m.get("role"):
+                mine = self._recent_sender_items(m["chat"], m.get("sender") or "", m["ts"])
+                if mine:
+                    refs = "、".join(f"#{x['id']}" for x in mine)
+                    hint = f"（此人近期刚报过 {refs}，若是在补充细节或回答追问请用 ref 归入并补全 platform/detail）"
+                else:
+                    hint = ""
+            else:
+                hint = ""
             lines.append(f"[{n}] {_hm(m['ts'])} {m.get('name') or '群友'}{role}：{m['text']}{hint}")
         prompt_user = "\n".join(lines)
+        system = SYSTEM.format(existing=existing)
+        aliases = self._owner_aliases(ctx + part)
+        if aliases:
+            system += f"\n补充说明：群里提到的「{' / '.join(aliases)}」指浮屿维护者（主人），脱敏时请写作「维护者」或「作者」。"
         try:
-            raw = self.complete(SYSTEM.format(existing=existing), prompt_user)
+            raw = self.complete(system, prompt_user)
         except Exception as e:
             if any(k in str(e).lower() for k in ("502", "503", "504", "timeout", "timed out")):
                 time.sleep(3)
-                raw = self.complete(SYSTEM.format(existing=existing), prompt_user)
+                raw = self.complete(system, prompt_user)
             else:
                 raise
         data = _json_block(raw)
@@ -567,6 +654,42 @@ class Feedback:
             out.append(it)
         return out
 
+    @staticmethod
+    def _merge_platform(cur_plat: str, incoming: str) -> str:
+        cur = cur_plat if cur_plat in ("Windows", "macOS", "都有") else "未知"
+        inc = incoming if incoming in ("Windows", "macOS", "都有") else "未知"
+        if inc == "未知":
+            return cur
+        if cur == "未知" or inc == "都有":
+            return inc
+        if cur != inc:
+            return "都有"
+        return cur
+
+    @staticmethod
+    def _merge_detail(cur_detail: str, new_detail: str, correction: bool = False) -> str:
+        cur = (cur_detail or "").strip()
+        inc = (new_detail or "").strip()[:200]
+        if not inc:
+            return cur
+        if correction:
+            return inc
+        if not cur or len(inc) > len(cur):
+            return inc
+        if inc in cur:
+            return cur
+        from .fuyu import tokens
+        cur_tok = set(tokens(cur))
+        inc_tok = set(tokens(inc))
+        if inc_tok and len(inc_tok - cur_tok) / len(inc_tok) >= 0.4:
+            combined = f"{cur}；{inc}"
+            if len(combined) <= 200:
+                return combined
+            # 超出 200 字时不默默丢掉新补充，保留最新补充并截断旧摘要前缀
+            keep = max(0, 199 - len(inc))
+            return f"{cur[:keep].rstrip('；;，,。')}；{inc}" if keep >= 24 else inc
+        return cur
+
     def _merge(self, it: dict, part: list[dict]) -> tuple[bool, dict]:
         """并入已有条目或新建；返回（是否新建，条目）。"""
         msgs = it.get("_msgs") or []
@@ -574,6 +697,9 @@ class Feedback:
         ts = max((m["ts"] for m in msgs), default=part[-1]["ts"])
         ref = it.get("ref")
         cur = next((x for x in self.items if str(x["id"]) == str(ref)), None) if ref not in (None, "", "null") else None
+        # 禁止把新建议 / 新 bug 错并到旧的纯提问（question）条目上（12-08 FB-69 被群友指正）
+        if cur is not None and cur.get("category") == "question" and it.get("category") in ("bug", "suggestion"):
+            cur = None
         new = cur is None
         if new:
             nid = int(self.meta.get("next_id") or 1)
@@ -584,8 +710,12 @@ class Feedback:
                    "count": 0, "reporters": [], "quotes": [], "issue": None, "issue_score": 0, "chats": []}
             self.items.append(cur)
         else:
-            if it.get("detail") and len(str(it["detail"])) > len(cur.get("detail") or ""):
-                cur["detail"] = str(it["detail"]).strip()[:200]
+            is_corr = any(_CORRECTION_RE.search(str(m.get("text") or "")) for m in users)
+            cur["detail"] = self._merge_detail(cur.get("detail") or "", str(it.get("detail") or ""), correction=is_corr)
+            merged_plat = self._merge_platform(cur.get("platform") or "未知", str(it.get("platform") or "未知"))
+            if merged_plat != (cur.get("platform") or "未知"):
+                cur["platform"] = merged_plat
+                cur.pop("platform_from", None)
             cur["last_seen"] = max(cur["last_seen"], ts)
         seen = {r["mid"] for r in cur.get("refs") or []}
         cur["count"] += max(1, len(users)) if new else sum(1 for m in users if m["mid"] not in seen)
@@ -639,6 +769,17 @@ class Feedback:
         env = {k: v for k, v in env.items() if v}
         if env:
             cur["env"] = env
+
+    def _backfill_profiles(self, now: float) -> None:
+        """群友在报完反馈后才补充系统/版本信息（已入反馈人档案）时，回填给近 7 天仍缺平台或环境的未结单条目。"""
+        if self.profiles is None:
+            return
+        cutoff = now - 7 * 86400
+        for it in self.items:
+            if it.get("status") in ("ignored", "fixed") or float(it.get("last_seen") or 0) < cutoff:
+                continue
+            if (it.get("platform") or "未知") == "未知" or not it.get("env"):
+                self._apply_profiles(it)
 
     def seed_profiles(self) -> int:
         """档案是空的时候（刚上线）：从近 7 天收件箱里群友自己说的话、和只有一个反馈人的条目平台回填。返回补了几人。"""

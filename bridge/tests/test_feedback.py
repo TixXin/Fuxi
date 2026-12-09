@@ -1,6 +1,7 @@
 """群反馈收集（F1）：收集、识别补写、模型整理并合并、反查反馈人、查重、摘要、群小结、定时。合成数据，不联网。"""
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -408,6 +409,96 @@ class WiringTest(unittest.TestCase):
         self.assertIsNone(self.b.feedback.get(1).get("claimed_by"))
 
 
+class FollowupMergeAndContextTest(unittest.TestCase):
+    def test_short_reply_gets_prior_context_and_updates_platform_and_detail(self):
+        from fuxi_bridge import profiles
+        seen_calls = []
+
+        def model(system, text):
+            seen_calls.append((system, text))
+            if len(seen_calls) == 1:
+                return json.dumps({"items": [{
+                    "ref": None, "category": "suggestion",
+                    "title": "通知横幅停留时间短且框体偏小",
+                    "detail": "收到通知后横幅停留太短，悬停框口偏小且不能放大",
+                    "platform": "未知", "messages": [1], "answered": False,
+                }]})
+            if len(seen_calls) == 2:
+                return json.dumps({"items": [{
+                    "ref": 1, "category": "suggestion",
+                    "title": "通知横幅停留时间短且框体偏小",
+                    "detail": "Windows 下的 Agent 通知",
+                    "platform": "Windows", "messages": [1], "answered": False,
+                }]})
+            return json.dumps({"items": [{
+                "ref": 1, "category": "suggestion",
+                "title": "通知横幅停留时间短且框体偏小",
+                "detail": "macOS 上也有同样问题",
+                "platform": "macOS", "messages": [1], "answered": False,
+            }]})
+
+        f = fb.Feedback(tempfile.mkdtemp(), complete=model)
+        f.profiles = profiles.Profiles(os.path.join(f.root, "profiles.json"))
+        f.owner_names = lambda: ["维护者甲"]
+        t0 = time.time() - 1200
+        f.add("m1", t0, "g@chatroom", "u1", "群友A", "收到通知能不能悬停多一会 框口太小还没看清就缩回来了")
+        f.add("m2", t0 + 120, "g@chatroom", "bot", "浮汐", "你用的是 Windows 还是 Mac，主要是哪类通知？", role="bot")
+        f.add("m3", t0 + 130, "g@chatroom", "owner", "维护者甲", "agent 通知 还是 QQ 微信", role="owner")
+        f.classify(t0 + 200)
+        it = f.get(1)
+        self.assertEqual(it["platform"], "未知")
+
+        # 6 分钟后群友发简短追答，无 @bot
+        f.add("m4", t0 + 480, "g@chatroom", "u1", "群友A", "agent通知win系统")
+        f.classify(t0 + 540)
+        sys2, user2 = seen_calls[1]
+        self.assertIn("[前文]", user2)
+        self.assertIn("agent 通知 还是 QQ 微信", user2)
+        self.assertIn("#1", user2)
+        self.assertIn("维护者甲", sys2)
+        self.assertIn("维护者", sys2)
+
+        it = f.get(1)
+        self.assertEqual(it["platform"], "Windows")
+        self.assertIn("Agent 通知", it["detail"])
+        self.assertIn("悬停框口偏小", it["detail"])
+        self.assertTrue(any("agent通知win系统" in q for q in it["quotes"]))
+
+        # 另一位 macOS 群友跟评：平台升级为「都有」
+        f.add("m5", t0 + 700, "g@chatroom", "u2", "群友B", "我 macOS 上也觉得太短")
+        f.classify(t0 + 760)
+        self.assertEqual(f.get(1)["platform"], "都有")
+
+    def test_profile_backfill_fills_unknown_platform_when_model_skips_reply(self):
+        from fuxi_bridge import profiles
+        calls = 0
+
+        def model(system, text):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return json.dumps({"items": [{
+                    "ref": None, "category": "bug",
+                    "title": "通知太快消失", "detail": "通知几秒就消失",
+                    "platform": "未知", "messages": [1], "answered": False,
+                }]})
+            return json.dumps({"items": []})
+
+        f = fb.Feedback(tempfile.mkdtemp(), complete=model)
+        f.profiles = profiles.Profiles(os.path.join(f.root, "profiles.json"))
+        t0 = time.time() - 600
+        f.add("m1", t0, "g@chatroom", "u1", "群友A", "通知几秒就消失")
+        f.classify(t0 + 60)
+        self.assertEqual(f.get(1)["platform"], "未知")
+
+        # 之后档案学到了 u1 是 Windows，即使下一轮模型没合并该条消息，也能回填平台
+        f.profiles.learn("u1", "群友A", "agent通知win系统", t0 + 180)
+        f.add("m2", t0 + 180, "g@chatroom", "u1", "群友A", "agent通知win系统")
+        f.classify(t0 + 240)
+        self.assertEqual(f.get(1)["platform"], "Windows")
+        self.assertEqual(f.get(1).get("platform_from"), "profile")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -429,3 +520,57 @@ class RegressionTest(unittest.TestCase):
         it = self.item(DAY + 2 * 86400 + 9 * 3600)            # 11-26，发布三天后
         self.assertEqual(f.public_state(it), "之前修过，这次又有人遇到，已在跟进")
         self.assertTrue(f.progress(it).endswith("；但 v0.3.13 发布后还有人报，可能复发"))
+
+
+class MergeAndFollowupPolishTest(unittest.TestCase):
+    def test_suggestion_never_merges_into_old_question(self):
+        f = make(FakeModel())
+        f.items = [{
+            "id": 69, "category": "question", "title": "是否计划增加桌面组件功能",
+            "detail": "用户询问是否计划增加桌面组件功能", "platform": "Windows", "status": "known",
+            "first_seen": DAY, "last_seen": DAY, "count": 1,
+            "reporters": [{"wxid": "u1", "name": "小李"}], "quotes": [], "issue": 1609, "issue_score": 1,
+            "chats": ["g@chatroom"], "refs": [],
+        }]
+        f.meta["next_id"] = 70
+        part = [{"mid": "m2", "ts": DAY + 100, "chat": "g@chatroom", "sender": "u1", "name": "小李",
+                 "text": "是否开放桌面组件开发功能，支持桌面组件市场"}]
+        new, cur = f._merge({
+            "ref": 69, "category": "suggestion", "title": "开放桌面组件开发接口并支持组件市场",
+            "detail": "希望开放桌面组件开发能力并支持组件市场", "platform": "Windows",
+            "_msgs": part,
+        }, part)
+        self.assertTrue(new, "新建议不应误并进旧 question 条目")
+        self.assertEqual(cur["id"], 70)
+        self.assertEqual(cur["category"], "suggestion")
+
+    def test_correction_overwrites_stale_detail_and_long_append_keeps_new(self):
+        f = make(FakeModel())
+        f.items = [{
+            "id": 91, "category": "suggestion", "title": "通知功能参考 BrimDeck 顶部通知栏动效",
+            "detail": "顶部滑出、内容就地切换（微信新消息→任务已完成）、打开按钮持续显示，希望实现类似连贯动效。",
+            "platform": "Windows", "status": "known", "first_seen": DAY, "last_seen": DAY, "count": 1,
+            "reporters": [{"wxid": "u1", "name": "小李"}], "quotes": [], "issue": 1788, "issue_score": 1,
+            "chats": ["g@chatroom"], "refs": [],
+        }]
+        part = [{"mid": "m3", "ts": DAY + 200, "chat": "g@chatroom", "sender": "u1", "name": "小李",
+                 "text": "不是的，是岛的边缘有动画效果，而不是简单的形变、位移变化。"}]
+        new, cur = f._merge({
+            "ref": 91, "category": "suggestion", "title": "通知功能参考 BrimDeck 顶部通知栏动效",
+            "detail": "通知出现时岛边缘有独立动态效果（描边光效/波纹），不是整体位移或形变。",
+            "platform": "Windows", "_msgs": part,
+        }, part)
+        self.assertFalse(new)
+        self.assertIn("岛边缘有独立动态效果", cur["detail"])
+        self.assertNotIn("微信新消息→任务已完成", cur["detail"])
+
+        merged = f._merge_detail("A" * 160, "补充：Windows 11 下 Agent 通知框太小无法拖动放大", correction=False)
+        self.assertIn("Windows 11", merged)
+        self.assertLessEqual(len(merged), 200)
+
+    def test_followup_ok_recognizes_short_praise(self):
+        from fuxi_bridge.feedback import followup_kind
+        for ok_txt in ("[强]", "👍", "666", "好用", "好使了", "可以"):
+            self.assertEqual(followup_kind(ok_txt), "ok", ok_txt)
+        self.assertEqual(followup_kind("可以了吗"), "")
+        self.assertEqual(followup_kind("好了吗"), "ask")

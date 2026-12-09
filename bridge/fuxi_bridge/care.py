@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -51,6 +52,8 @@ class Care:
     MAX_UNANSWERED = 2       # 对方连续这么多条自己发出的消息都没回复，暂停主动搭话直到对方开口
     IGNORED_CAP = 3          # 连续这么多条搭话对方都没接（只算对搭话本身的回应），降到每天最多一条
     REPLY_WINDOW = 1800      # 搭话后这么久内对方说了句不是 / 命令的话，算接了
+    FAIL_COOL_SEC = 2700     # 刚发过 CI 失败 / 先不合并 / 没修成等异常通知的 45 分钟内不发主动关怀（12-06 合并失败后问「合并完有没有轻松点」）
+    FAIL_NOTICE_RE = re.compile(r"CI\s*(?:没过|有失败项)|先不合并|没修成|未成功|没发成|出错|已熔断|卡住|被拒绝|失败")
     KEEP_SENT = 20
 
     def __init__(self, bridge: "Bridge", state_path: str, interval: float = 60):
@@ -211,6 +214,27 @@ class Care:
             streak += 1
         return streak
 
+    def _recent_failure_notice(self, chat: str) -> bool:
+        """最近 FAIL_COOL_SEC 内给对方发出的最后一条 bot 消息是否是失败/拒绝类通知。"""
+        reader = getattr(self.b, "reader", None)
+        if reader is None or not hasattr(reader, "history"):
+            return False
+        now = time.time()
+        try:
+            hist = reader.history(chat, int(now - self.FAIL_COOL_SEC))
+        except Exception:
+            return False
+        if not isinstance(hist, (list, tuple)):
+            return False
+        for m in reversed(hist):
+            if not getattr(m, "is_self", False):
+                continue
+            txt = str(getattr(m, "text", "") or "").strip()
+            if not txt:
+                continue
+            return bool(self.FAIL_NOTICE_RE.search(txt))
+        return False
+
     def _tick(self, manual: bool = False) -> str:
         b = self.b
         if not b.care_on:
@@ -241,6 +265,8 @@ class Care:
         chat = target.get("wxid") or ""
         if not chat:
             return "内核没给目标"
+        if not manual and self._recent_failure_notice(chat):
+            return "刚发过失败或拒绝通知，暂缓主动搭话"
         if not manual and self._unanswered_streak(chat) >= self.MAX_UNANSWERED:
             return f"对方已连续 {self.MAX_UNANSWERED} 条未回复，等对方开口后再搭话"
         if not manual and self.sent_at and time.time() - self.sent_at[-1] < 86400:

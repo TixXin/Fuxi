@@ -103,15 +103,33 @@ class TalkBudgetTest(unittest.TestCase):
     def test_budget_follows_group_activity(self):
         b = bare_bridge()
         b.reader = mock.Mock()
-        users = [msg(f"群友{i}", n=i) for i in range(6)]
-        b.reader.history.return_value = users + [msg("浮汐", self_=True, n=10 + i) for i in range(3)]
-        self.assertFalse(b._talk_budget_ok(G), "群友 6 句、浮汐 3 句：到 50% 了")
-        b.reader.history.return_value = users + [msg("浮汐", self_=True, n=20)]
-        self.assertTrue(b._talk_budget_ok(G))
-        b.reader.history.return_value = [msg("浮汐", self_=True, n=30 + i) for i in range(2)]
-        self.assertTrue(b._talk_budget_ok(G), "没人说话也留 3 句")
+        users = [msg(f"群友{i}", n=i, t=NOW - 1200 + i * 60) for i in range(6)]
+        # 3 轮间隔 > 30s 的主动发言：群友 6 句、浮汐主动 3 轮 → 到 50% 上限
+        b.reader.history.return_value = users + [msg("浮汐", self_=True, n=10 + i, t=NOW - 500 + i * 120) for i in range(3)]
+        self.assertFalse(b._talk_budget_ok(G), "群友 6 句、浮汐主动 3 轮：到 50% 了")
+        # 同一轮拆出 3 个气泡（间隔 7 秒）只算 1 轮，不会虚增爆额度
+        b.reader.history.return_value = users + [msg("浮汐气泡", self_=True, n=20 + i, t=NOW - 200 + i * 7) for i in range(3)]
+        self.assertTrue(b._talk_budget_ok(G), "同轮多气泡应合并算 1 轮")
+        # 被 @ / 引用引发的多轮被动回复 + 欢迎新人，都不占主动开口额度
+        passive_hist = [
+            msg("进群系统通知", n=1, t=NOW - 900, mtype="system"),
+            msg("@新人 欢迎进群", self_=True, n=2, t=NOW - 850),
+        ]
+        for i in range(5):
+            base = NOW - 700 + i * 100
+            passive_hist.extend([
+                at_bot(f"@浮汐 问题{i}", n=10 + i * 3, t=base),
+                msg(f"答复{i}-1", self_=True, n=11 + i * 3, t=base + 10),
+                msg(f"答复{i}-2", self_=True, n=12 + i * 3, t=base + 17),
+            ])
+        passive_hist.append(msg("新群友没艾特报问题", n=50, t=NOW - 10))
+        b.reader.history.return_value = passive_hist
+        self.assertTrue(b._talk_budget_ok(G), "被 @ 被动回复和欢迎新人不应占满主动开口额度")
+        # 没人说话也至少留 3 轮
+        b.reader.history.return_value = [msg("浮汐", self_=True, n=30 + i, t=NOW - 300 + i * 120) for i in range(2)]
+        self.assertTrue(b._talk_budget_ok(G), "没人说话也留 3 轮")
         b.cfg.set("group_talk_ratio", 0)
-        b.reader.history.return_value = [msg("浮汐", self_=True, n=40 + i) for i in range(9)]
+        b.reader.history.return_value = [msg("浮汐", self_=True, n=40 + i, t=NOW - 1000 + i * 60) for i in range(9)]
         self.assertTrue(b._talk_budget_ok(G))
 
     def test_manners_name_the_owner(self):
@@ -280,6 +298,25 @@ class AckEchoTest(unittest.TestCase):
         self.assertIs(strip_ack_echo(same), same, "只剩问候就别删")
         other = {"action": "reply", "bubbles": ["这个确实是个漏收的问题"]}
         self.assertIs(strip_ack_echo(other), other)
+
+
+class UnseenVideoGuardTest(unittest.TestCase):
+    def test_skipped_video_triggers_unseen_video_guard_on_followup(self):
+        from fuxi_bridge.app import Bridge
+        from fuxi_bridge.messages import Message
+
+        b = object.__new__(Bridge)
+        vid = Message(chat="g@chatroom", local_id=1, sort_seq=1, type="video", sender="u1",
+                      is_self=False, create_time=1000, text="[视频 18秒]", source="", shard="m0")
+        b._remember_skipped_media("g@chatroom", [vid], now=1000.0)
+
+        txt = Message(chat="g@chatroom", local_id=2, sort_seq=2, type="text", sender="u1",
+                      is_self=False, create_time=1020, text="@浮汐 这是我录制的动效", source="", shard="m0")
+        payload = {"chat_type": "group", "sender_id": "u1", "text": txt.text}
+        self.assertTrue(b._has_unseen_video("g@chatroom", [txt], payload, now=1020.0))
+        # 消费一次后不再重复触发
+        self.assertFalse(b._has_unseen_video("g@chatroom", [txt], payload, now=1030.0))
+
 
 if __name__ == "__main__":
     unittest.main()

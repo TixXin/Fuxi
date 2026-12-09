@@ -140,6 +140,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
                                           fuyu=self.fuyu)
         self.profiles = profiles.Profiles(os.path.join(state, "feedback", "profiles.json"))
         self.feedback.profiles = self.profiles
+        self.feedback.owner_names = lambda: [self.name_of(w) for w in self.masters if self.name_of(w)]
         try:
             seeded = self.feedback.seed_profiles()
             if seeded:
@@ -540,6 +541,39 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
                 return False
         return True
 
+    def _remember_skipped_media(self, chat: str, batch: list[Message], now: float | None = None) -> None:
+        """记下群里被跳过的纯视频消息（12-08 群友先发视频再 @浮汐 问动效，避免模型没看过却硬答「我看过了」）。"""
+        vids = [m for m in batch if m.type == "video" and m.sender]
+        if not vids:
+            return
+        cache = getattr(self, "_skipped_videos", None)
+        if cache is None:
+            cache = self._skipped_videos = {}
+        ts = float(now if now is not None else time.time())
+        cache[(chat, vids[-1].sender)] = max(ts, float(vids[-1].create_time or 0))
+        if len(cache) > 100:
+            cutoff = ts - 300
+            for k in [k for k, v in cache.items() if v < cutoff]:
+                cache.pop(k, None)
+
+    def _has_unseen_video(self, chat: str, batch: list[Message], payload: dict, now: float | None = None) -> bool:
+        """本轮消息本身包含未解析视频，或同一发送者在最近 180 秒内刚发过被跳过的视频。"""
+        text = str(payload.get("text") or "")
+        if ("[视频" in text or any(m.type == "video" for m in batch)) and "（视频内容：" not in text:
+            return True
+        if payload.get("chat_type") != "group":
+            return False
+        sender = payload.get("sender_id") or (batch[-1].sender if batch else "")
+        if not sender:
+            return False
+        cache = getattr(self, "_skipped_videos", None) or {}
+        ts = float(now if now is not None else time.time())
+        last_vid = cache.get((chat, sender))
+        if last_vid and ts - float(last_vid) <= 180:
+            cache.pop((chat, sender), None)
+            return True
+        return False
+
     def _payload(self, chat: str, batch: list[Message]) -> dict:
         last = batch[-1]
         names = self.self_names(chat)
@@ -696,6 +730,8 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
             gone = self._revoked(hist)
             is_group = chat.endswith("@chatroom")
             last_reply_seq = owner_seq = 0
+            owner_replied_to: dict[str, int] = {}
+            prev_user_sender = ""
             names = self.self_names(chat)
             for m in hist:
                 if m.msg_id in gone:
@@ -706,11 +742,33 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
                                and not any(f"@{n}" in m.text for n in names))
                 if owner_reply:
                     owner_seq = max(owner_seq, m.sort_seq)
+                    targets = set(messages.at_users(m.source))
+                    q_sender = str((m.quote or {}).get("sender") or "")
+                    if q_sender:
+                        targets.add(q_sender)
+                    if not targets and prev_user_sender:
+                        # 主人没点名也没引用时，只算回应了紧挨着的前一位群友（12-08 10:14 回「OK」不抹掉更早别人 @ 浮汐的反馈）
+                        targets.add(prev_user_sender)
+                    for t in targets:
+                        owner_replied_to[t] = max(owner_replied_to.get(t, 0), m.sort_seq)
+                elif is_group and not m.is_self and m.sender and m.sender not in masters and m.type in ACCEPT_TYPES:
+                    prev_user_sender = m.sender
                 if m.is_self or owner_reply:
                     last_reply_seq = max(last_reply_seq, m.sort_seq)
             trailing = [
                 m for m in hist
-                if (m.sort_seq > last_reply_seq or (m.msg_id in skipped and m.sort_seq > owner_seq))
+                if (
+                    m.sort_seq > last_reply_seq
+                    or (
+                        m.msg_id in skipped
+                        and (
+                            m.sort_seq > owner_seq
+                            # 掉线期间明确 @ 浮汐的消息：不能被主人后来给别人回的一句「OK」全抹掉（12-08 09:17~10:14）
+                            or (is_group and self._is_addressed_msg(m)
+                                and owner_replied_to.get(m.sender, 0) < m.sort_seq)
+                        )
+                    )
+                )
                 and m.msg_id not in gone
                 and not m.is_self
                 and not control.is_command(m, self.self_wxid, self.masters, names)
@@ -869,6 +927,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
                     and self._has_recent_followup(chat, payload)
                 )
                 if payload["chat_type"] == "group" and not payload["at_me"] and not payload["reply_to_bot"] and not followup_img:
+                    self._remember_skipped_media(chat, batch)
                     log.info("跳过群里纯媒体（未看图/未听语音且未 @）：%s [%s]",
                              payload["chat_title"] or self.name_of(chat), payload["senderName"])
                     tr.reason = "群里纯媒体未看懂，跳过"
@@ -877,6 +936,13 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
                     assist.append_context(payload, "提示：未能看清/听清这段媒体的具体内容，不要凭空猜测，自然说明看不到或听不清即可。")
             if not followup_img and "[图片]" in payload["text"] and "（图片内容：" not in payload["text"]:
                 assist.append_context(payload, "注意：图里内容未能看清，严禁猜测或编造图片里是什么界面、弹窗或报错，直说没看清图请对方补文字或转开发者。")
+            if self._has_unseen_video(chat, batch, payload):
+                assist.append_context(
+                    payload,
+                    "注意：对方刚发了视频，但你当前看不到视频画面和动效细节。"
+                    "严禁说「我看过了」或猜测视频里的画面、动效或操作步骤；"
+                    "直接坦白说群里看不到视频画面，但视频已经自动存下来了，会留给本地 Agent 和后续处理查看。",
+                )
             if self._source_asked(payload):
                 url = self.cfg.get("source_url")
                 log.info("%s 问源码，回仓库地址", self.name_of(chat))

@@ -2,7 +2,7 @@
   - 监控插件市场仓库（默认 TixXin/fuyu-plugins）与主仓库（TixXin/Fuyu）的外部贡献者 PR；
   - 排除仓库拥有者本人与常见 bot（以及 community_ignore_users）；
   - 新 PR（非 Draft 或 Draft 转 Ready）→ 立刻私聊主人提醒审核（附快速审 PR 提示）；
-  - PR 合并 → 私聊主人 + 在营业时段内发到用户群致谢/上新播报（非营业时段暂存，次日开营发出）；
+  - PR 合并 → 私聊主人 + 自动发到用户群致谢/上新播报（不受营业时段限制，仅避开静默时段与夜间下线，期间暂存待恢复后发出）；
   - 首次同步只建基线，绝不把历史老 PR 刷出来；已通知事件落盘去重。
 """
 
@@ -19,7 +19,6 @@ import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING
 
-from . import outreach
 from .sending import SendJob
 
 if TYPE_CHECKING:
@@ -27,8 +26,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("fuxi.community")
 
-API = "https://api.github.com/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=30"
+API = "https://api.github.com/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=10"
 SYNC_EVERY = 10 * 60
+FAIL_BACKOFF = (300, 900, 1800)   # 连续同步失败退避（5m → 15m → 30m），避免每 2 分钟打断流报错刷日志
 NOTIFIED_MAX = 400
 BOT_USERS = {"dependabot", "renovate", "github-actions", "claude", "pre-commit-ci", "codecov", "copilot"}
 
@@ -62,6 +62,8 @@ class CommunityWatcher:
         os.makedirs(root, mode=0o700, exist_ok=True)
         self._lock = threading.RLock()
         self.state: dict = self._load()
+        self._fail_streak = 0
+        self._retry_after = 0.0
 
     def _path(self) -> str:
         return os.path.join(self.root, "state.json")
@@ -178,9 +180,14 @@ class CommunityWatcher:
             try:
                 status, headers, data = self._get_json(API.format(repo=repo), etag)
             except Exception as e:
+                self._fail_streak += 1
+                wait = FAIL_BACKOFF[min(self._fail_streak - 1, len(FAIL_BACKOFF) - 1)]
+                self._retry_after = now + wait
                 self.state["last_error"] = str(e)[:160]
                 self._save()
                 raise
+            self._fail_streak = 0
+            self._retry_after = 0.0
             self.state["plugins_synced_at"] = now
             self.state["last_error"] = ""
             if changed_repo:
@@ -321,9 +328,9 @@ class CommunityWatcher:
     def flush_group(self, now: float | None = None) -> int:
         now = now or time.time()
         b = self.b
-        if not b.cfg.get("community_notify") or b.paused or b.in_quiet_hours():
-            return 0
-        if not outreach.in_window(b.cfg.get("open_hours") or "", now):
+        night = getattr(b, "night", None)
+        offline = bool(night is not None and (getattr(night, "busy", False) or night.active(b, now)))
+        if not b.cfg.get("community_notify") or b.paused or getattr(b, "halted", "") or b.in_quiet_hours() or offline:
             return 0
         with self._lock:
             pending = list(self.state.get("pending_group") or [])
@@ -355,11 +362,13 @@ class CommunityWatcher:
     def tick(self, now: float | None = None) -> None:
         now = now or time.time()
         repo = (self.b.cfg.get("plugins_repo") or "").strip()
-        if repo and now - float(self.state.get("plugins_synced_at") or 0) >= SYNC_EVERY:
+        if (repo and now >= self._retry_after
+                and now - float(self.state.get("plugins_synced_at") or 0) >= SYNC_EVERY):
             try:
                 log.info("插件市场：%s", self.sync_plugins(repo, now))
             except Exception as e:
-                log.warning("插件市场同步失败：%s", e)
+                log.warning("插件市场同步失败（%d 分钟后再试）：%s",
+                            max(1, int((self._retry_after - now) // 60)), e)
         self.flush_group(now)
 
     def brief(self) -> str:

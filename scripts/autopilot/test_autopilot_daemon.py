@@ -1546,5 +1546,16 @@ class ClaimConflictGuardTest(unittest.TestCase):
         self.assertEqual(calls, [], "已被外部认领时不创建 Orca worktree")
 
 
+class HitsDenyTests(unittest.TestCase):
+    def test_root_package_json_denied_but_plugin_manifest_allowed(self):
+        deny = [".github/", "scripts/release/", "src-tauri/tauri.conf.json", "package.json", "**/*.pem"]
+        self.assertEqual(DAEMON.hits_deny(["plugins/v3/official/stock/package.json"], deny), [])
+        self.assertEqual(DAEMON.hits_deny(["package.json"], deny), ["package.json"])
+        self.assertEqual(DAEMON.hits_deny(["./package.json"], deny), ["./package.json"])
+        self.assertEqual(DAEMON.hits_deny([".github/workflows/ci.yml"], deny), [".github/workflows/ci.yml"])
+        self.assertEqual(DAEMON.hits_deny(["src-tauri/tauri.conf.json"], deny), ["src-tauri/tauri.conf.json"])
+        self.assertEqual(DAEMON.hits_deny(["certs/dev.pem"], deny), ["certs/dev.pem"])
+
+
 if __name__ == "__main__":
     unittest.main()

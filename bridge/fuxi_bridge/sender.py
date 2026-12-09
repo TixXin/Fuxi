@@ -377,6 +377,12 @@ class Sender:
                 ok, title = self._title_is(w, name, thorough=True)
                 if ok:
                     break
+                # 偶发窗口未完全刷新或瞬时遮挡导致标题 OCR 乱码（12-08「V G 000」）：重新聚焦再等 0.6s 复核一次
+                time.sleep(0.6)
+                w = self._activate()
+                ok, title = self._title_is(w, name, thorough=True)
+                if ok:
+                    break
                 # 注意：此时焦点在聊天里，按 Escape 会把整个主窗口隐藏到托盘，所以什么都不按
                 raise SendError(f"打开的会话标题是「{title}」，与目标「{name}」不符，放弃发送")
             time.sleep(0.1)

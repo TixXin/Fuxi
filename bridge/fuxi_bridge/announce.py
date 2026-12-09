@@ -119,6 +119,17 @@ class Announcer:
             it.pop(k, None)
         if status in ("sent", "cancelled"):   # 失败、过期的留着图，好补发
             self._drop_image(it)
+        if status == "sent" and str(it.get("key") or "").startswith("fuyu-v"):
+            # 发完浮屿版本公告后立刻后台同步一次仓库缓存，避免紧接着被问「新版本介绍了啥」还答旧版本（12-03 v0.3.15）
+            fuyu = getattr(self.b, "fuyu", None)
+            if fuyu is not None and hasattr(fuyu, "sync"):
+                threading.Thread(target=self._sync_fuyu_after_release, name="announce-fuyu-sync", daemon=True).start()
+
+    def _sync_fuyu_after_release(self) -> None:
+        try:
+            self.b.fuyu.sync()
+        except Exception as e:
+            log.warning("发版公告后刷新浮屿缓存失败：%s", e)
 
     def public(self, it: dict) -> dict:
         return {k: it.get(k) for k in ("key", "code", "chat_id", "to", "status", "error", "wait", "created", "updated")} | {

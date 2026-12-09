@@ -21,6 +21,7 @@
 | `fuxi/intent.js` | 收紧不经模型的固定话术：取消提醒不再被「别的 / 不用 / 这个」误触发，群里没叫她时不回「不是主人 / 没找到提醒」；提醒、退场、固定问答只看本人打的字（去掉桥接拼进来的截图识别和被引用内容）。包的是 `core/reminder` 的 `parseReminderCancellation`、`pipeline/stages/canned` 的两个导出和 `Bot.prototype.tryReminder`，须在 `pipeline/chat` 加载前安装 |
 | `fuxi/context.js` | 隔离每轮桥接参考资料（`fuxi_context`）进本轮 `tailBlock` 而不写入历史记忆；清理旧历史中的注入段落与污染的 `mentionedNames`；产品助手群（`fuxi_assistant`）剔除人物卡过期「没聊完」话题并附记忆时效提示；净化 `core/mentions.extractMentionNames`；支持按需 `fuxi_thinking` 开启思考并放宽产品答疑字数上限，在 `_finalizeOnce` 按句/行边界平滑裁断防半词截断 |
 | `fuxi/owner.js`、`fuxi/note.js` | 主人私聊须知与桥接补记接口（`POST /api/fuxi/note`） |
+| `fuxi/botname.js` | 消除上游记忆压缩、人物抽取、群聊 JSON 键名与硬性要求里硬编码的「鲸鲸」，统一跟随 `persona.name` |
 | `fuxi/package.json`、`fuxi/test/` | 扩展依赖（`@mozilla/readability`、`linkedom`，镜像里 `npm ci`）与单元测试（`node --test kernel/fuxi/test/`） |
 | `Dockerfile` | node:22-slim 镜像，装 `fuxi/` 依赖，`data/` 为卷 |
 | `UPSTREAM.md`、`.upstream-commit` | 本说明 |

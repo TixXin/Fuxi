@@ -1,4 +1,4 @@
-"""社区 PR & 插件市场上新播报测试：首扫基线、过滤本人与 bot、新 PR 私聊、合并群播报+营业时段、去重持久化。"""
+"""社区 PR & 插件市场上新播报测试：首扫基线、过滤本人与 bot、新 PR 私聊、合并群播报（不受营业时段限制，仅避开静默/夜间下线）、去重持久化。"""
 
 import json
 import os
@@ -185,6 +185,64 @@ class CommunityWatcherTest(unittest.TestCase):
         cw.on_main_events(evts, "TixXin/Fuyu", now=1100.0)
         time.sleep(0.05)
         self.assertEqual(len(b._sent), before)
+
+    def test_group_announcement_ignores_open_hours_but_respects_night_offline(self):
+        b, d = make_bridge()
+        # 即使营业时段设在完全不相交的时间，外部 PR 合并也应立刻发群
+        b.cfg.set("open_hours", "10:00-21:30")
+        ts_2255 = time.mktime((2026, 12, 8, 22, 55, 0, 0, 0, -1))
+
+        class FakeNight:
+            busy = False
+            offline = False
+
+            def active(self, bridge, now=None):
+                return self.offline
+
+        b.night = FakeNight()
+        cw = community.CommunityWatcher(b, os.path.join(d, "comm"), token="")
+
+        # 夜间下线时暂存，不发群
+        b.night.offline = True
+        cw.on_main_events([{
+            "type": "pr_merged", "number": 1801, "title": "feat(island): unify view switcher pills",
+            "user": "ShengLin1001", "draft": False, "url": "https://github.com/TixXin/Fuyu/pull/1801", "body": "",
+        }], "TixXin/Fuyu", now=ts_2255)
+        wait_sent(b, 1)
+        time.sleep(0.05)
+        self.assertEqual(len(b._sent), 1)
+        self.assertEqual(b._sent[0][0], "wxid_owner")
+        self.assertEqual(len(cw.state["pending_group"]), 1)
+
+        # 恢复在线后（仍在 22:55，营业时段外），立刻发群
+        b.night.offline = False
+        flushed = cw.flush_group(now=ts_2255 + 60)
+        self.assertEqual(flushed, 1)
+        sent = wait_sent(b, 2)
+        self.assertEqual(sent[1][0], "g@chatroom")
+        self.assertIn("#1801", sent[1][1])
+        self.assertIn("@ShengLin1001", sent[1][1])
+        self.assertEqual(cw.state["pending_group"], [])
+
+    def test_sync_failure_backs_off_instead_of_retrying_every_tick(self):
+        b, d = make_bridge()
+        calls = {"n": 0}
+
+        def bad_http(url, etag=""):
+            calls["n"] += 1
+            self.assertIn("per_page=10", url)
+            raise OSError("truncated stream")
+
+        cw = community.CommunityWatcher(b, os.path.join(d, "comm"), token="", http=bad_http)
+        cw.tick(now=1000.0)
+        first_calls = calls["n"]
+        self.assertGreaterEqual(first_calls, 1)
+        # 2 分钟后仍在退避窗口内，不重复请求
+        cw.tick(now=1120.0)
+        self.assertEqual(calls["n"], first_calls)
+        # 超过首次退避（5 分钟）才再次尝试
+        cw.tick(now=1305.0)
+        self.assertGreater(calls["n"], first_calls)
 
 
 if __name__ == "__main__":

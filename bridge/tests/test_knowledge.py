@@ -216,13 +216,50 @@ class AssistTest(unittest.TestCase):
 
     def test_proactive_qa_stays_silent_when_unanswerable(self):
         b = assist_bridge()
-        p = payload("浮屿能导出到 Notion 吗", at=False)
+        # 没提浮屿/浮汐且资料查不到：保持静默，避免误答第三方软件
+        p = payload("Pulse 能导出到 Notion 吗", at=False)
         before = p["text"]
         with mock.patch("fuxi_bridge.assist.random.random", return_value=0.0):
             b._assist("g@chatroom", p)
         self.assertFalse(p["at_me"])
         self.assertEqual(p["text"], before)
         b.send.assert_not_called()
+
+        # 明确提到浮屿/fuyu/浮汐/fuxi：即使没被 @ 且资料查不到，也要主动回应并走 fuyu_topic
+        p2 = {**payload("浮屿能导出到 Notion 吗", at=False), "msg_id": "g:m0:2"}
+        with mock.patch("fuxi_bridge.assist.random.random", return_value=0.0):
+            b._assist("g@chatroom", p2)
+        self.assertTrue(p2["at_me"])
+        self.assertEqual(b._turn_kind(p2), "fuyu_topic")
+
+    def test_proactive_explicit_fuyu_fuxi_bypasses_budget_and_triage_ignore(self):
+        b = assist_bridge()
+        b._talk_budget_ok = mock.Mock(return_value=False)
+        b.kernel.complete.return_value = '{"action":"ignore","query":"","reason":"闲聊"}'
+        for text in ("fuyu 这次更新手感真不错", "fuxi 最近好像聪明了不少", "浮屿有快捷键吗"):
+            p = {**payload(text, at=False), "msg_id": f"g:m0:{hash(text)}"}
+            b._assist("g@chatroom", p)
+            self.assertTrue(p["at_me"], f"未 @ 但明确提 fuyu/fuxi 应该回复: {text}")
+            self.assertEqual(b._turn_kind(p), "fuyu_topic")
+            # unprompted_guard 不应吞掉明确提及浮屿/浮汐的诚实回复
+            resp = {"action": "reply", "bubbles": ["这个我手头没资料，已经记进反馈会自动排进处理"]}
+            self.assertIs(b._guard_unsolicited("g@chatroom", p, resp), resp)
+
+    def test_proactive_colloquial_feedback_and_distinct_senders(self):
+        b = assist_bridge()
+        b.masters = ["wxid_owner"]
+        b.names_cache["wxid_owner"] = "煜哥"
+        # 口语化通知反馈（如「有个问题…能不能悬停多一会…框口太小…缩回来了」）在规则兜底/补回流里也能命中
+        p1 = {**payload("卧槽 有个问题忍了很久了 收到通知能不能悬停多一会 鼠标放上去框口太小 还没仔细看就缩回来了", at=False),
+              "sender_id": "wxid_u1", "_boot_catchup": True}
+        with mock.patch("threading.Thread"), mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1000.0):
+            b._assist("g@chatroom", p1)
+        self.assertTrue(p1["at_me"])
+        # 30 秒后另一位群友报不同问题，不应被 120s 全群冷却误拦
+        p2 = {**payload("这里也有个问题，窗口拖动卡顿", at=False), "sender_id": "wxid_u2"}
+        with mock.patch("threading.Thread"), mock.patch("fuxi_bridge.assist.time.monotonic", return_value=1030.0):
+            b._assist("g@chatroom", p2)
+        self.assertTrue(p2["at_me"])
 
     def test_proactive_skips_when_talking_to_others(self):
         b = assist_bridge()

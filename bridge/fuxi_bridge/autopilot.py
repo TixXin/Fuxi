@@ -72,6 +72,7 @@ GH_SKIP_LABELS = frozenset({
 })
 MEDIA_WAIT_SEC = 360       # 群反馈附件还在等高清原图 / 视频时最多暂缓 6 分钟，覆盖 1m/5m 两轮升级且不饿死
 MAX_GH_WAKEUPS = 2         # 单个 GitHub Issue 因新评论自动唤醒重跑的上限，防对话死循环
+MAX_FB_WAKEUPS = 2         # 单条群反馈因群友补充新描述/截图/回复而自动重分诊的上限
 CROSS_DUP_DAYS = 14        # 跨渠道 FB-N ↔ GH-N 同故障自动绑定回看天数
 CROSS_DUP_SCORE = 0.62     # 跨渠道标题 / 描述分词 Dice 重合度阈值
 CROSS_DUP_CUE_RE = re.compile(r"(?:同一(?:个)?问题|同故障|同源|重复|duplicate)", re.I)
@@ -665,6 +666,23 @@ class Autopilot:
                 if str(gh_num) in self._gh_map():
                     _clear(self._gh_item_view(gh_num))
 
+    @staticmethod
+    def _fb_has_new_evidence(it: dict, ap: dict) -> bool:
+        """群反馈上次分诊之后是否收到了新的群友补充（新消息、原话更新或新附件）。"""
+        done_at = float(ap.get("triaged_at") or 0)
+        if not done_at:
+            return False
+        seen_base = max(done_at, float(ap.get("triaged_last_seen") or 0))
+        if float(it.get("last_seen") or 0) > seen_base:
+            return True
+        if "triaged_count" in ap and int(it.get("count") or 0) > int(ap.get("triaged_count") or 0):
+            return True
+        if "triaged_media" in ap and len(it.get("images") or []) > int(ap.get("triaged_media") or 0):
+            return True
+        if "triaged_quotes" in ap and len(it.get("quotes") or []) > int(ap.get("triaged_quotes") or 0):
+            return True
+        return False
+
     def _needs_triage(self, it: dict, now: float) -> bool:
         if self._external_claimer(it) or self._externally_resolved(it):
             return False
@@ -691,8 +709,26 @@ class Autopilot:
             return False
         if self._media_upgrading(it, now):
             return False
-        done_at = ap.get("triaged_at") or 0
-        return not done_at or (it.get("status") == "reopened" and (it.get("reopened_at") or 0) > done_at)
+        done_at = float(ap.get("triaged_at") or 0)
+        if not done_at:
+            # 群友常分多条发细节/链接/录屏（12-08 FB-91）：首次分诊等静默 settle 秒后再发车，最长不超过 2 倍防饿死
+            settle = int(self.b.cfg.get("autopilot_triage_settle_sec") or 0)
+            last_seen = float(it.get("last_seen") or 0)
+            first_seen = float(it.get("first_seen") or last_seen)
+            if (settle > 0 and not ap.get("approved_at") and last_seen > 0
+                    and 0 <= now - last_seen < settle and now - first_seen < settle * 2):
+                return False
+            return True
+        if it.get("status") == "reopened" and float(it.get("reopened_at") or 0) > done_at:
+            return True
+        if (ap.get("stage") == "triaged"
+                and not ap.get("approved_at") and not ap.get("rejected") and not ap.get("owner_override")
+                and int(ap.get("wakeup_count") or 0) < MAX_FB_WAKEUPS
+                and (ap.get("gate") == "needs_info" or ap.get("decided") == "hold"
+                     or (ap.get("triage") or {}).get("valid") is False)
+                and self._fb_has_new_evidence(it, ap)):
+            return True
+        return False
 
     def _needs_gh_followup(self, it: dict) -> bool:
         """已发 beta（带 fixed-in-beta，发版时已关闭）的 GitHub Issue 收到新评论时，排入跟进核验。"""
@@ -823,9 +859,48 @@ class Autopilot:
             return True
         return self.mode() in FIXING and ap.get("gate") == "auto_fix" and it.get("status") in ("new", "known", "reopened")
 
+    def _reconcile_external_resolved(self, now: float) -> None:
+        """外部已结单（status=fixed / 关联 issue 已由其他 PR 关闭）但 autopilot 还停在 approved/running/pr 时，
+        自动收口成 external_done，避免列表残留「自动:待开工」（12-08 FB-71）或继续给废弃 PR 跑冲突消解（FB-82/FB-87）。"""
+        f = self.b.feedback
+        fuyu = getattr(self.b, "fuyu", None)
+        issues = getattr(fuyu, "issues", None) or {}
+        changed = False
+        for it in f.items:
+            ap = it.get("autopilot")
+            if not isinstance(ap, dict):
+                continue
+            st = ap.get("stage") or ""
+            if st not in ("triaged", "approved", "running", "pr"):
+                continue
+            resolved = it.get("status") in ("fixed", "answered", "ignored")
+            if not resolved and it.get("issue"):
+                iss = issues.get(int(it["issue"]))
+                if iss and iss.get("state") == "closed":
+                    resolved = st != "pr" or (
+                        bool(it.get("agent_pr")) and int(it.get("agent_pr") or 0) != int(ap.get("pr") or 0)
+                    )
+            if not resolved:
+                continue
+            if st == "pr" and ap.get("pr"):
+                ap["disable_auto_merge"] = True
+                ap["merge_hold"] = True
+                ap.pop("conflict_at", None)
+                ap.pop("ci_fixing", None)
+                ap.pop("rebasing", None)
+            ap["stage"] = "external_done"
+            ap["go"] = False
+            ap["auto_go"] = False
+            ap.pop("started_at", None)
+            ap["external_done_at"] = ap.get("external_done_at") or now
+            changed = True
+        if changed:
+            f._save()
+
     def queue(self, now: float | None = None) -> dict:
         from .handlers import _feedback_row
         now = now or time.time()
+        self._reconcile_external_resolved(now)
         mode = self.mode()
         f = self.b.feedback
         try:
@@ -1374,8 +1449,9 @@ class Autopilot:
                     self._set_gh(num, ap)
             self._save_meta()
         if closed:
+            more = " 等" if len(closed) > 10 else ""
             self.notice(f"🎓 正式版 {tag} 毕业闭环：已自动留言并关闭 {len(closed)} 个测试版已验证 Issue（"
-                        + "、".join(f"#{n}" for n in closed[:10]) + "）。", now)
+                        + "、".join(f"#{n}" for n in closed[:10]) + f"{more}）。", now)
         return {"closed": closed}
 
     # ---- 凌晨 03:30 夜审飞轮（LESSONS.md + IMPOSSIBLE.md）----
@@ -1610,8 +1686,15 @@ class Autopilot:
                     gh_triage_extra["author_capped"] = author_capped
                     if was_triaged:
                         gh_triage_extra["wakeup_count"] = int(prev_ap.get("wakeup_count") or 0) + 1
+                else:
+                    gh_triage_extra["triaged_count"] = int(it.get("count") or 0)
+                    gh_triage_extra["triaged_media"] = len(it.get("images") or [])
+                    gh_triage_extra["triaged_quotes"] = len(it.get("quotes") or [])
+                    gh_triage_extra["triaged_last_seen"] = float(it.get("last_seen") or 0)
+                    if was_triaged:
+                        gh_triage_extra["wakeup_count"] = int(prev_ap.get("wakeup_count") or 0) + 1
                 # 分诊出来之前主人已经 /做 了（12-07 FB-71、FB-72 都是先批后分诊）：还是批准状态，卡片不再问你；
-                # 没批过的新一轮分诊，上一轮的批准不算数
+                # 没批过的新一轮分诊，上一轮的批准和旧的 hold 判定都不再沿用
                 ext_taken = bool(self._external_claimer(it) or self._externally_resolved(it) or prev_ap.get("hands_off"))
                 if ext_taken:
                     keep_stage = "external_done" if self._externally_resolved(it) else "handed_off"
@@ -1619,9 +1702,13 @@ class Autopilot:
                                    triaged_at=now, stage=keep_stage, go=False, model=_clip(body.get("model"), 60))
                 else:
                     already_go = bool(prev_ap.get("go")) and not prev_ap.get("rejected")
+                    reset_stale = ({} if already_go else
+                                   {"approved_by": None, "approved_at": None,
+                                    **({"decided": None, "decided_reason": "", "decided_choice": "",
+                                        "notified_at": None, "batched_at": None} if was_triaged else {})})
                     ap = self._set(it, **base_extra, **gh_triage_extra, triage=t, gate=gate, gate_why=why,
                                    triaged_at=now, stage="approved" if already_go else "triaged", model=_clip(body.get("model"), 60),
-                                   **({} if already_go else {"approved_by": None, "approved_at": None}))
+                                   **reset_stale)
                     if already_go and approval_source(prev_ap) == "owner_command":   # 批的时候还没有分诊，现在补上路线
                         note = self._go_note(ap, "", "主人回了 /做，没带说明")
                         if note != (ap.get("note") or ""):

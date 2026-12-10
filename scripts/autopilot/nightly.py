@@ -1,7 +1,7 @@
 """v4.0 夜间自进化飞轮（LESSONS.md + IMPOSSIBLE.md）与能力边界一键重跑器：
   1. 每日凌晨（默认 03:30）拉取过去 24h 返工/重开案例与卡死案例；
   2. 无工具模型提炼 0～2 条防呆规则或递增既有 Seen N×（满 3 次提醒主人晋升为静态检查）；
-  3. 卡死案例脱敏归档至 Fuyu/IMPOSSIBLE.md，跑过 check-doc-links 后自动提纯文档 PR；
+  3. 卡死案例脱敏归档至 Fuyu/docs/IMPOSSIBLE.md，跑过 check-doc-links 后自动提纯文档 PR；
   4. 支持 `fuxi-autopilot.py retry-impossible` 在升级新模型后批量重跑待攻克案例。
 """
 
@@ -18,6 +18,14 @@ IMPOSSIBLE_ROW_RE = re.compile(
     re.M,
 )
 PLACEHOLDER_ROW = "| *(暂无待攻克条目)* | - | - | - | - | - | - |"
+
+
+def fuyu_doc(root: str, name: str) -> str:
+    """Fuyu 把 LESSONS.md / IMPOSSIBLE.md 从仓库根挪到了 docs/；先用 docs/ 下的，只有根目录有时才用旧位置。返回相对仓库根的路径。"""
+    moved = os.path.join("docs", name)
+    if os.path.isfile(os.path.join(root, moved)) or not os.path.isfile(os.path.join(root, name)):
+        return moved
+    return name
 
 
 def _clean_cell(text: str, limit: int = 90) -> str:
@@ -165,8 +173,10 @@ def run_nightly(m, q: dict, dry: bool = False) -> None:
         raise RuntimeError(f"创建夜审工作区失败：{out[-200:]}")
 
     try:
-        lessons_path = os.path.join(lane, "LESSONS.md")
-        imp_path = os.path.join(lane, "IMPOSSIBLE.md")
+        lessons_rel = fuyu_doc(lane, "LESSONS.md")
+        imp_rel = fuyu_doc(lane, "IMPOSSIBLE.md")
+        lessons_path = os.path.join(lane, lessons_rel)
+        imp_path = os.path.join(lane, imp_rel)
         lessons_raw = open(lessons_path, encoding="utf-8").read() if os.path.isfile(lessons_path) else "# LESSONS.md\n"
         imp_raw = open(imp_path, encoding="utf-8").read() if os.path.isfile(imp_path) else "# IMPOSSIBLE.md\n"
 
@@ -210,7 +220,7 @@ def run_nightly(m, q: dict, dry: bool = False) -> None:
         if rc_chk != 0:
             raise RuntimeError(f"夜审文档死链检查未通过：{out_chk[-200:]}")
 
-        m.run(["git", "add", "LESSONS.md", "IMPOSSIBLE.md"], cwd=lane, logf=logf)
+        m.run(["git", "add", "--", lessons_rel, imp_rel], cwd=lane, logf=logf)
         title = f"docs(agent): nightly autopilot reflection ({today})"
         rc_c, out_c = m.run(["git", "commit", "-q", "-m", title], cwd=lane, logf=logf)
         if rc_c != 0:
@@ -258,14 +268,16 @@ def run_nightly(m, q: dict, dry: bool = False) -> None:
 
 
 def retry_impossible(m, limit: int = 3, dry: bool = False) -> int:
-    """升级新底座模型后，批量读取 Fuyu/IMPOSSIBLE.md 待攻克池并在隔离沙盒重跑验证。"""
+    """升级新底座模型后，批量读取 Fuyu/docs/IMPOSSIBLE.md 待攻克池并在隔离沙盒重跑验证。"""
     logf = os.path.join(m.LOGS, f"retry-impossible-{time.strftime('%m%d%H%M')}.log")
     if not os.path.isdir(os.path.join(m.PUSH_CLONE, ".git")):
         rc, out = m.run(["gh", "repo", "clone", m.REPO, m.PUSH_CLONE, "--", "--filter=blob:none"], timeout=1800, logf=logf)
         if rc != 0:
             raise RuntimeError(f"克隆失败：{out[-200:]}")
     m.git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", logf=logf, timeout=300)
-    _, content = m.git("show", "origin/main:IMPOSSIBLE.md")
+    rc_doc, content = m.git("show", "origin/main:docs/IMPOSSIBLE.md")
+    if rc_doc != 0:
+        _, content = m.git("show", "origin/main:IMPOSSIBLE.md")
     rows = parse_open_impossible(content or "")
     if not rows:
         print("IMPOSSIBLE.md 当前没有待攻克条目。")

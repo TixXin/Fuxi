@@ -445,6 +445,20 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
         self.assertEqual(reported[-1][1]["event"], "yanked")
         self.assertEqual(reported[-1][1]["good_tag"], "v0.3.16-beta.3")
 
+    def test_nightly_prefers_docs_and_falls_back_to_root(self):
+        root = tempfile.mkdtemp()
+        try:
+            self.assertEqual(nightly.fuyu_doc(root, "LESSONS.md"), os.path.join("docs", "LESSONS.md"))
+            with open(os.path.join(root, "LESSONS.md"), "w", encoding="utf-8") as f:
+                f.write("# LESSONS.md\n")
+            self.assertEqual(nightly.fuyu_doc(root, "LESSONS.md"), "LESSONS.md")
+            os.makedirs(os.path.join(root, "docs"))
+            with open(os.path.join(root, "docs", "LESSONS.md"), "w", encoding="utf-8") as f:
+                f.write("# LESSONS.md\n")
+            self.assertEqual(nightly.fuyu_doc(root, "LESSONS.md"), os.path.join("docs", "LESSONS.md"))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
     def test_v4_nightly_lessons_and_impossible_updates(self):
         lessons_init = (
             "# LESSONS.md\n\n"

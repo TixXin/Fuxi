@@ -74,9 +74,13 @@ class OrcaIntakeTest(unittest.TestCase):
         orca_intake._ORCA_START["at"] = 0.0
         orca_intake._AGY.update(at=0.0, ok=True, why="")
         orca_intake._SKIP.update(reason="", at=0.0)
+        self._orig_host = (orca_intake.ORCA_APP, orca_intake.claude_intake.available)
+        orca_intake.ORCA_APP = tempfile.mkdtemp()
+        orca_intake.claude_intake.available = lambda: True
 
     def tearDown(self):
         orca_intake.POLL_LAUNCH_SEC = self._orig_poll
+        orca_intake.ORCA_APP, orca_intake.claude_intake.available = self._orig_host
         orca_intake.ORCA_START_WAIT, orca_intake.ORCA_START_POLL = self._orig_start
 
     def _batch(self):

@@ -126,6 +126,42 @@ class WatchTest(unittest.TestCase):
         b2 = bridge({"watch_groups": []})
         self.assertIn("没设「只读的同类群」", watch_mod.WatchReport(b2, os.path.join(tempfile.mkdtemp(), "w.json")).run(THU))
 
+    def test_daily_report_and_backfill(self):
+        b = bridge({"watch_groups": [W], "watch_report_at": "09:00"})
+        d = lambda day, h=9, mi=0: time.mktime((2026, 12, day, h, mi, 0, 0, 0, -1))
+        talk = [msg(f"能不能加个歌词 {i}", n=i, t=d(day, 3) + i, chat=W)
+                for day in (8, 10) for i in range(6)]   # 12-09 那天没人说话
+        b.reader.history.side_effect = lambda chat, since: [m for m in talk if m.create_time >= since]
+        b.feedback.complete = mock.Mock(return_value="1. 歌词（约 6 次）")
+        b.knowledge.index.chunks = []
+        w = watch_mod.WatchReport(b, os.path.join(tempfile.mkdtemp(), "watch.json"))
+        now = d(10, 23, 30)
+        self.assertEqual(w.missed_days(now), [d(day) for day in range(4, 11)], "第一次开：补最近 7 天")
+        out = w.run(d(10), "day")
+        self.assertIn("【同类用户日报】「fly-island用户交流1群」12-09 09:00 ～ 12-10 09:00，6 条", out)
+        self.assertIn("最近 24 小时", b.feedback.complete.call_args.args[0])
+        with mock.patch.object(watch_mod.threading, "Thread") as th:
+            w.tick(now)
+            slots = th.call_args.kwargs["args"][0]
+            w._send_days(slots)
+        texts = [c.args[0] for c in b.notify_owner.call_args_list]
+        self.assertEqual(len(texts), 2, "没人说话的天不补发")
+        self.assertIn("12-07 09:00 ～ 12-08 09:00", texts[0])
+        self.assertIn("12-09 09:00 ～ 12-10 09:00", texts[1])
+        w.tick(now + 60)
+        self.assertEqual(w.missed_days(now + 60), [])
+        self.assertEqual(w.missed_days(d(11, 9, 1)), [d(11)], "第二天 9 点只发一天")
+        self.assertEqual(w.missed_days(d(11, 8, 59)), [])
+
+    def test_report_time_setting(self):
+        from fuxi_bridge import settings as st
+        item = next(i for i in st.ITEMS if i.key == "watch_report_at")
+        self.assertEqual(item.default, "09:00")
+        for ok in ("09:00", "每天 9:00", "周六 10:00"):
+            self.assertTrue(st.parse(item, ok))
+        with self.assertRaises(ValueError):
+            st.parse(item, "早上九点")
+
     def test_material_trims_chatter_first(self):
         b = bridge({"watch_groups": [W]})
         topic = [msg("插件下载太慢了" + "啊" * 120, n=i, t=THU - 1000 + i, chat=W) for i in range(150)]

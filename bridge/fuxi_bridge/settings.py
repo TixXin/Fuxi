@@ -194,7 +194,8 @@ ITEMS: list[Item] = [
          "每周这个时候在反馈群发一条「你可能不知道」的功能小贴士（从浮屿功能文档里挑，优先跟最近提问相关的），如「周四 12:30」；空 = 不发"),
     Item("watch_groups", "只读的同类群", "list", [],
          "浮汐号所在的同类软件用户群：浮汐在这些群里绝不说话、不收反馈，只每周读一遍给主人出需求和抱怨周报"),
-    Item("watch_report_at", "同类周报时间", "text", "周六 10:00", "每周这个时候私聊主人同类群的周报，如「周六 10:00」；空 = 不发"),
+    Item("watch_report_at", "同类报告时间", "text", "09:00",
+         "「09:00」= 每天这个点私聊主人同类群前 24 小时的日报（漏了按天补发）；「周六 10:00」= 每周发 7 天的周报；空 = 不发"),
     Item("selfcheck_weekly", "每周自检", "bool", True,
          "每周一 10:00 私聊主人上周的自检：群里说话量、@ 有没有回、被纠正几次、私聊发了多少条；/自检 随时看"),
     Item("learn_owner_answers", "记下主人的解答", "bool", True,
@@ -342,6 +343,9 @@ def parse(item: Item, raw) -> object:
         return ",".join(slots)
     if item.key in ("digest_time", "group_summary_time", "autopilot_nightly_review_time") and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", s):
         raise ValueError(f"{item.label} 格式：12:00")
+    if item.key == "watch_report_at" and not re.fullmatch(
+            r"(?:(?:每天|每日)\s*|(?:周|星期|礼拜)[一二三四五六日天]\s*)?([01]?\d|2[0-3])[:：][0-5]\d", s):
+        raise ValueError(f"{item.label} 格式：09:00（每天）或 周六 10:00（每周）")
     if item.key == "agent_token_expires" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
         raise ValueError(f"{item.label} 格式：2027-11-24")
     if item.key in ("quiet", "open_hours", "owner_notify_hours", "night_offline") and not _QUIET.match(s):

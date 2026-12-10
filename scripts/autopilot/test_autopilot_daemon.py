@@ -190,7 +190,9 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
         git_cmd(self.push_clone, "update-ref", "refs/heads/autopilot/fb-9", c2)
         git_cmd(self.push_clone, "reset", "--hard", "origin/main")
 
-        stripped = DAEMON.strip_ai_trailers("autopilot/fb-9", logf)
+        from unittest import mock
+        with mock.patch.dict(os.environ, {k: v for k, v in clean_git_env().items() if k.startswith("GIT_")}):
+            stripped = DAEMON.strip_ai_trailers("autopilot/fb-9", logf)
         self.assertTrue(stripped)
         msgs = git_cmd(self.push_clone, "log", "--format=%B", "origin/main..autopilot/fb-9")
         self.assertNotIn("Co-Authored-By", msgs)
@@ -1114,7 +1116,7 @@ class CheckCpuCapTest(unittest.TestCase):
                         "test('x', async () => { const a = Date.now(); await new Promise((r) => setTimeout(r, 600));"
                         " fs.appendFileSync(process.env.OUT, `${a} ${Date.now()}\\n`); });\n")
         script = "const {spawnSync} = require('node:child_process');" \
-                 f"process.exit(spawnSync(process.execPath, ['--test', {json.dumps(d)}]).status ?? 1);"
+                 f"process.exit(spawnSync(process.execPath, ['--test', {json.dumps(d + '/*.test.mjs')}]).status ?? 1);"
         env = {**os.environ, "OUT": out, "FUXI_TEST_CONCURRENCY": "2",
                "NODE_OPTIONS": f"--require={DAEMON.CPUCAP_DIR}/node-cap.cjs"}
         self.assertEqual(subprocess.run(["node", "-e", script], env=env).returncode, 0)

@@ -8,6 +8,10 @@
   → 新码有效期比仓库里的晚才换：裁出二维码（裁出来解不对就用链接重新生成），README 那张再加上群名和有效期
   → 建分支、开 PR、用 token 主人的管理员身份直接合并（不等 CI；浮屿 ci.yml 对只改这几个文件的改动不跑）。
 
+浮屿在发版时不动 main：发版开一个 land/<人>/release-<版本> 的 PR，在那个提交上预构建，这期间 main 上合进别的提交，
+预构建就作废、发版 PR 的 CI 重跑（2026-12-10 换码 PR #1888 撞上 v0.3.17-beta.4 发版，白跑了一轮 CI 和 Windows 构建）。
+所以截图前、开 PR 前各查一次有没有开着的发版 PR，有就这次不换，每 15 分钟再看；发版 PR 合了当天照常换。
+
 只点 OCR 认出来、文字完全等于「群二维码」的那一行（同一个面板里还有「退出群聊」「清空聊天记录」）。
 
 群满了换群：微信群超 200 人后不能再扫码进群。每 6 小时从联系人库数一次换码群人数，满 180 人私聊主人准备下一个群，
@@ -46,6 +50,8 @@ COMMUNITY_JSON = COMMUNITY_DIR + "/community.json"
 README_QR = "docs/assets/readme/wechat-group.png"
 URL_PREFIX = "https://weixin.qq.com/g/"
 RETRY_EVERY = 1800
+RELEASE_RETRY = 900   # 浮屿有开着的发版 PR 时，隔这么久再看一次
+_RELEASE_HEAD = re.compile(r"^land/[^/]+/release-")
 FULL_WARN = 180       # 到这个人数提醒主人准备下一个群
 FULL_SWITCH = 190     # 到这个人数换到下一个群（微信群超 200 人不能扫码进群，留点余量给还拿着旧码的人）
 SIZE_EVERY = 6 * 3600
@@ -299,6 +305,17 @@ class GitHub:
             raise QrError(f"GitHub {method} {path.split('?')[0]} 返回 {status}：{data.get('message', '')}")
         return data
 
+    def open_release(self) -> dict | None:
+        """浮屿开着的发版 PR（head 分支 land/<人>/release-<版本>），没有返回 None。"""
+        for page in range(1, 11):
+            pulls = self.call("GET", f"/pulls?state=open&base=main&per_page=100&page={page}")
+            for pr in pulls:
+                if _RELEASE_HEAD.match((pr.get("head") or {}).get("ref") or ""):
+                    return pr
+            if len(pulls) < 100:
+                break
+        return None
+
     def get_file(self, path: str, ref: str = "main") -> bytes:
         data = self.call("GET", f"/contents/{path}?ref={ref}")
         if data.get("encoding") == "base64" and data.get("content"):
@@ -391,7 +408,8 @@ class GroupQr:
 
     def due(self, now: float) -> bool:
         st = self.state
-        if now - float(st.get("tried_at") or 0) < RETRY_EVERY:
+        gap = RELEASE_RETRY if st.get("release_wait") else RETRY_EVERY
+        if now - float(st.get("tried_at") or 0) < gap:
             return False
         if self.scheduled(now) or st.get("rename_to"):
             return True
@@ -449,6 +467,8 @@ class GroupQr:
         if not force and not nightly and now < day_start(st["expires"]):
             return f"仓库里的码有效到 {st['expires']}，还不用换"
         today = dt.date.fromtimestamp(now)
+        if wait := self._release_wait(now):
+            return wait
         shot = self.capture()
         if shot["url"] == old_url or (not force and shot["expires"] and st["expires"]
                                       and shot["expires"].isoformat() <= st["expires"]):
@@ -470,6 +490,8 @@ class GroupQr:
         if rename:
             title = f"docs(community): move the WeChat group QR code to a new group through {exp.isoformat()}"
             body = f"原来的群快满 200 人（满了不能扫码进群），换成新群「{rename}」的码，群名一起改。\n\n" + body
+        if wait := self._release_wait(now):
+            return wait
         res = self.gh.publish(files, f"community/wechat-qr-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}", title, body)
         had_err = bool(st.get("error_day"))
         st.update(url=shot["url"], expires=exp.isoformat(), last_error="", error_day="", done_day=today.isoformat(),
@@ -485,6 +507,21 @@ class GroupQr:
         if not nightly or had_err:
             fn = (getattr(self.b, "notify_owner", None) or self.b.tell_owner) if nightly else self.b.tell_owner
             fn(("【换码已恢复】" if had_err else "【换码】") + msg)
+        return msg
+
+    def _release_wait(self, now: float) -> str:
+        """浮屿正在发版（有开着的 land/*/release-* PR）就返回一句为什么不换，并记下来让 due() 15 分钟后再试；没在发版返回空。"""
+        pr = self.gh.open_release()
+        if not pr:
+            if self.state.pop("release_wait", None):
+                self._save()
+            return ""
+        self.state["release_wait"] = f"#{pr.get('number')} {(pr.get('head') or {}).get('ref', '')}"
+        self.state["tried_at"] = now
+        self._save()
+        msg = (f"浮屿正在发版（{self.state['release_wait']} 还开着），这次不开 PR、不合并，免得 main 动了让发版预构建作废；"
+               f"{RELEASE_RETRY // 60} 分钟后再看")
+        log.info(msg)
         return msg
 
     # ---- 群满了换群 ----
@@ -795,6 +832,8 @@ class GroupQr:
             lines.append("上次检查：" + time.strftime("%m-%d %H:%M", time.localtime(float(st["tried_at"]))))
         if st.get("last_pr"):
             lines.append(f"上次换码：{st['last_pr']}")
+        if st.get("release_wait"):
+            lines.append(f"等浮屿发版：{st['release_wait']} 合了再换（每 {RELEASE_RETRY // 60} 分钟看一次）")
         if st.get("last_error"):
             lines.append(f"上次出错：{st['last_error']}")
         if st.get("size") is not None:

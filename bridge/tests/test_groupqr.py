@@ -121,6 +121,7 @@ class FakeGitHub:
         self.calls = []
         self.merge_status = merge_status
         self.blobs = {}
+        self.open_pulls = []   # 浮屿开着的 PR：[{"number": .., "head": {"ref": ..}}]
 
     def __call__(self, method, url, body=None):
         path = url.split("/repos/TixXin/Fuyu", 1)[1]
@@ -128,6 +129,8 @@ class FakeGitHub:
         if method == "GET" and path.startswith("/contents/"):
             name = path[len("/contents/"):].split("?")[0]
             return 200, {"encoding": "base64", "content": base64.b64encode(self.files[name]).decode(), "sha": "x"}
+        if method == "GET" and path.startswith("/pulls?"):
+            return 200, list(self.open_pulls)
         if path == "/git/ref/heads/main":
             return 200, {"object": {"sha": "main1"}}
         if path == "/git/commits/main1":
@@ -190,7 +193,7 @@ class FlowTest(unittest.TestCase):
         qr, b = make(http)
         qr.capture = lambda: {"url": URL, "img": screen_with_qr(URL), "expires": None, "expires_text": ""}
         self.assertIn("不用换", qr.refresh(T_DUE))
-        self.assertFalse(any(c[1] == "/pulls" for c in http.calls))
+        self.assertFalse(any(c[:2] == ("POST", "/pulls") for c in http.calls))
         self.assertFalse(qr.due(T_DUE + 600))
         self.assertTrue(qr.due(T_DUE + groupqr.RETRY_EVERY + 1))
 
@@ -200,7 +203,7 @@ class FlowTest(unittest.TestCase):
         qr.capture = lambda: {"url": URL2, "img": screen_with_qr(URL2), "expires": dt.date(2026, 12, 2),
                               "expires_text": "12月3日前有效"}
         self.assertIn("不比仓库里的", qr.refresh(T_DUE))
-        self.assertFalse(any(c[1] == "/pulls" for c in http.calls))
+        self.assertFalse(any(c[:2] == ("POST", "/pulls") for c in http.calls))
 
     def test_force_replaces_even_with_same_expiry(self):
         http = FakeGitHub()
@@ -279,9 +282,71 @@ class FlowTest(unittest.TestCase):
         qr.capture = lambda: {"url": URL2, "img": screen_with_qr(URL2), "expires": dt.date(2026, 12, 2),
                               "expires_text": "12月3日前有效"}
         self.assertIn("不用换", qr.refresh(noon))
-        self.assertFalse(any(c[1] == "/pulls" for c in http.calls))
+        self.assertFalse(any(c[:2] == ("POST", "/pulls") for c in http.calls))
         self.assertEqual(qr.state["done_day"], "2026-11-26")
         self.assertFalse(qr.due(noon + groupqr.RETRY_EVERY + 1))
+
+    def test_release_pr_open_skips_then_goes_ahead_same_day(self):
+        http = FakeGitHub()
+        http.open_pulls = [{"number": 1880, "head": {"ref": "feat/something"}},
+                           {"number": 1887, "head": {"ref": "land/TixXin/release-0.3.17-beta.4"}}]
+        qr, b = make(http)
+        b.cfg.set("wechat_qr_time", "00:00")
+        night = time.mktime((2026, 12, 10, 0, 0, 30, 0, 0, -1))
+        qr.capture = lambda: self.fail("浮屿在发版，不该动微信界面")
+        self.assertTrue(qr.due(night))
+        qr.tick(night)
+        self.assertFalse(any(c[0] in ("POST", "PUT") for c in http.calls), "发版 PR 开着：不建分支、不开 PR、不合并")
+        self.assertIn("#1887", qr.state["release_wait"])
+        self.assertEqual(qr.state.get("done_day", ""), "", "今天还没换成")
+        self.assertEqual(b.told, [], "等发版不算失败，不私聊")
+        self.assertIn("等浮屿发版", qr.status())
+        self.assertFalse(qr.due(night + groupqr.RELEASE_RETRY - 1))
+        self.assertTrue(qr.due(night + groupqr.RELEASE_RETRY + 1), "15 分钟后再看，不用等 30 分钟")
+        qr.tick(night + groupqr.RELEASE_RETRY + 1)   # 还在发版
+        self.assertFalse(any(c[0] in ("POST", "PUT") for c in http.calls))
+
+        http.open_pulls = [{"number": 1880, "head": {"ref": "feat/something"}}]   # 发版 PR 合了
+        qr.capture = lambda: {"url": URL2, "img": screen_with_qr(URL2), "expires": dt.date(2026, 12, 16),
+                              "expires_text": "12月17日前有效"}
+        later = night + 2 * groupqr.RELEASE_RETRY + 2
+        self.assertTrue(qr.due(later))
+        qr.tick(later)
+        self.assertTrue(any(c[:2] == ("PUT", "/pulls/1300/merge") for c in http.calls), "同一天照常换")
+        self.assertNotIn("release_wait", qr.state)
+        self.assertEqual(qr.state["done_day"], "2026-12-10")
+
+    def test_release_pr_opened_during_capture_still_skips(self):
+        http = FakeGitHub()
+        qr, b = make(http)
+
+        def shot():
+            http.open_pulls = [{"number": 1900, "head": {"ref": "land/TixXin/release-0.3.18"}}]
+            return {"url": URL2, "img": screen_with_qr(URL2), "expires": dt.date(2026, 12, 9), "expires_text": ""}
+        qr.capture = shot
+        self.assertIn("正在发版", qr.refresh(T_DUE))
+        self.assertFalse(any(c[0] in ("POST", "PUT") for c in http.calls))
+        self.assertEqual(qr.state["url"], URL, "没换成，还是仓库里的码")
+
+    def test_no_release_pr_merges_as_usual(self):
+        http = FakeGitHub()
+        http.open_pulls = [{"number": 1880, "head": {"ref": "land/TixXin/tixxindemacbook-air-main"}},
+                           {"number": 1881, "head": {"ref": "release-notes"}}]
+        qr, b = make(http)
+        qr.capture = lambda: {"url": URL2, "img": screen_with_qr(URL2), "expires": dt.date(2026, 12, 9),
+                              "expires_text": "12月10日前有效"}
+        self.assertIn("#1300", qr.refresh(T_DUE))
+        self.assertTrue(any(c[:2] == ("PUT", "/pulls/1300/merge") for c in http.calls))
+        self.assertNotIn("release_wait", qr.state)
+
+    def test_release_check_failure_counts_as_failure(self):
+        http = FakeGitHub()
+        qr, b = make(http)
+        qr.gh.open_release = lambda: (_ for _ in ()).throw(groupqr.QrError("GitHub GET /pulls 返回 502："))
+        qr.capture = lambda: self.fail("查不了有没有在发版，不该动微信界面")
+        qr.tick(T_DUE)
+        self.assertFalse(any(c[0] in ("POST", "PUT") for c in http.calls))
+        self.assertIn("换码失败", b.told[0])
 
     def test_merge_refused_reports(self):
         http = FakeGitHub(merge_status=405)
@@ -404,7 +469,7 @@ class FullGroupTest(unittest.TestCase):
         data = json.loads(paths[groupqr.COMMUNITY_JSON])
         self.assertEqual(data["groups"][0]["name"]["zh-CN"], "浮屿用户交流群2")
         self.assertEqual(data["groups"][0]["expiresAt"], "2026-12-04")
-        pr = [c for c in http.calls if c[1] == "/pulls"][0][2]
+        pr = [c for c in http.calls if c[:2] == ("POST", "/pulls")][0][2]
         self.assertIn("new group", pr["title"])
         self.assertNotIn("rename_to", qr.state)
         self.assertIn("换过的群：浮屿用户交流群（191 人", qr.status())

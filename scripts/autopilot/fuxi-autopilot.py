@@ -1118,7 +1118,7 @@ def render(name: str, **kw) -> str:
 
 
 class Live:
-    """一个任务一份实时日志，并弹一个 Ghostty 窗口跟着看；任务结束 60 秒后窗口自己关。"""
+    """一个任务一份实时日志，并弹一个 Ghostty 窗口跟着看；任务结束约 12 秒后连同 Ghostty 实例一起关掉。"""
 
     def __init__(self, title: str, slug: str):
         os.makedirs(LOGS, exist_ok=True)
@@ -1179,6 +1179,18 @@ class Live:
     def close(self, text: str) -> None:
         self.say(text)
         open(self.path + ".done", "w").close()
+        reap_live_windows(self.path, delay=12)
+
+
+def reap_live_windows(live_path: str = "", delay: int = 0) -> None:
+    """后台（open -g）启动的 Ghostty 实例在被点开前不建窗口，命令不跑就永远不退出；任务结束后按日志路径直接结束它。"""
+    if NO_UI or not os.path.isdir(GHOSTTY):
+        return
+    pattern = "Ghostty.app/Contents/MacOS/ghostty .*" + os.path.join(WORK, "watch.sh") + (" " + live_path if live_path else "")
+    subprocess.Popen(
+        ["/bin/sh", "-c", f"sleep {int(delay)}; pkill -f \"$0\"", pattern],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
 
 
 def _tool_arg(info: dict) -> str:
@@ -3296,6 +3308,7 @@ def main_loop(once: bool = False) -> None:
 
 def fetch_target(raw: str) -> dict:
     s = (raw or "").strip()
+    reap_live_windows()
     m_gh = re.fullmatch(r"(?:#|gh-?|issue-?)(\d+)", s, re.I)
     if m_gh:
         num = int(m_gh.group(1))

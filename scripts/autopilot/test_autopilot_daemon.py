@@ -717,6 +717,10 @@ class RedCheckAndGitSyncTest(unittest.TestCase):
                     self.assertIn("--quit-after-last-window-closed=true", spawned_cmds[0])
                     self.assertIn("-gna", spawned_cmds[0])
                     self.assertIn("kill -0 \"$OWNER_PID\"", watch_sh)
+                    reaper = spawned_cmds[1]
+                    self.assertEqual(reaper[:2], ["/bin/sh", "-c"])
+                    self.assertIn("sleep 12; pkill -f", reaper[2])
+                    self.assertTrue(reaper[3].endswith("watch.sh " + lv.path))
             finally:
                 DAEMON.subprocess.Popen = orig_popen
                 DAEMON.NO_UI = orig_no_ui

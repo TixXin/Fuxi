@@ -57,6 +57,13 @@ SAMPLE_REPLY = """\
 """
 
 
+USAGE = """Gemini Models\tWeekly Limit Remaining\t{weekly}%\t2026-12-13T03:17:54Z
+Gemini Models\tFive Hour Limit Remaining\t{five}%\t2026-12-10T16:58:59Z
+Claude and GPT models\tWeekly Limit Remaining\t100%\t
+Claude and GPT models\tFive Hour Limit Remaining\t100%
+"""
+
+
 class OrcaIntakeTest(unittest.TestCase):
     def setUp(self):
         self.state_path = os.path.join(tempfile.mkdtemp(), "feedback-intake.json")
@@ -297,10 +304,18 @@ class OrcaIntakeTest(unittest.TestCase):
         orca_intake.save_local_state({"pending_since": time.time()}, self.state_path)
         api_h, run_h = self._down_handlers()
         d = FakeDaemon(api_h, run_h)
-        d.agy_pools = lambda: ({"gemini": {"pct": 3}}, False)
+        d.as_auto = lambda argv, **kw: (0, USAGE.format(weekly=3, five=99))
         self.assertFalse(orca_intake.tick(d, state_path=self.state_path))
         self.assertFalse(any(len(c) > 1 and c[1] == "status" for c in d.run_calls))
-        self.assertTrue(any("额度只剩 3%" in m for m in d.logs))
+        self.assertTrue(any("周额度只剩 3%" in m for m in d.logs))
+
+    def test_agy_weekly_threshold_ignores_five_hour(self):
+        d = FakeDaemon(lambda *a: {}, lambda argv: (0, ""))
+        d.as_auto = lambda argv, **kw: (0, USAGE.format(weekly=10, five=2))
+        self.assertEqual(orca_intake.agy_ok(d), (True, ""))
+        orca_intake._AGY["at"] = 0.0
+        d.as_auto = lambda argv, **kw: (0, USAGE.format(weekly=9, five=100))
+        self.assertFalse(orca_intake.agy_ok(d)[0])
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ ORCA_START_WAIT = 90
 ORCA_START_POLL = 5
 ORCA_START_RETRY = 600
 AGY_CACHE_SEC = 600
+AGY_WEEKLY_MIN_PCT = max(0, int(os.environ.get("FUXI_INTAKE_AGY_WEEKLY_MIN_PCT", "10")))
 SKIP_LOG_EVERY = 1800
 FALLBACK_AFTER = max(0, int(os.environ.get("FUXI_INTAKE_FALLBACK_AFTER_SEC", "1800")))
 CLAUDE_DAILY = max(0, int(os.environ.get("FUXI_INTAKE_CLAUDE_DAILY", "6")))
@@ -116,23 +117,32 @@ def ensure_orca(d) -> tuple[bool, str]:
     return False, f"启动 Orca 后 {ORCA_START_WAIT}s 仍未就绪（{why}）"
 
 
+def gemini_weekly_pct(out: str) -> int | None:
+    """从 agy usage 输出里取 Gemini 周额度剩余百分比；没有这一行返回 None。"""
+    for line in (out or "").splitlines():
+        low = line.lower()
+        m = re.search(r"(\d+)%", line)
+        if m and "gemini" in low and "weekly" in low:
+            return int(m.group(1))
+    return None
+
+
 def agy_ok(d) -> tuple[bool, str]:
-    """agy 额度是否够跑建单会话；读不到额度时按够处理，结果缓存 10 分钟。"""
+    """Gemini 周额度低于 AGY_WEEKLY_MIN_PCT 就不用 agy；读不到额度按够处理，结果缓存 10 分钟。"""
     now = time.time()
     if now - _AGY["at"] < AGY_CACHE_SEC:
         return _AGY["ok"], _AGY["why"]
     ok, why = True, ""
-    fn = getattr(d, "agy_pools", None)
-    if fn is not None:
+    if hasattr(d, "as_auto"):
         try:
-            pools, _ = fn()
+            if hasattr(d, "ensure_keychain"):
+                d.ensure_keychain()
+            rc, out = d.as_auto(["agy", "usage"], timeout=60)
+            pct = gemini_weekly_pct(out) if rc == 0 else None
         except Exception:
-            pools = None
-        pool = d.pool_of(ORCA_MODEL) if hasattr(d, "pool_of") else "gemini"
-        info = (pools or {}).get(pool) or {}
-        min_pct = int(getattr(d, "MIN_POOL_PCT", 20))
-        if "pct" in info and int(info["pct"]) < min_pct:
-            ok, why = False, f"agy {pool} 额度只剩 {info['pct']}%"
+            pct = None
+        if pct is not None and pct < AGY_WEEKLY_MIN_PCT:
+            ok, why = False, f"agy Gemini 周额度只剩 {pct}%"
     _AGY.update(at=now, ok=ok, why=why)
     return ok, why
 

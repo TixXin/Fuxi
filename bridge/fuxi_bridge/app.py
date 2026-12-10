@@ -25,7 +25,7 @@ import threading
 import time
 
 from . import messages, store
-from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
+from . import announce, assist, care, community, control, events, feedback, fuyu, groupqr, images, intake, issues, knowledge, memo, outreach, owner_agent, prmerge, remote_agent, schedule, settings, timing, voice
 from . import allow, autopilot, cards, outage, relogin
 from . import replying
 from . import faqgrow, jobs, moderation, owneranswers, profiles, research, selfcheck, sending, survey, testers, tips, watch
@@ -148,6 +148,7 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
         except Exception:
             log.exception("反馈人档案回填出错")
         self.outreach = outreach.Outreach(self, os.path.join(state, "outreach"))
+        self.intake = intake.FeedbackIntake(self, os.path.join(state, "feedback"))
         self.community = community.CommunityWatcher(self, os.path.join(state, "community"))
         self.groupqr = groupqr.GroupQr(self, os.path.join(state, "groupqr"))
         self.faqgrow = faqgrow.FaqGrow(self, os.path.join(state, "faqgrow"))
@@ -164,7 +165,11 @@ class Bridge(SendingMixin, ReplyMixin, AssistMixin, GroupTalkMixin, GroupWorkMix
         self.testers = testers.Testers(self, os.path.join(state, "testers"))
         self.cards_dir = os.path.join(state, "cards")
         self.autopilot = autopilot.Autopilot(self, os.path.join(state, "autopilot.json"))
-        self.fixflow = issues.FixFlow(self.feedback, issues.Issues(lambda: self.cfg.get("knowledge_repo") or self.fuyu.repo))
+        self.fixflow = issues.FixFlow(
+            self.feedback,
+            issues.Issues(lambda: self.cfg.get("knowledge_repo") or self.fuyu.repo),
+            on_issue_created=self.outreach.on_issue_created,
+        )
         self.handoffs: collections.deque[tuple[float, str]] = collections.deque(maxlen=50)
         self._fuyu_proactive_at: dict[str, float] = {}
         self._group_silenced_until: dict[str, float] = {}

@@ -35,6 +35,9 @@ log = logging.getLogger("fuxi.outreach")
 WELCOME_WAIT = 60
 WELCOME_MAX_AGE = 18 * 3600
 WELCOME_RETRIES = 3          # 没发出去（标题核对不过、熔断等）就过一会儿再试：10 分钟、30 分钟、90 分钟后
+ISSUE_NOTIFY_WAIT = 25       # 建 issue 后等 25 秒，同一群同一人连续建多条时合在一条里 @，避免刷屏
+ISSUE_NOTIFY_MAX_AGE = 24 * 3600
+ISSUE_NOTIFY_RETRIES = 3
 SUMMARY_GAP = 3600
 TESTERS_ENOUGH = 8           # 测试员少于这么多人时，冷场发言轮换里加一种「邀请报名测试员」
 
@@ -121,7 +124,7 @@ class Outreach:
                 self.state = json.load(f)
         except (OSError, ValueError):
             self.state = {}
-        for k in ("active", "idle_day", "joins", "posted"):
+        for k in ("active", "idle_day", "joins", "posted", "issue_notices"):
             self.state.setdefault(k, {})
         self.state.setdefault("tips", [])
 
@@ -161,14 +164,17 @@ class Outreach:
 
     # ---- 定时 ----
     def tick(self, now: float | None = None) -> None:
-        if not self.on:
-            return
         now = now or time.time()
-        # 进群欢迎 24 小时即时响应（只避开手动配置的静默时段 quiet，不受 open_hours 营业时段限制）
+        # 建单回群通知、进群欢迎 24 小时即时响应（只避开静默时段 quiet、暂停与夜间下线，不受 open_hours 营业时段限制）
         quiet = (self.b.cfg.get("quiet") or "").strip()
         night = getattr(self.b, "night", None)
-        offline = bool(night is not None and night.active(self.b, now))   # 夜间下线微信不在线：留到早上再欢迎，别把重试次数耗在夜里
-        if not getattr(self.b, "paused", False) and not (quiet and in_window(quiet, now)) and not offline:
+        offline = bool(night is not None and night.active(self.b, now))   # 夜间下线微信不在线：留到早上再发，别把重试次数耗在夜里
+        can_send = not getattr(self.b, "paused", False) and not (quiet and in_window(quiet, now)) and not offline
+        if can_send and self.b.cfg.get("issue_notify") and self.b.cfg.get("feedback_groups"):
+            self._issue_notify_due(now)
+        if not self.on:
+            return
+        if can_send:
             self._welcome_due(now)
         window = self.b.cfg.get("open_hours")
         if not in_window(window, now):
@@ -313,6 +319,201 @@ class Outreach:
                 self._save()
         return text
 
+    # ---- 建单通知 ----
+    def on_issue_created(self, it: dict, issue: int, url: str = "", now: float | None = None) -> int:
+        """群反馈新建 GitHub issue 后入队，稍后在对应反馈群 @ 原反馈人告知 issue 号与链接。返回入队群数。"""
+        if not self.b.cfg.get("issue_notify") or not self.b.cfg.get("feedback_groups"):
+            return 0
+        if not it or it.get("status") == "ignored":
+            return 0
+        num = int(issue or 0)
+        iid = int(it.get("id") or 0)
+        if not num or not iid or self._issue_already_notified(it, num):
+            return 0
+        allowed = getattr(self.b, "_allowed_chat", None)
+        chats = [c for c in (it.get("chats") or [])
+                 if self.b.is_feedback_group(c) and (not callable(allowed) or allowed(c))]
+        if not chats:
+            return 0
+        ts = float(now or time.time())
+        added = 0
+        with self._lock:
+            for chat in chats:
+                q = self.state["issue_notices"].setdefault(chat, [])
+                if any(int(x.get("id") or 0) == iid and int(x.get("issue") or 0) == num for x in q):
+                    continue
+                q.append({"id": iid, "issue": num, "url": (url or "").strip(), "ts": ts, "tries": 0})
+                added += 1
+            if added:
+                self._save()
+        if added:
+            log.info("反馈 %s → issue #%d 已入队建单回群通知（%d 个群）", fb.fb_code(iid), num, added)
+        return added
+
+    @staticmethod
+    def _issue_already_notified(it: dict, num: int) -> bool:
+        if int(it.get("issue_notified") or 0) == num:
+            return True
+        return num in {int(x) for x in (it.get("issue_notified_nums") or []) if str(x).isdigit()}
+
+    def _mark_issue_notified(self, it: dict, num: int) -> None:
+        nums = [int(x) for x in (it.get("issue_notified_nums") or []) if str(x).isdigit()]
+        if num not in nums:
+            nums.append(num)
+        fields: dict = {"issue_notified_nums": nums[-20:]}
+        if int(it.get("issue") or 0) == num or not it.get("issue_notified"):
+            fields["issue_notified"] = num
+        self.b.feedback.set_fields(it, **fields)
+
+    def enqueue_issue_batch(self, records: list[dict], now: float | None = None) -> int:
+        """Orca 自动整理建单完成后批量入队回群 @ 通知（支持主单 + 衍生拆单），合并同一反馈人一次发群。
+        每项：{fb_id, issue, title?, url?}。返回入队条目×群总数。"""
+        if not self.b.cfg.get("issue_notify") or not self.b.cfg.get("feedback_groups"):
+            return 0
+        allowed = getattr(self.b, "_allowed_chat", None)
+        ts = float(now or time.time())
+        added = 0
+        with self._lock:
+            for rec in records or []:
+                if not isinstance(rec, dict):
+                    continue
+                iid = int(rec.get("fb_id") or rec.get("id") or 0)
+                num = int(rec.get("issue") or 0)
+                if not iid or not num:
+                    continue
+                it = self.b.feedback.get(iid)
+                if not it or it.get("status") == "ignored" or self._issue_already_notified(it, num):
+                    continue
+                chats = [c for c in (it.get("chats") or [])
+                         if self.b.is_feedback_group(c) and (not callable(allowed) or allowed(c))]
+                if not chats:
+                    continue
+                title = str(rec.get("title") or "").strip()[:100]
+                url = str(rec.get("url") or "").strip()
+                for chat in chats:
+                    q = self.state["issue_notices"].setdefault(chat, [])
+                    if any(int(x.get("id") or 0) == iid and int(x.get("issue") or 0) == num for x in q):
+                        continue
+                    ent = {"id": iid, "issue": num, "url": url, "ts": ts, "tries": 0}
+                    if title:
+                        ent["title"] = title
+                    q.append(ent)
+                    added += 1
+            if added:
+                self._save()
+        if added:
+            log.info("批量入队建单回群通知 %d 条", added)
+        return added
+
+    def _issue_url(self, issue: int, url: str = "") -> str:
+        if (url or "").strip():
+            return url.strip()
+        repo = self.b.cfg.get("knowledge_repo") or getattr(getattr(self.b, "fuyu", None), "repo", "")
+        return f"https://github.com/{repo}/issues/{issue}" if repo else ""
+
+    @staticmethod
+    def _primary_reporter_key(it: dict) -> str:
+        reps = it.get("reporters") or []
+        if not reps:
+            return ""
+        return str(reps[0].get("wxid") or reps[0].get("name") or "")
+
+    def issue_notice_text(self, chat: str, pairs: list[tuple[dict, dict]]) -> tuple[str, str]:
+        """同一群同一主反馈人的一批建单条目 → (正文, 真 @ 的群昵称)。"""
+        names: list[str] = []
+        for it, _ in pairs:
+            for r in it.get("reporters") or []:
+                n = self._member_name(chat, r.get("wxid") or "") or (r.get("name") or "")
+                if n and n not in names:
+                    names.append(n)
+        at = names[0] if names else ""
+        others = " ".join("@" + n for n in names[1:8])
+        prefix = f"{others} " if others else ""
+        if len(pairs) == 1:
+            it, ent = pairs[0]
+            num = int(ent["issue"])
+            title = (ent.get("title") or "").strip() or it["title"]
+            url = self._issue_url(num, ent.get("url") or "")
+            ref = f"#{num} {url}".strip()
+            text = (f"{prefix}你之前反馈的「{title}」已经建好 issue 跟进了：\n"
+                    f"{ref}\n"
+                    "后续有进展或修复发版我会在群里通知你～")
+            return text, at
+        lines = []
+        for k, (it, ent) in enumerate(pairs, 1):
+            num = int(ent["issue"])
+            title = (ent.get("title") or "").strip() or it["title"]
+            url = self._issue_url(num, ent.get("url") or "")
+            lines.append(f"{k}. {title}（#{num}）" + (f"\n   {url}" if url else ""))
+        text = (f"{prefix}你之前反馈的这 {len(pairs)} 条已经建好 issue 跟进了：\n"
+                + "\n".join(lines)
+                + "\n后续有进展或修复发版我会在群里通知你～")
+        return text, at
+
+    def _issue_notify_due(self, now: float) -> None:
+        for chat, q in list(self.state["issue_notices"].items()):
+            valid: list[tuple[dict, dict]] = []
+            for ent in q:
+                if now - float(ent.get("ts") or 0) >= ISSUE_NOTIFY_MAX_AGE:
+                    continue
+                it = self.b.feedback.get(int(ent.get("id") or 0))
+                num = int(ent.get("issue") or 0)
+                if not it or it.get("status") == "ignored" or self._issue_already_notified(it, num):
+                    continue
+                valid.append((it, ent))
+            if not valid:
+                with self._lock:
+                    self.state["issue_notices"].pop(chat, None)
+                    self._save()
+                continue
+            by_rep: dict[str, list[tuple[dict, dict]]] = {}
+            for it, ent in valid:
+                by_rep.setdefault(self._primary_reporter_key(it), []).append((it, ent))
+            ready_groups: list[list[tuple[dict, dict]]] = []
+            remaining: list[dict] = []
+            for pairs in by_rep.values():
+                if now - max(float(e["ts"]) for _, e in pairs) < ISSUE_NOTIFY_WAIT:
+                    remaining.extend(e for _, e in pairs)
+                else:
+                    ready_groups.append(pairs)
+            if not ready_groups:
+                if len(remaining) != len(q):
+                    with self._lock:
+                        self.state["issue_notices"][chat] = remaining
+                        self._save()
+                continue
+            with self._lock:
+                if remaining:
+                    self.state["issue_notices"][chat] = remaining
+                else:
+                    self.state["issue_notices"].pop(chat, None)
+                self._save()
+            if not self.b.is_feedback_group(chat):
+                continue
+            for pairs in ready_groups:
+                self.send_issue_notice(chat, pairs, now)
+
+    def send_issue_notice(self, chat: str, pairs: list[tuple[dict, dict]], now: float | None = None) -> None:
+        from .app import SendJob
+        text, at = self.issue_notice_text(chat, pairs)
+        job = self.b.send(SendJob(chat=chat, text=text, at=at, source="api"))
+        if job.ok:
+            for it, ent in pairs:
+                self._mark_issue_notified(it, int(ent["issue"]))
+            self.bot_posted(chat, now)
+            nums = "、".join(f"#{int(e['issue'])}" for _, e in pairs)
+            log.info("建单通知 %s 已发到 %s（@%s）", nums, self.b.name_of(chat), at or "无")
+        else:
+            log.warning("建单回群通知没发出去：%s", job.error)
+            now = now or time.time()
+            tries = max(int(e.get("tries") or 0) for _, e in pairs) + 1 if pairs else ISSUE_NOTIFY_RETRIES + 1
+            if tries <= ISSUE_NOTIFY_RETRIES:
+                delay = 300 * 3 ** (tries - 1)
+                with self._lock:
+                    self.state["issue_notices"].setdefault(chat, []).extend(
+                        {**e, "ts": now + delay - ISSUE_NOTIFY_WAIT, "tries": tries} for _, e in pairs)
+                    self._save()
+
     # ---- 修复通知 ----
     def _member_name(self, chat: str, wxid: str) -> str:
         if not wxid:
@@ -380,4 +581,7 @@ class Outreach:
         waiting = sum(len(q) for q in self.state["joins"].values())
         if waiting:
             parts.append(f"待欢迎 {waiting} 人")
+        pending_issues = sum(len(q) for q in self.state["issue_notices"].values())
+        if pending_issues:
+            parts.append(f"待建单通知 {pending_issues} 条")
         return "；".join(parts) or "还没观察到反馈群的消息"

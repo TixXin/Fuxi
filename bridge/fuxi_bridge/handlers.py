@@ -565,7 +565,8 @@ def feedback_autopilot(b: "Bridge", iid: int, act: str, body: dict) -> dict:
         raise HandlerError(f"没有 #{iid}", 404)
     if act == "issue":
         if not it.get("issue"):
-            msg = b.fixflow._do(it, str(body.get("note") or "")[:300], fix=False, include_images=False)
+            notify = body.get("notify", True) is not False
+            msg = b.fixflow._do(it, str(body.get("note") or "")[:300], fix=False, include_images=False, notify=notify)
             if not it.get("issue"):
                 raise HandlerError(msg, 502)
         return {"issue": it["issue"]}

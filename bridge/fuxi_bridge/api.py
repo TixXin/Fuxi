@@ -164,6 +164,8 @@ def serve(bridge: "Bridge") -> None:
                 if not row:
                     return self._json(404, {"ok": False, "error": f"仓库缓存里没有 issue #{m_ap_gh_get.group(1)}"})
                 return self._json(200, {"ok": True, "item": row})
+            if u.path == "/feedback/intake":
+                return self._json(200, {"ok": True, **bridge.intake.poll()})
             if u.path == "/feedback":
                 qs = parse_qs(u.query)
                 days = max(1, min(int((qs.get("days") or ["14"])[0]), 90))
@@ -400,6 +402,30 @@ def serve(bridge: "Bridge") -> None:
                     return self._json(200, {"ok": True, "status": it["status"], "ignored": bool(it.get("ignored"))})
                 except JobError as e:
                     return self._json(e.code, {"ok": False, "error": str(e)})
+            if path == "/feedback/intake/claim":
+                body = self._body() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                if body is None:
+                    return
+                res = bridge.intake.claim(session_id=str(body.get("session_id") or ""), force=bool(body.get("force")))
+                return self._json(200, {"ok": True, **res})
+            if path == "/feedback/intake/finish":
+                body = self._body()
+                if body is None:
+                    return
+                try:
+                    res = bridge.intake.finish(str(body.get("batch_id") or ""), body)
+                    return self._json(200, {"ok": True, **res})
+                except ValueError as e:
+                    return self._json(409, {"ok": False, "error": str(e)})
+            if path == "/feedback/intake/fail":
+                body = self._body()
+                if body is None:
+                    return
+                try:
+                    res = bridge.intake.fail(str(body.get("batch_id") or ""), str(body.get("error") or ""))
+                    return self._json(200, {"ok": True, **res})
+                except ValueError as e:
+                    return self._json(409, {"ok": False, "error": str(e)})
             if path == "/feedback/group_summary":
                 try:
                     res = bridge.post_group_summary()

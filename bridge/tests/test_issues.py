@@ -111,6 +111,21 @@ class FlowTest(unittest.TestCase):
         fl.handle("3", fix=True)
         self.assertIn("已经关闭", fl.handle("3 确认", fix=True))
 
+    def test_on_issue_created_callback_only_fires_for_new_issue(self):
+        notified = []
+        f = fb.Feedback(tempfile.mkdtemp(), complete=None, fuyu=None)
+        f.items = [item()]
+        gh = FakeGH()
+        fl = isu.FixFlow(f, isu.Issues(lambda: "TixXin/Fuyu", token="t", http=gh),
+                         on_issue_created=lambda it, num, url: notified.append((it["id"], num, url)))
+        fl.handle("3", fix=False)
+        fl.handle("3 y", fix=False)
+        self.assertEqual(notified, [(3, 1300, "https://github.com/TixXin/Fuyu/issues/1300")])
+        # 已有 issue 再补评论不重复触发建单回调
+        fl.handle("3 补充说明", fix=False)
+        fl.handle("3 y", fix=False)
+        self.assertEqual(len(notified), 1)
+
     def test_mac_win_and_fg_targets(self):
         # Mac 前台（Ghostty 弹窗）
         f, gh, fl = flow(item())

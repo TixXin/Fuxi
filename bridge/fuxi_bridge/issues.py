@@ -239,9 +239,10 @@ class Issues:
 class FixFlow:
     """/fix、/issue（及中文 /修、/开issue）的两步确认：第一次预览，带 y/ok/确认 才执行。"""
 
-    def __init__(self, feedback: "fb.Feedback", issues: Issues):
+    def __init__(self, feedback: "fb.Feedback", issues: Issues, on_issue_created=None):
         self.fb = feedback
         self.gh = issues
+        self.on_issue_created = on_issue_created
         self.pending: dict[int, dict] = {}   # 反馈编号 → {note, fix, target, mode, images, at}
 
     def handle(self, arg: str, fix: bool) -> str:
@@ -356,8 +357,9 @@ class FixFlow:
                 f"确认无误回 {cmd} {it['id']} y；要调整参数或补充说明就重发 {cmd} {it['id']} ...{warn}")
 
     def _do(self, it: dict, note: str, fix: bool, target: str = "cloud", mode: str = "bg",
-            include_images: bool = True) -> str:
+            include_images: bool = True, notify: bool = True) -> str:
         num = self._existing(it)
+        created = num is None
         urls, img_warn = self._upload_images(it) if include_images else ([], "")
         add_labels = fix_labels(target, mode)
         try:
@@ -376,6 +378,11 @@ class FixFlow:
         except IssueError as e:
             return f"没开成：{e}"
         self.fb.mark_issue(it, num, agent=fix, target=target, mode=mode)
+        if created and notify and callable(self.on_issue_created):
+            try:
+                self.on_issue_created(it, num, url)
+            except Exception:
+                log.exception("反馈 %s 建单回群通知入队失败", fb.fb_code(it["id"]))
         img_ok = f"，附 {len(urls)} 张截图" if urls else ""
         if not fix:
             tail = ""

@@ -703,6 +703,8 @@ class Autopilot:
             return False
         if it.get("status") not in ("new", "reopened") or it.get("category") == "question":
             return False
+        if self.b.cfg.get("intake_enabled") and self.b.cfg.get("feedback_groups"):
+            return False   # 群反馈已交由 Mac Orca 专属 agy 会话静默 5 分钟后深度整理建单，自动驾驶不抢跑分诊
         if it.get("last_seen", 0) < now - TRIAGE_DAYS * 86400:
             return False
         if ap.get("stage") == "running":

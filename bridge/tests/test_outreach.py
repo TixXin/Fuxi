@@ -219,5 +219,87 @@ class FixNotifyTest(unittest.TestCase):
         self.assertEqual(self.b.send.call_count, 1)
 
 
+class IssueNotifyTest(unittest.TestCase):
+    def setUp(self):
+        self.b = bridge()
+        base = {"detail": "", "platform": "Windows", "count": 1, "quotes": [], "chats": [G], "issue_score": 1,
+                "first_seen": DAY, "last_seen": DAY, "status": "known"}
+        self.b.feedback.items = [
+            {**base, "id": 10, "category": "bug", "title": "微信二次消息不再提醒", "issue": 1832,
+             "reporters": [{"wxid": "user1", "name": "昵称不再换啦"}, {"wxid": "u2", "name": "小红"}]},
+            {**base, "id": 11, "category": "bug", "title": "GLM 用量显示成 MCP", "issue": 1833,
+             "reporters": [{"wxid": "u3", "name": "小陈"}]},
+            {**base, "id": 12, "category": "question", "title": "翻译弹窗访问钥匙串", "issue": 1834,
+             "reporters": [{"wxid": "u3", "name": "小陈"}]},
+            {**base, "id": 13, "category": "bug", "title": "已忽略的反馈", "status": "ignored", "issue": 1835,
+             "reporters": [{"wxid": "u3", "name": "小陈"}]},
+        ]
+
+    def test_single_and_grouped_by_reporter_with_real_at(self):
+        t0 = DAY + 10 * 3600
+        self.b.outreach.on_issue_created(self.b.feedback.get(10), 1832, "https://github.com/TixXin/Fuyu/issues/1832", now=t0)
+        self.b.outreach.on_issue_created(self.b.feedback.get(11), 1833, "https://github.com/TixXin/Fuyu/issues/1833", now=t0 + 2)
+        self.b.outreach.on_issue_created(self.b.feedback.get(12), 1834, "https://github.com/TixXin/Fuyu/issues/1834", now=t0 + 5)
+        self.b.outreach.on_issue_created(self.b.feedback.get(13), 1835, "https://github.com/TixXin/Fuyu/issues/1835", now=t0 + 5)
+
+        # 未满 25 秒等待期不发
+        self.b.outreach.tick(t0 + 10)
+        self.b.send.assert_not_called()
+
+        # 满等待期后：按主反馈人分 2 条发（user1 1 条 + u3 合并 2 条），每人都有真 @
+        self.b.outreach.tick(t0 + 40)
+        self.assertEqual(self.b.send.call_count, 2)
+        jobs = [call.args[0] for call in self.b.send.call_args_list]
+        by_at = {j.at: j.text for j in jobs}
+        self.assertIn("阿杰", by_at)
+        self.assertTrue(by_at["阿杰"].startswith("@小红 你之前反馈的「微信二次消息不再提醒」已经建好 issue 跟进了"))
+        self.assertIn("#1832 https://github.com/TixXin/Fuyu/issues/1832", by_at["阿杰"])
+
+        self.assertIn("小陈", by_at)
+        self.assertIn("这 2 条已经建好 issue 跟进了", by_at["小陈"])
+        self.assertIn("1. GLM 用量显示成 MCP（#1833）", by_at["小陈"])
+        self.assertIn("2. 翻译弹窗访问钥匙串（#1834）", by_at["小陈"])
+        self.assertNotIn("已忽略的反馈", by_at["小陈"])
+
+        # 已标记 issue_notified，重复入队或再次 tick 都不再重发
+        self.assertEqual(self.b.feedback.get(10)["issue_notified"], 1832)
+        self.assertEqual(self.b.outreach.on_issue_created(self.b.feedback.get(10), 1832, "", now=t0 + 50), 0)
+        self.b.outreach.tick(t0 + 100)
+        self.assertEqual(self.b.send.call_count, 2)
+
+    def test_works_when_outreach_chatter_off_and_respects_quiet_and_switch(self):
+        t0 = DAY + 1 * 3600   # 凌晨 01:00
+        self.b.cfg.set("outreach", "关")
+        self.b.cfg.set("quiet", "00:30-07:30")
+        self.b.outreach.on_issue_created(self.b.feedback.get(11), 1833, "https://github.com/TixXin/Fuyu/issues/1833", now=t0)
+        self.b.outreach.tick(t0 + 60)
+        self.b.send.assert_not_called()   # 静默时段暂缓
+
+        # 早上 08:00 解除静默，即使「群营业」关着也会发建单通知
+        self.b.outreach.tick(DAY + 8 * 3600)
+        self.assertEqual(self.b.send.call_count, 1)
+        self.assertEqual(self.b.send.call_args.args[0].at, "小陈")
+
+        # 关掉 issue_notify 后不入队也不发
+        self.b.cfg.set("issue_notify", "关")
+        self.assertEqual(self.b.outreach.on_issue_created(self.b.feedback.get(12), 1834, "", now=DAY + 9 * 3600), 0)
+
+    def test_send_failure_retries_with_backoff(self):
+        t0 = DAY + 10 * 3600
+        self.b.send.return_value = mock.Mock(ok=False, error="忙碌")
+        self.b.outreach.on_issue_created(self.b.feedback.get(11), 1833, "https://github.com/TixXin/Fuyu/issues/1833", now=t0)
+        self.b.outreach.tick(t0 + 30)
+        self.assertEqual(self.b.send.call_count, 1)
+        self.assertNotIn("issue_notified", self.b.feedback.get(11))
+        # 5 分钟内不重试
+        self.b.send.return_value = mock.Mock(ok=True, error="")
+        self.b.outreach.tick(t0 + 120)
+        self.assertEqual(self.b.send.call_count, 1)
+        # 超过 5 分钟退避后重试成功
+        self.b.outreach.tick(t0 + 400)
+        self.assertEqual(self.b.send.call_count, 2)
+        self.assertEqual(self.b.feedback.get(11)["issue_notified"], 1833)
+
+
 if __name__ == "__main__":
     unittest.main()

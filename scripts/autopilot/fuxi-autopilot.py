@@ -3141,6 +3141,19 @@ def orca_tick(q: dict, st: dict, async_lanes: bool = False) -> None:
             LANE_POOL.dispatch("aux", item_slug(it), orca_route.adopt, me, it, pr, q, st)
 
 
+def orca_intake_tick(async_lanes: bool = False) -> None:
+    """群反馈 5 分钟无新增说明后，唤起 Mac 本机 Orca 专属 agy Chat 会话查聊天记录、看图并建/更新 issue（见 orca_intake.py）。"""
+    import orca_intake
+    me = sys.modules[__name__]
+    if DRY or LANE_POOL.is_slug_active("orca-intake"):
+        return
+    if not async_lanes:
+        orca_intake.tick(me)
+        return
+    if not LANE_POOL.is_busy("aux"):
+        LANE_POOL.dispatch("aux", "orca-intake", orca_intake.tick, me)
+
+
 def tick(st: dict, async_lanes: bool = False) -> None:
     global REPO, REMOTE_CHECKS
     LANE_POOL.reap()
@@ -3171,6 +3184,10 @@ def tick(st: dict, async_lanes: bool = False) -> None:
             orca_tick(q, st, async_lanes)
         except Exception as e:
             log(f"交给 Orca 这一段出错：{e}")
+    try:
+        orca_intake_tick(async_lanes)
+    except Exception as e:
+        log(f"Orca 群反馈自动建单检查出错：{e}")
     if q.get("beta_due"):
         b_force = bool(q.get("beta_force"))
         if async_lanes:
@@ -3291,6 +3308,7 @@ def main_loop(once: bool = False) -> None:
     if not TOKEN:
         log(f"{AGENT_ENV} 里没有 FUXI_API_TOKEN")
         return
+    reap_live_windows()
     log(f"启动：{BASE}，隔离用户 {AUTO_USER}，分诊 {' → '.join(TRIAGE_ROUTE)}，实现 {' → '.join(IMPL_ROUTE)}")
     requeued = False
     while True:
@@ -3308,7 +3326,6 @@ def main_loop(once: bool = False) -> None:
 
 def fetch_target(raw: str) -> dict:
     s = (raw or "").strip()
-    reap_live_windows()
     m_gh = re.fullmatch(r"(?:#|gh-?|issue-?)(\d+)", s, re.I)
     if m_gh:
         num = int(m_gh.group(1))
@@ -3425,6 +3442,12 @@ if __name__ == "__main__":
         q = api("GET", "/autopilot")
         REPO = q.get("repo") or REPO
         nightly_run(q, dry="--now" not in sys.argv)
+    elif cmd == "intake":
+        import orca_intake
+        q = api("GET", "/autopilot")
+        REPO = q.get("repo") or REPO
+        route = "claude" if "--claude" in sys.argv else ("orca" if "--orca" in sys.argv else "")
+        orca_intake.tick(sys.modules[__name__], force="--force" in sys.argv, route=route)
     elif cmd == "retry-impossible":
         import nightly
         lim = 3

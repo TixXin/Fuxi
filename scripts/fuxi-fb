@@ -255,6 +255,12 @@ def main() -> None:
     p_done.add_argument("--note", default="", help="结单说明")
     p_done.add_argument("--json", action="store_true", help="输出原始 JSON")
 
+    p_iss = sub.add_parser("issue", help="为群反馈创建并绑定 GitHub Issue（脱敏）")
+    p_iss.add_argument("id", help="反馈编号，如 7 或 FB-7")
+    p_iss.add_argument("--note", default="", help="补充说明")
+    p_iss.add_argument("--no-notify", action="store_true", help="暂不触发回群 @ 通知（供批量整理结束后统一合并通知）")
+    p_iss.add_argument("--json", action="store_true", help="输出原始 JSON")
+
     p_fv = sub.add_parser("fetch-videos", help="让服务器上的微信点开条目里只有封面的视频，下载原视频")
     p_fv.add_argument("id", help="反馈编号")
 
@@ -365,6 +371,16 @@ def main() -> None:
             return
         it = res["item"]
         print(f"✓ 已结单 {it.get('code') or 'FB-' + str(iid)}：{it.get('title')}（PR #{it.get('agent_pr') or '-'} / Issue #{it.get('issue') or '-'}）")
+        return
+
+    if args.cmd == "issue":
+        iid = parse_id(args.id)
+        body = {"note": args.note, "notify": not bool(args.no_notify)}
+        res = req_json(url, token, "POST", f"/feedback/{iid}/issue", body)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        print(f"✓ FB-{iid} → issue #{res.get('issue')}")
         return
 
     if args.cmd == "fetch-videos":
